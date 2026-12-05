@@ -1,0 +1,838 @@
+"""User-controlled local Qwen (llamAmpere) supervisor for standalone Darkwing.
+
+Defaults tuned & verified on RTX 3090 24 GB (Ampere sm_86):
+- With mmproj vision projector present (GPU-offloaded): `-c 131072 -ctk turbo4 -ctv turbo4 -ub 512 --mmproj <file>`
+  (105.0 tok/s text, 1,399 tok/s prefill, 0.73s native GPU vision, ~6.2 GiB free VRAM).
+- Without mmproj (`DARKWING_QWEN_NO_MMPROJ=1` or no projector file): `-c 163840 -ctk sjkvarn3 -ctv sjkvarn3 -ub 512`.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import threading
+import time
+from urllib.error import URLError
+from urllib.request import ProxyHandler, build_opener
+from uuid import uuid4
+
+import psutil
+
+from darkwing.config import DEFAULT_QWEN_PORT, get_darkwing_home
+
+LAB_ROOT = Path(__file__).resolve().parents[3]  # Optional parent workspace for managed local runtimes
+SERVER_SM86 = LAB_ROOT / "llamAmpere" / "build-sm86" / "bin" / "llama-server.exe"
+SERVER_SM89 = LAB_ROOT / "llamAmpere" / "build-sm89" / "bin" / "llama-server.exe"
+SERVER = SERVER_SM86 if SERVER_SM86.is_file() else SERVER_SM89
+MODEL = (
+    Path.home()
+    / ".lmstudio"
+    / "models"
+    / "huihui-ai"
+    / "Huihui-Qwen3.8-27B-abliterated-GGUF"
+    / "Huihui-Qwen3.8-27B-abliterated-UD-IQ4_XS.gguf"
+)
+PORT = DEFAULT_QWEN_PORT
+QWEN_ALIAS = "huihui"
+
+
+def _state_root() -> Path:
+    return get_darkwing_home() / "qwen-service"
+
+
+def _atomic_json(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + "." + uuid4().hex + ".tmp")
+    tmp.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        val = json.loads(path.read_text(encoding="utf-8"))
+        return val if isinstance(val, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _port_busy(port: int) -> bool:
+    try:
+        for conn in psutil.net_connections(kind="tcp"):
+            if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port:
+                return True
+        return False
+    except Exception:
+        with socket.socket() as sock:
+            sock.settimeout(0.3)
+            return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _query_served_models(port: int, timeout: float = 1.2) -> list[str] | None:
+    """Query `/v1/models` on loopback `port` and return advertised model IDs (None if endpoint unreachable)."""
+    try:
+        with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}/v1/models", timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return None
+            data = json.load(resp)
+            if isinstance(data, dict) and isinstance(data.get("data"), list):
+                return [str(m.get("id")).strip() for m in data["data"] if isinstance(m, dict) and m.get("id")]
+    except (OSError, ValueError, URLError):
+        return None
+    return None
+
+
+def _matches_expected_model(served: list[str], expected: str) -> bool:
+    exp = (expected or "").strip().lower()
+    if not exp:
+        return bool(served)
+    for mid in served:
+        low = mid.strip().lower()
+        if low == exp or Path(low).stem == exp:
+            return True
+    return False
+
+
+def _configured_qwen_model() -> Path:
+    return Path(os.environ.get("DARKWING_QWEN_MODEL", "").strip() or MODEL)
+
+
+def _healthy(port: int) -> bool:
+    if not _port_busy(port):
+        return False
+    served = _query_served_models(port, timeout=1.0)
+    # Older llama-server instances advertise the GGUF path rather than an alias.
+    checkpoint = _configured_qwen_model().absolute()
+    if not served or not any(mid == QWEN_ALIAS or Path(mid) == checkpoint for mid in served):
+        return False
+    try:
+        with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}/health", timeout=1) as resp:
+            return json.load(resp).get("status") == "ok"
+    except (OSError, ValueError, URLError):
+        return False
+
+
+def _same_process(pid: int, created: float) -> bool:
+    try:
+        proc = psutil.Process(pid)
+        return proc.is_running() and abs(proc.create_time() - created) < 0.05
+    except (psutil.Error, TypeError, ValueError):
+        return False
+
+
+def _terminate_tree(pid: int) -> None:
+    try:
+        parent = psutil.Process(pid)
+        children = parent.children(recursive=True)
+        for ch in reversed(children):
+            try:
+                ch.terminate()
+            except psutil.Error:
+                pass
+        parent.terminate()
+        gone, alive = psutil.wait_procs([*children, parent], timeout=5)
+        for p in alive:
+            try:
+                p.kill()
+            except psutil.Error:
+                pass
+    except psutil.Error:
+        pass
+
+
+@contextmanager
+def _start_lock(state_root: Path):
+    state_root.mkdir(parents=True, exist_ok=True)
+    with (state_root / "start.lock").open("a+b") as stream:
+        deadline = time.monotonic() + 5.0
+        if os.name == "nt":
+            import msvcrt
+
+            while True:
+                try:
+                    stream.seek(0)
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Could not acquire local engine lock.")
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                try:
+                    stream.seek(0)
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
+            import fcntl
+
+            while True:
+                try:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Could not acquire local engine lock.")
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+
+
+def _env_int(name: str, default: int, *, minimum: int = 0) -> str:
+    raw = os.environ.get(name, "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= minimum:
+                return str(val)
+        except ValueError:
+            pass
+    return str(default)
+
+
+def find_mmproj(model_path: Path = MODEL) -> Path | None:
+    if os.environ.get("DARKWING_QWEN_NO_MMPROJ", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    override = os.environ.get("DARKWING_QWEN_MMPROJ", "").strip()
+    if override:
+        p = Path(override)
+        return p if p.is_file() else None
+    if model_path.parent.is_dir():
+        candidates = sorted(model_path.parent.glob("*mmproj*.gguf"))
+        if candidates:
+            return candidates[0]
+    return None
+
+
+def build_server_command(port: int = PORT) -> list[str]:
+    model_path = _configured_qwen_model()
+    server_override = os.environ.get("DARKWING_LLAMA_SERVER", "").strip()
+    server_path = Path(server_override) if server_override else SERVER
+
+    mmproj = find_mmproj(model_path)
+    default_ctx = 131072 if mmproj is not None else 163840
+    default_kv = "turbo4" if mmproj is not None else "sjkvarn3"
+    ctx = _env_int("DARKWING_QWEN_CTX", default_ctx, minimum=4096)
+    batch = _env_int("DARKWING_QWEN_BATCH", 2048, minimum=128)
+    ubatch = _env_int("DARKWING_QWEN_UBATCH", 512, minimum=32)
+    cache_ram = _env_int("DARKWING_QWEN_CACHE_RAM", 0, minimum=0)
+    spec_max = _env_int("DARKWING_QWEN_SPEC_MAX", 6, minimum=1)
+    kv_type = os.environ.get("DARKWING_QWEN_KV_TYPE", "").strip() or default_kv
+    spec_type = os.environ.get("DARKWING_QWEN_SPEC_TYPE", "").strip() or "draft-mtp-adaptive"
+
+    cmd = [
+        str(server_path),
+        "-m", str(model_path),
+        "--alias", QWEN_ALIAS,
+        "-c", ctx,
+        "-ngl", "99",
+        "-fa", "on",
+        "-ctk", kv_type,
+        "-ctv", kv_type,
+        "-b", batch,
+        "-ub", ubatch,
+        "-t", "8",
+        "--parallel", "1",
+        "--fit", "off",
+        "--jinja",
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "--cache-ram", cache_ram,
+        "--no-cache-disk",
+        "--spec-type", spec_type,
+        "--spec-draft-n-max", spec_max,
+        "--spec-draft-p-min", "0",
+        "--cache-type-s", "q8_0",
+        "--spec-draft-window", "8192",
+        "--ctx-checkpoints", "24",
+        "--checkpoint-min-step", "4096",
+        "--no-context-shift",
+        "--reasoning", "auto",
+        "--reasoning-budget", _env_int("DARKWING_QWEN_REASONING_BUDGET", 1024, minimum=-1),
+    ]
+    if mmproj is not None:
+        cmd.extend(["--mmproj", str(mmproj)])
+        if os.environ.get("DARKWING_QWEN_MMPROJ_CPU", "").strip().lower() in ("1", "true", "yes"):
+            cmd.append("--no-mmproj-offload")
+    return cmd
+
+
+class _BaseLocalControl:
+    """Shared process-ownership supervisor for local RTX 3090 inference servers."""
+
+    backend_name: str = ""
+    display_name: str = "Local Server"
+    exit_label: str = "Server"
+    log_filename: str = "server.log"
+    default_timeout: float = 120.0
+    poll_interval: float = 0.5
+    include_backend_in_status: bool = True
+
+    def __init__(self, port: int, state_root: Path) -> None:
+        self.port = int(port)
+        self.state_root = state_root
+
+    def _is_healthy(self) -> bool:
+        raise NotImplementedError
+
+    def _build_command(self) -> list[str]:
+        raise NotImplementedError
+
+    def _validate_command(self, cmd: list[str]) -> str | None:
+        raise NotImplementedError
+
+    def _spawn_cwd(self, cmd: list[str]) -> str:
+        return str(Path(cmd[0]).parent)
+
+    def _extra_env(self) -> dict[str, str]:
+        return {}
+
+    def _enrich_ready(self, out: dict, cmd: list[str]) -> dict:
+        return out
+
+    def _status_extra(self) -> dict:
+        if self.include_backend_in_status:
+            return {"backend": self.backend_name, "port": self.port}
+        return {}
+
+    def _active_record(self) -> dict | None:
+        rec = _read_json(self.state_root / "active.json")
+        pid = rec.get("pid")
+        created = rec.get("created")
+        if isinstance(pid, int) and isinstance(created, (int, float)) and _same_process(pid, created):
+            return rec
+        return None
+
+    def status(self) -> dict:
+        extra = self._status_extra()
+        rec = self._active_record()
+        if rec is None:
+            if self._is_healthy():
+                return {"state": "ready", "owned": False, **extra}
+            if _port_busy(self.port):
+                served = _query_served_models(self.port, timeout=0.6)
+                out: dict = {"state": "occupied", "owned": False, **extra}
+                if served is not None:
+                    out["served_models"] = served
+                return out
+            return {"state": "off", "owned": False, **extra}
+        return {
+            "state": "ready" if self._is_healthy() else "loading",
+            "owned": True,
+            "pid": rec["pid"],
+            "instance_id": rec.get("instance_id"),
+            **extra,
+        }
+
+    def start(self, *, wait: bool = False, timeout: float | None = None) -> dict:
+        eff_timeout = self.default_timeout if timeout is None else float(timeout)
+        launch = self._start_if_off()
+        if not wait or launch["state"] != "loading":
+            return launch
+        try:
+            ready = self.wait_ready(timeout=eff_timeout)
+        except BaseException:
+            self.stop_if_started(launch)
+            raise
+        if ready["state"] != "ready":
+            self.stop_if_started(launch)
+        ready["started_by_call"] = bool(
+            launch.get("started_by_call")
+            and ready.get("instance_id") == launch["instance_id"]
+            and ready["state"] == "ready"
+        )
+        return ready
+
+    def _start_if_off(self) -> dict:
+        with _start_lock(self.state_root):
+            cur = self.status()
+            if cur["state"] != "off":
+                return cur
+
+            cmd = self._build_command()
+            err = self._validate_command(cmd)
+            if err is not None:
+                return {"state": "failed", "owned": False, "detail": err}
+
+            inst_dir = self.state_root / "instances" / uuid4().hex
+            inst_dir.mkdir(parents=True, exist_ok=True)
+            log_path = inst_dir / self.log_filename
+
+            env = os.environ.copy()
+            env["PATH"] = os.pathsep.join((
+                str(LAB_ROOT / "cuda" / "bin" / "x64"),
+                str(LAB_ROOT / "cuda" / "bin"),
+                env.get("PATH", ""),
+            ))
+            env.update(self._extra_env())
+
+            log_fh = log_path.open("ab")
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=self._spawn_cwd(cmd),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            finally:
+                log_fh.close()
+
+            try:
+                created = psutil.Process(proc.pid).create_time()
+            except psutil.Error:
+                return {"state": "failed", "owned": False, "detail": f"{self.exit_label} exited immediately"}
+
+            _atomic_json(
+                self.state_root / "active.json",
+                {"pid": proc.pid, "created": created, "log": str(log_path), "cmd": cmd, "instance_id": inst_dir.name},
+            )
+            return {
+                "state": "loading",
+                "owned": True,
+                "pid": proc.pid,
+                "instance_id": inst_dir.name,
+                "started_by_call": True,
+                **self._status_extra(),
+            }
+
+    def wait_ready(self, timeout: float | None = None) -> dict:
+        eff_timeout = self.default_timeout if timeout is None else float(timeout)
+        deadline = time.monotonic() + eff_timeout
+        while time.monotonic() < deadline:
+            st = self.status()
+            if st["state"] == "ready":
+                return st
+            if st["state"] in ("off", "failed"):
+                return {"state": "failed", "owned": False, "detail": f"{self.exit_label} exited during startup"}
+            time.sleep(self.poll_interval)
+        return {"state": "failed", "owned": True, "detail": f"Timed out after {eff_timeout}s ({self.display_name})"}
+
+    def ensure_running(self, *, start_if_stopped: bool = True, timeout: float | None = None) -> dict:
+        """Return ready status dict (including ``base_url``), starting the server if requested."""
+        eff_timeout = self.default_timeout if timeout is None else float(timeout)
+        st = self.status()
+        if st["state"] == "off" and start_if_stopped:
+            st = self.start(wait=True, timeout=eff_timeout)
+        elif st["state"] == "loading":
+            st = self.wait_ready(timeout=eff_timeout)
+        if st.get("state") != "ready":
+            raise RuntimeError(f"{self.display_name} failed to become ready: {st}")
+        cmd = self._build_command()
+        out = dict(st)
+        out.setdefault("started_by_call", False)
+        out["base_url"] = f"http://127.0.0.1:{self.port}/v1"
+        out["backend"] = self.backend_name
+        return self._enrich_ready(out, cmd)
+
+    def stop_if_started(self, launch: dict, timeout: float = 20.0) -> dict:
+        """Release only the same process launched by the caller that holds this receipt."""
+        instance = launch.get("instance_id")
+        if not launch.get("started_by_call") or not instance:
+            return self.status()
+        return self.stop(timeout=timeout, expected_instance=instance)
+
+    def stop(self, timeout: float = 20.0, *, expected_instance: str | None = None) -> dict:
+        with _start_lock(self.state_root):
+            rec = self._active_record()
+            if expected_instance is not None and (rec is None or rec.get("instance_id") != expected_instance):
+                return self.status()
+            if rec is not None:
+                _terminate_tree(rec["pid"])
+            active_path = self.state_root / "active.json"
+            try:
+                active_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            deadline = time.monotonic() + float(timeout)
+            while time.monotonic() < deadline and _port_busy(self.port):
+                time.sleep(0.2)
+            return self.status()
+
+
+class QwenControl(_BaseLocalControl):
+    """Own and cleanly manage the local llama-server instance."""
+
+    backend_name = "qwen"
+    display_name = "Local Qwen"
+    exit_label = "llama-server"
+    log_filename = "server.log"
+    default_timeout = 120.0
+    poll_interval = 0.3
+    include_backend_in_status = False
+
+    def __init__(self, port: int = PORT, state_root: Path | None = None) -> None:
+        super().__init__(port=port, state_root=state_root or _state_root())
+
+    def _is_healthy(self) -> bool:
+        return _healthy(self.port)
+
+    def _build_command(self) -> list[str]:
+        return build_server_command(self.port)
+
+    def _validate_command(self, cmd: list[str]) -> str | None:
+        if not Path(cmd[0]).is_file():
+            return f"llama-server not found: {cmd[0]}"
+        if not Path(cmd[2]).is_file():
+            return f"Model GGUF not found: {cmd[2]}"
+        return None
+
+    def _extra_env(self) -> dict[str, str]:
+        return {"LLAMA_MTP_DRAFT_COMPUTE_LEAN": "1"}
+
+    def _enrich_ready(self, out: dict, cmd: list[str]) -> dict:
+        out["model"] = QWEN_ALIAS
+        out["vision_enabled"] = "--mmproj" in cmd
+        out["n_ctx"] = int(cmd[cmd.index("-c") + 1]) if "-c" in cmd else 131072
+        out["kv_cache"] = cmd[cmd.index("-ctk") + 1] if "-ctk" in cmd else "turbo4"
+        return out
+
+
+STRATA_PORT = int(os.environ.get("DARKWING_STRATA_PORT", "8080") or 8080)
+STRATA_MODEL = os.environ.get("DARKWING_STRATA_MODEL", "qwen3.8-flash-next-iq3_xxs").strip() or "qwen3.8-flash-next-iq3_xxs"
+STRATA_DIR = LAB_ROOT / "Strata"
+STRATA_PYTHON = LAB_ROOT / ".venv" / "Scripts" / "python.exe"
+STRATA_SERVER = STRATA_DIR / "serve" / "server.py"
+STRATA_CONFIG = STRATA_DIR / "strata-flash-iq3_xxs.json"
+
+
+def _strata_state_root() -> Path:
+    return get_darkwing_home() / "strata-service"
+
+
+def _strata_healthy(port: int, expected_model: str = STRATA_MODEL) -> bool:
+    if not _port_busy(port):
+        return False
+    served = _query_served_models(port, timeout=1.2)
+    if not served or not _matches_expected_model(served, expected_model):
+        return False
+    return True
+
+
+def build_strata_command(port: int = STRATA_PORT) -> list[str]:
+    py = Path(os.environ.get("DARKWING_STRATA_PYTHON", "").strip() or str(STRATA_PYTHON))
+    srv = Path(os.environ.get("DARKWING_STRATA_SERVER", "").strip() or str(STRATA_SERVER))
+    cfg = Path(os.environ.get("DARKWING_STRATA_CONFIG", "").strip() or str(STRATA_CONFIG))
+    return [
+        str(py),
+        str(srv),
+        "--engine", "strata",
+        "--config", str(cfg),
+        "--port", str(port),
+    ]
+
+
+class StrataControl(_BaseLocalControl):
+    """Own and cleanly manage the local Strata Flash 125B server instance."""
+
+    backend_name = "strata"
+    display_name = "Local Strata Flash"
+    exit_label = "Strata server"
+    log_filename = "strata.log"
+    default_timeout = 180.0
+    poll_interval = 0.5
+
+    def __init__(self, port: int = STRATA_PORT, state_root: Path | None = None) -> None:
+        super().__init__(port=port, state_root=state_root or _strata_state_root())
+
+    def _is_healthy(self) -> bool:
+        return _strata_healthy(self.port, expected_model=STRATA_MODEL)
+
+    def _build_command(self) -> list[str]:
+        return build_strata_command(self.port)
+
+    def _validate_command(self, cmd: list[str]) -> str | None:
+        if not Path(cmd[0]).is_file():
+            return f"Strata Python not found: {cmd[0]}"
+        if not Path(cmd[1]).is_file():
+            return f"Strata server.py not found: {cmd[1]}"
+        if len(cmd) > 5 and not Path(cmd[5]).is_file():
+            return f"Strata config not found: {cmd[5]}"
+        return None
+
+    def _spawn_cwd(self, cmd: list[str]) -> str:
+        return str(STRATA_DIR if STRATA_DIR.is_dir() else Path(cmd[1]).parent)
+
+    def _enrich_ready(self, out: dict, cmd: list[str]) -> dict:
+        out["model"] = STRATA_MODEL
+        out["n_ctx"] = 65536
+        cfg_data = _read_json(Path(cmd[5])) if len(cmd) > 5 else {}
+        out["vision_enabled"] = bool(isinstance(cfg_data.get("vision"), dict) and cfg_data["vision"].get("mmproj"))
+        return out
+
+
+QWEN4_PORT = int(os.environ.get("DARKWING_QWEN4_PORT", "8084") or 8084)
+QWEN4_MODEL = os.environ.get("DARKWING_QWEN4_MODEL", "qwen4-35b-a3b-ud-iq4_xs").strip() or "qwen4-35b-a3b-ud-iq4_xs"
+_QWEN4_V0226_DIR = LAB_ROOT / "Strata-v0.2.26"
+_QWEN4_LEGACY_DIR = LAB_ROOT / "Strata-qwen4"
+QWEN4_DIR = _QWEN4_V0226_DIR if (_QWEN4_V0226_DIR / "strata-qwen4-35b-a3b.json").is_file() else _QWEN4_LEGACY_DIR
+QWEN4_PYTHON = LAB_ROOT / ".venv" / "Scripts" / "python.exe"
+QWEN4_SERVER = (
+    QWEN4_DIR / "repo" / "terminal" / "serve" / "server.py"
+    if (QWEN4_DIR / "repo" / "terminal" / "serve" / "server.py").is_file()
+    else QWEN4_DIR / "terminal" / "serve" / "server.py"
+)
+QWEN4_CONFIG = QWEN4_DIR / "strata-qwen4-35b-a3b.json"
+
+
+def _qwen4_state_root() -> Path:
+    return get_darkwing_home() / "qwen4-service"
+
+
+def _extract_strata_arg(cfg_data: dict, flag: str, default: str) -> str:
+    args = cfg_data.get("args")
+    if isinstance(args, list):
+        for i, tok in enumerate(args):
+            if str(tok) == flag and i + 1 < len(args):
+                return str(args[i + 1])
+    return default
+
+
+def build_qwen4_command(port: int = QWEN4_PORT) -> list[str]:
+    py = Path(os.environ.get("DARKWING_QWEN4_PYTHON", "").strip() or str(QWEN4_PYTHON))
+    srv = Path(os.environ.get("DARKWING_QWEN4_SERVER", "").strip() or str(QWEN4_SERVER))
+    cfg = Path(os.environ.get("DARKWING_QWEN4_CONFIG", "").strip() or str(QWEN4_CONFIG))
+    return [
+        str(py),
+        str(srv),
+        "--engine", "strata",
+        "--config", str(cfg),
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "--no-api-key",
+    ]
+
+
+class Qwen4Control(_BaseLocalControl):
+    """Own and cleanly manage the local Qwen4-35B-A3B (Official Strata v0.2.26, 256K int8 KV + MTP + CPU Vision) server."""
+
+    backend_name = "qwen4"
+    display_name = "Local Qwen4-35B-A3B"
+    exit_label = "Qwen4-35B-A3B server"
+    log_filename = "qwen4.log"
+    default_timeout = 240.0
+    poll_interval = 0.5
+
+    def __init__(self, port: int = QWEN4_PORT, state_root: Path | None = None) -> None:
+        super().__init__(port=port, state_root=state_root or _qwen4_state_root())
+
+    def _is_healthy(self) -> bool:
+        return _strata_healthy(self.port, expected_model=QWEN4_MODEL)
+
+    def _build_command(self) -> list[str]:
+        return build_qwen4_command(self.port)
+
+    def _validate_command(self, cmd: list[str]) -> str | None:
+        if not Path(cmd[0]).is_file():
+            return f"Qwen4 Python not found: {cmd[0]}"
+        if not Path(cmd[1]).is_file():
+            return f"Strata Qwen4 server.py not found: {cmd[1]}"
+        if len(cmd) > 5 and not Path(cmd[5]).is_file():
+            return f"Qwen4 Strata config not found: {cmd[5]}"
+        return None
+
+    def _spawn_cwd(self, cmd: list[str]) -> str:
+        return str(Path(cmd[1]).parent)
+
+    def _extra_env(self) -> dict[str, str]:
+        srv = Path(os.environ.get("DARKWING_QWEN4_SERVER", "").strip() or str(QWEN4_SERVER))
+        term_dir = srv.parent.parent  # .../terminal
+        bin_dir = QWEN4_DIR / "bin"
+        extra: dict[str, str] = {"PYTHONPATH": str(term_dir), "CUDA_VISIBLE_DEVICES": "0"}
+        if bin_dir.is_dir():
+            extra["PATH"] = os.pathsep.join((str(bin_dir), os.environ.get("PATH", "")))
+        return extra
+
+    def _enrich_ready(self, out: dict, cmd: list[str]) -> dict:
+        cfg_data = _read_json(Path(cmd[5])) if len(cmd) > 5 else {}
+        out["model"] = str(cfg_data.get("model_name") or QWEN4_MODEL)
+        out["n_ctx"] = int(_extract_strata_arg(cfg_data, "--max-context", "262144") or 262144)
+        out["kv_cache"] = _extract_strata_arg(cfg_data, "--kv", "int8")
+        out["max_output_tokens"] = 32768
+        out["vision_enabled"] = bool(isinstance(cfg_data.get("vision"), dict) and cfg_data["vision"].get("mmproj"))
+        return out
+
+
+ENGINE_SPECS: dict[str, dict[str, object]] = {
+    "qwen4": {
+        "key": "qwen4",
+        "label": "Qwen4 35B-A3B",
+        "short": "Qwen4 35B",
+        "model": QWEN4_MODEL,
+        "port": QWEN4_PORT,
+        "context_length": 262144,
+        "max_output_tokens": 32768,
+        "kv": "int8",
+        "speed": "~260–308 tok/s",
+        "note": "256K int8 KV · Native MTP · CPU Vision · Best daily driver",
+    },
+    "qwen": {
+        "key": "qwen",
+        "label": "Qwen3.8 27B",
+        "short": "Qwen 27B",
+        "model": QWEN_ALIAS,
+        "port": PORT,
+        "context_length": 131072,
+        "max_output_tokens": 12288,
+        "kv": "turbo4",
+        "speed": "~72 tok/s",
+        "note": "128K turbo4 KV · GPU Vision · Low RAM (~14 GB)",
+    },
+    "strata": {
+        "key": "strata",
+        "label": "Flash-Next 125B",
+        "short": "Flash 125B",
+        "model": STRATA_MODEL,
+        "port": STRATA_PORT,
+        "context_length": 65536,
+        "max_output_tokens": 12288,
+        "kv": "k8v4",
+        "speed": "~88–95 tok/s",
+        "note": "64K k8v4 KV · 125B MoE · Hard algorithmic ceiling",
+    },
+}
+
+ENGINE_ALIASES: dict[str, str] = {
+    "qwen4": "qwen4",
+    "q4": "qwen4",
+    "35b": "qwen4",
+    "qwen4-35b": "qwen4",
+    "qwen4-35b-a3b": "qwen4",
+    "qwen": "qwen",
+    "huihui": "qwen",
+    "qwen27": "qwen",
+    "27b": "qwen",
+    "qwen3.8": "qwen",
+    "strata": "strata",
+    "flash": "strata",
+    "flash125": "strata",
+    "125b": "strata",
+    "flash-next": "strata",
+}
+
+
+def resolve_engine_key(name: str) -> str | None:
+    return ENGINE_ALIASES.get((name or "").strip().lower())
+
+
+def has_managed_local_engines(statuses: dict[str, dict] | None = None) -> bool:
+    """Return True if any managed local GPU runtime (Strata/llamAmpere) is running or installed on disk."""
+    if statuses:
+        for st in statuses.values():
+            if isinstance(st, dict) and st.get("state") in ("ready", "loading"):
+                return True
+    return any(
+        p.is_file()
+        for p in (QWEN4_CONFIG, QWEN4_SERVER, STRATA_CONFIG, STRATA_SERVER, SERVER)
+    )
+
+
+_GPU_SWITCH_LOCK = threading.Lock()
+
+
+class LocalEngineHub:
+    """Single-GPU coordinator over Qwen4-35B-A3B, Qwen3.8-27B, and Strata Flash-Next 125B.
+
+    Enforces VRAM mutual exclusion across all three 24 GB models on RTX 3090 (both
+    across threads in-process and across separate CLI/Web processes via a lock file).
+    """
+
+    def __init__(
+        self,
+        *,
+        qwen4: Qwen4Control | None = None,
+        qwen: QwenControl | None = None,
+        strata: StrataControl | None = None,
+        lock_root: Path | None = None,
+    ) -> None:
+        self.qwen4 = qwen4 or Qwen4Control()
+        self.qwen = qwen or QwenControl()
+        self.strata = strata or StrataControl()
+        self._lock_root = lock_root or (get_darkwing_home() / "gpu-switch")
+
+    def controller(self, key: str) -> Qwen4Control | QwenControl | StrataControl:
+        resolved = resolve_engine_key(key)
+        if resolved == "qwen4":
+            return self.qwen4
+        if resolved == "qwen":
+            return self.qwen
+        if resolved == "strata":
+            return self.strata
+        raise ValueError(f"Unknown local engine: {key!r} (expected qwen4, qwen, or strata)")
+
+    def statuses(self) -> dict[str, dict]:
+        from concurrent.futures import ThreadPoolExecutor
+
+        ctrls = {"qwen4": self.qwen4, "qwen": self.qwen, "strata": self.strata}
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            futs = {k: ex.submit(c.status) for k, c in ctrls.items()}
+            return {k: fut.result() for k, fut in futs.items()}
+
+    def active_engine(self) -> tuple[str | None, dict | None]:
+        sts = self.statuses()
+        for key in ("qwen4", "qwen", "strata"):
+            if sts[key].get("state") == "ready":
+                return key, sts[key]
+        for key in ("qwen4", "qwen", "strata"):
+            if sts[key].get("state") == "loading":
+                return key, sts[key]
+        return None, None
+
+    def stop_others(self, keep_key: str) -> None:
+        keep = resolve_engine_key(keep_key)
+        for key in ("qwen4", "qwen", "strata"):
+            if key == keep:
+                continue
+            ctrl = self.controller(key)
+            if ctrl.status().get("state") in ("ready", "loading"):
+                ctrl.stop()
+
+    def switch_to(self, key: str, *, agent=None, timeout: float = 240.0) -> dict:
+        resolved = resolve_engine_key(key)
+        if resolved is None:
+            raise ValueError(f"Unknown engine: {key!r}")
+        with _GPU_SWITCH_LOCK, _start_lock(self._lock_root):
+            self.stop_others(resolved)
+            ctrl = self.controller(resolved)
+            st = ctrl.ensure_running(start_if_stopped=True, timeout=timeout)
+            spec = ENGINE_SPECS[resolved]
+            port = getattr(ctrl, "port", None) or spec["port"]
+            base_url = str(st.get("base_url") or f"http://127.0.0.1:{port}/v1")
+            model = str(st.get("model") or spec["model"])
+            n_ctx = int(st.get("n_ctx") or spec["context_length"])
+            max_out = int(st.get("max_output_tokens") or spec["max_output_tokens"])
+            if agent is not None:
+                agent.switch_backend(
+                    base_url=base_url,
+                    model=model,
+                    context_length=n_ctx,
+                    max_output_tokens=max_out,
+                )
+            out = dict(st)
+            out["engine_key"] = resolved
+            out["label"] = spec["label"]
+            out["base_url"] = base_url
+            out["model"] = model
+            out["n_ctx"] = n_ctx
+            out["max_output_tokens"] = max_out
+            return out
+
+    def stop_all(self) -> dict[str, dict]:
+        with _GPU_SWITCH_LOCK, _start_lock(self._lock_root):
+            return {
+                "qwen4": self.qwen4.stop(),
+                "qwen": self.qwen.stop(),
+                "strata": self.strata.stop(),
+            }

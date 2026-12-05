@@ -1,0 +1,1605 @@
+"""Standalone DarkwingAgent: OpenAI-compatible local-first coding & vision agent loop."""
+
+from __future__ import annotations
+
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import functools
+import json
+import mimetypes
+import os
+from pathlib import Path
+import threading
+import time
+from typing import Any, Callable, Optional
+import uuid
+
+from openai import OpenAI
+
+from darkwing.config import AgentSettings, env_flag, get_darkwing_home, load_config
+from darkwing.core.compactor import compact_conversation
+from darkwing.core.epoch_archive import (
+    EpochArchiveStore,
+    default_archive_path,
+    epoch_archive_enabled,
+    pack_aged_tool_results,
+)
+from darkwing.core.forensic_audit import (
+    check_workspace_write_provenance,
+    forensic_audit_tool,
+    run_contract_audit,
+)
+from darkwing.core.skill_distiller import distill_session_skill
+from darkwing.core.memory_store import MemoryStore
+from darkwing.core.micro_compact import micro_compact_superseded_reads
+from darkwing.core.mmu import SQLiteMMUStore, decode_tool_receipt
+from darkwing.core.project_context import (
+    ProjectContextResult,
+    ensure_project_darkwing_md,
+    format_project_context_block,
+)
+from darkwing.core.prompt_builder import build_system_prompt, luna_handoff_prompt, qwen_handoff_prompt
+from darkwing.core.sessions import SessionConflictError, SessionStore
+from darkwing.core.skills import discover_skills
+from darkwing.core.verifier import (
+    SPEC_FIRST_PROTOCOL_BLOCK,
+    TurnEvidenceTracker,
+    auto_verify_enabled,
+    check_pre_finish_gate,
+    format_live_hud_footer,
+    is_greenfield_build,
+    run_fresh_verifier,
+)
+from darkwing.providers import (
+    HarmonizedAnthropicClient,
+    HarmonizedCodexAppServerClient,
+    HarmonizedOpenAIClient,
+    build_harmonized_client,
+    get_provider_spec,
+)
+from darkwing.runtime.adaptive_thinking import (
+    apply_adaptive_thinking_kwargs,
+    is_llamacpp_model,
+    is_qwen4_model,
+)
+from darkwing.runtime.local_qwen import QWEN_ALIAS
+from darkwing.runtime.hybrid_router import (
+    HybridRouteDecision,
+    decide_hybrid_route,
+    hybrid_router_enabled,
+    local_only_enforced,
+    local_primary_available,
+    luna_request_history,
+    prepare_luna_kwargs,
+)
+from darkwing.runtime.llamacpp_guard import (
+    detect_local_context_length,
+    is_dead_loopback_connection_error,
+    is_loopback_listening,
+    measure_exact_local_context,
+    parse_loopback_base,
+    wait_for_slot_idle,
+)
+from darkwing.tools.command_guard import ApprovalCallback
+from darkwing.tools.delegate_tool import DelegationManager
+from darkwing.tools.file_ops import patch_receipt_sink
+from darkwing.tools.patch_publication import prepared_write_journal
+from darkwing.tools.registry import DEFAULT_DEFERRED, ToolRegistry
+from darkwing.tools.terminal_tool import TerminalManager, reactive_wakeup_enabled
+from darkwing.tools.todo_tool import TodoTracker, last_checklist_receipt
+from darkwing.tools.turn_undo import TurnUndoManager
+
+_READ_ONLY_TOOLS = frozenset({"read_file", "search_files", "read_archive", "tool_search"})
+_WRITE_TOOLS = frozenset({"write_file", "patch"})
+
+
+def _format_exploration_nudge(no_write_streak: int) -> str:
+    """Short KV-cache-safe tail nudge after long read/analysis streaks with zero file edits."""
+    return (
+        f"\n[exploration_nudge: {no_write_streak} consecutive tool calls with 0 file writes in this turn. "
+        "If you already have enough verified evidence, transition to writing deliverables or presenting your final answer now; "
+        "if this is purely a research/inspection question, ignore this note and continue cleanly.]"
+    )
+
+
+def encode_image_data_url(image_path: str | Path) -> str:
+    """Encode a local image file as a base64 ``data:image/...`` URI for native multimodal LLMs."""
+    p = Path(image_path).expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"Image not found: {image_path}")
+    mime, _ = mimetypes.guess_type(str(p))
+    if not mime or not mime.startswith("image/"):
+        mime = "image/png"
+    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def build_user_content(text: str, image_paths: Optional[list[str | Path]] = None) -> Any:
+    if not image_paths:
+        return text
+    parts: list[dict[str, Any]] = []
+    for img in image_paths:
+        parts.append({"type": "image_url", "image_url": {"url": encode_image_data_url(img)}})
+    parts.append({"type": "text", "text": text or "Describe this image."})
+    return parts
+
+
+def _estimate_tokens(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> int:
+    total_chars = len(json.dumps(tools, ensure_ascii=False)) if tools else 0
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, str):
+            total_chars += len(c)
+        elif isinstance(c, list):
+            for p in c:
+                if isinstance(p, dict):
+                    if p.get("type") == "text":
+                        total_chars += len(str(p.get("text") or ""))
+                    elif p.get("type") == "image_url":
+                        total_chars += 4000  # ~1000 vision tokens heuristic
+        if m.get("tool_calls"):
+            total_chars += len(json.dumps(m["tool_calls"], ensure_ascii=False))
+    return max(1, total_chars // 4)
+
+
+def _format_bg_notifications(events: list[dict[str, Any]]) -> str:
+    blocks = []
+    for ev in events:
+        blocks.append(
+            f"[Background job completed]\n"
+            f"job_id: {ev.get('job_id')}\n"
+            f"command: {ev.get('command')}\n"
+            f"exit_code: {ev.get('exit_code')}\n"
+            f"elapsed_s: {ev.get('elapsed_s')}\n"
+            f"output:\n{ev.get('output', '')}"
+        )
+    return "\n\n".join(blocks)
+
+
+class DarkwingAgent:
+    """Clean, standalone local-first Darkwing agent loop."""
+
+    def __init__(
+        self,
+        *,
+        settings: Optional[AgentSettings] = None,
+        config: Optional[dict[str, Any]] = None,
+        home: Optional[Path] = None,
+        cwd: Optional[str] = None,
+        model: Optional[str] = None,
+        provider: Optional[str] = None,
+        protocol: Optional[str] = None,
+        profile: Optional[str] = None,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        max_iterations: Optional[int] = None,
+        session_id: Optional[str] = None,
+        allow_delegate: bool = True,
+        enable_memory: bool = True,
+        enable_sessions: bool = True,
+        auto_init_project_md: bool = False,
+        extra_instructions: str = "",
+        on_token: Optional[Callable[[str], None]] = None,
+        on_reasoning: Optional[Callable[[str], None]] = None,
+        on_tool_call: Optional[Callable[[str, dict[str, Any]], None]] = None,
+        on_tool_result: Optional[Callable[[str, str], None]] = None,
+        on_usage: Optional[Callable[[dict[str, Any]], None]] = None,
+        confirm_destructive: Optional[ApprovalCallback] = None,
+        client: Optional[Any] = None,
+        force_local_only: bool = False,
+    ) -> None:
+        self.home = Path(home) if home is not None else get_darkwing_home()
+        self.config = config if config is not None else load_config(self.home)
+        self.settings = settings or AgentSettings.from_config(
+            self.config,
+            cwd=cwd,
+            model=model,
+            provider=provider,
+            protocol=protocol,
+            profile=profile,
+            base_url=base_url,
+            api_key=api_key,
+            max_iterations=max_iterations,
+            session_id=session_id or f"dw_{uuid.uuid4().hex[:12]}",
+        )
+        if not self.settings.session_id:
+            self.settings.session_id = f"dw_{uuid.uuid4().hex[:12]}"
+        if cwd:
+            self.settings.cwd = str(cwd)
+        self.cwd = str(Path(self.settings.cwd).resolve())
+        self.settings.cwd = self.cwd
+
+        self.on_token = on_token
+        self.on_reasoning = on_reasoning
+        self.on_tool_call = on_tool_call
+        self.on_tool_result = on_tool_result
+        self.on_usage = on_usage
+        self.extra_instructions = extra_instructions
+
+        self._client = client or build_harmonized_client(
+            provider=self.settings.provider,
+            base_url=self.settings.base_url,
+            api_key=self.settings.api_key,
+            api_key_env=self.settings.api_key_env,
+            profile_name=self.settings.profile,
+            model=self.settings.model,
+            protocol=self.settings.protocol,
+            cwd=self.cwd,
+            timeout=180.0,
+            openai_cls=OpenAI,
+        )
+        self._force_local_only: bool = bool(force_local_only)
+        self._luna_clients: dict[tuple[str, str], OpenAI] = {}
+        self._luna_batches: dict[str, set[tuple[str, ...]]] = {}
+
+        # Per-session stores & managers
+        self.archive_store = (
+            EpochArchiveStore(default_archive_path(self.home, self.settings.session_id))
+            if epoch_archive_enabled()
+            else None
+        )
+        mem_cfg = self.config.get("memory") or {}
+        self.memory_store = (
+            MemoryStore(
+                home=self.home,
+                memory_char_limit=int(mem_cfg.get("memory_char_limit") or 2400),
+                user_char_limit=int(mem_cfg.get("user_char_limit") or 1400),
+            )
+            if (enable_memory and mem_cfg.get("enabled", True))
+            else None
+        )
+        self.session_store = SessionStore(self.home / "sessions.sqlite3") if enable_sessions else None
+        self._recover_tool_intent = env_flag("DARKWING_EXPERIMENTAL_TOOL_RECOVERY")
+        feat_cfg = self.config.get("features") or {}
+        mmu_enabled = env_flag("DARKWING_MMU_PAGING", bool(feat_cfg.get("mmu_paging", True)))
+        self.mmu: Optional[SQLiteMMUStore] = (
+            SQLiteMMUStore(
+                session_db_path=(self.home / "archives" / f"mmu_{self.settings.session_id}.sqlite3") if enable_sessions else None,
+                scar_db_path=(self.home / "memories" / "scar_tissue.sqlite3") if enable_memory else None,
+            )
+            if mmu_enabled
+            else None
+        )
+        self._detected_local_ctx: Optional[int] = None
+        self._last_actual_prompt_tokens: int = 0
+        self._cancel_event = threading.Event()
+        self._active_stream: Any = None
+        self.undo_mgr = TurnUndoManager(savepoint_rollback=bool(feat_cfg.get("savepoint_rollback", True)))
+        self.terminal_mgr = TerminalManager(
+            self.cwd,
+            session_id=self.settings.session_id,
+            archive_store=self.archive_store,
+            confirm_destructive=confirm_destructive,
+            cancel_event=self._cancel_event,
+        )
+
+        def _child_factory(**kw: Any) -> "DarkwingAgent":
+            return DarkwingAgent(
+                config=self.config,
+                home=self.home,
+                cwd=kw.get("cwd", self.cwd),
+                model=kw.get("model", self.settings.model),
+                provider=kw.get("provider", self.settings.provider),
+                protocol=kw.get("protocol", self.settings.protocol),
+                profile=kw.get("profile", self.settings.profile),
+                base_url=kw.get("base_url", self.settings.base_url),
+                api_key=kw.get("api_key", self.settings.api_key),
+                max_iterations=kw.get("max_iterations", 50),
+                allow_delegate=False,
+                enable_memory=False,
+                enable_sessions=False,
+                force_local_only=bool(kw.get("force_local_only", False)) or self._force_local_only,
+            )
+
+        self.delegation_mgr = (
+            DelegationManager(
+                cwd=self.cwd,
+                primary_model=self.settings.model,
+                primary_base_url=self.settings.base_url,
+                agent_factory=_child_factory,
+                undo_mgr=self.undo_mgr,
+            )
+            if allow_delegate
+            else None
+        )
+
+        def _run_forensic(
+            *,
+            files: list[str],
+            symptom_or_log: str = "",
+            log_file: str = "",
+            mode: str = "crash",
+            host_dir: str = "",
+        ) -> str:
+            return forensic_audit_tool(
+                client=self._client,
+                model=self.settings.model,
+                cwd=self.cwd,
+                files=files,
+                symptom_or_log=symptom_or_log,
+                log_file=log_file,
+                mode=mode,
+                host_dir=host_dir,
+            )
+
+        deferred_cfg = self.config.get("deferred_tools")
+        deferred_set = set(deferred_cfg) if isinstance(deferred_cfg, list) else set(DEFAULT_DEFERRED)
+        self.registry = ToolRegistry(
+            cwd=self.cwd,
+            terminal_mgr=self.terminal_mgr,
+            archive_store=self.archive_store,
+            memory_store=self.memory_store,
+            undo_mgr=self.undo_mgr,
+            delegation_mgr=self.delegation_mgr,
+            deferred_names=deferred_set,
+            allow_delegate=allow_delegate,
+            home=self.home,
+            on_skill_saved=self.reload_skills,
+            mmu=self.mmu,
+            forensic_runner=_run_forensic,
+        )
+        if self.mmu is not None:
+            self.mmu.hydrate_blobs_into(self.registry.code_kernel._ns)
+
+        self.skills = discover_skills(self.home)
+        self.project_context: ProjectContextResult = ensure_project_darkwing_md(
+            self.cwd,
+            auto_create=auto_init_project_md,
+        )
+        self.system_prompt = self._build_system_prompt()
+        self.messages: list[dict[str, Any]] = []
+        self._bind_checklist()
+        self._session_epoch: int = 0
+        self._session_revision: int = 0
+        self._session_base_len: int = 0
+        self._turn_counter = 0
+        self._last_turn_tracker: Optional[TurnEvidenceTracker] = None
+        self._last_user_prompt: str = ""
+        self._last_reply: str = ""
+
+    def switch_backend(
+        self,
+        *,
+        base_url: str,
+        model: str,
+        provider: Optional[str] = None,
+        protocol: Optional[str] = None,
+        api_key: Optional[str] = None,
+        api_key_env: Optional[str] = None,
+        profile: Optional[str] = None,
+        context_length: Optional[int] = None,
+        max_output_tokens: Optional[int] = None,
+        supports_vision: Optional[bool] = None,
+        thinking_effort: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Hot-switch the active local or cloud backend via the provider harmonization layer."""
+        spec = get_provider_spec(provider, base_url=base_url, model=model)
+        self.settings.provider = spec.id
+        self.settings.protocol = (protocol or spec.protocol or "openai").strip().lower()
+        self.settings.base_url = str(base_url or spec.default_base_url).rstrip("/")
+        self.settings.model = str(model)
+        if api_key is not None:
+            self.settings.api_key = str(api_key)
+        if api_key_env is not None:
+            self.settings.api_key_env = str(api_key_env)
+        if profile is not None:
+            self.settings.profile = str(profile)
+        if context_length and int(context_length) > 0:
+            self.settings.context_length = int(context_length)
+        if max_output_tokens and int(max_output_tokens) > 0:
+            self.settings.max_output_tokens = int(max_output_tokens)
+        if supports_vision is not None:
+            self.settings.supports_vision = bool(supports_vision)
+        if thinking_effort:
+            self.settings.thinking_effort = str(thinking_effort)
+        self._detected_local_ctx = None
+        self._luna_batches.clear()
+        old_client = getattr(self, "_client", None)
+        if old_client is not None and callable(getattr(old_client, "close", None)):
+            try:
+                old_client.close()
+            except Exception:
+                pass
+        self._client = build_harmonized_client(
+            provider=self.settings.provider,
+            base_url=self.settings.base_url,
+            api_key=self.settings.api_key,
+            api_key_env=self.settings.api_key_env,
+            profile_name=self.settings.profile,
+            model=self.settings.model,
+            protocol=self.settings.protocol,
+            cwd=self.cwd,
+            timeout=180.0,
+            openai_cls=OpenAI,
+        )
+        if self.delegation_mgr is not None:
+            self.delegation_mgr.primary_model = self.settings.model
+            self.delegation_mgr.primary_base_url = self.settings.base_url
+        return {
+            "provider": self.settings.provider,
+            "protocol": self.settings.protocol,
+            "profile": self.settings.profile,
+            "base_url": self.settings.base_url,
+            "model": self.settings.model,
+            "context_length": int(self.settings.context_length),
+            "max_output_tokens": int(self.settings.max_output_tokens),
+            "supports_vision": bool(self.settings.supports_vision),
+        }
+
+    def distill_skill(
+        self,
+        *,
+        save: bool = True,
+        skills_root: Optional[Path] = None,
+    ) -> dict[str, Any]:
+        """Distill the current session's compact MMU trace into a reusable SKILL.md."""
+        policy_error = self._primary_policy_error(self._requires_local(self.messages))
+        if policy_error:
+            return {"ok": False, "error": policy_error}
+        res = distill_session_skill(
+            client=self._client,
+            model=self.settings.model,
+            messages=self.messages,
+            mmu=self.mmu,
+            cwd=self.cwd,
+            skills_root=skills_root,
+            save=save,
+        )
+        if res.get("ok") and save:
+            try:
+                self.reload_skills()
+            except Exception:
+                pass
+        return res
+
+    def _build_system_prompt(self) -> str:
+        return build_system_prompt(
+            cwd=self.cwd,
+            memory_store=self.memory_store,
+            skills=self.skills,
+            project_context_block=format_project_context_block(self.project_context),
+            deferred_tools_summary=self.registry.deferred_summary(),
+            extra_instructions=self.extra_instructions,
+        )
+
+    def _primary_request_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if (self.settings.model != QWEN_ALIAS or hybrid_router_enabled() or parse_loopback_base(self.settings.base_url) is None
+                or not messages or messages[0].get("role") != "system"
+                or messages[0].get("content") != self.system_prompt):
+            return messages
+        return [{**messages[0], "content": qwen_handoff_prompt(self.system_prompt)}, *messages[1:]]
+
+    def cancel(self) -> None:
+        """Signal the active turn to abort IMMEDIATELY (closes live HTTP stream + kills active shell cmd)."""
+        self._cancel_event.set()
+        st = self._active_stream
+        if st is not None and hasattr(st, "close"):
+            try:
+                st.close()
+            except Exception:
+                pass
+
+    def init_project_md(self, *, force: bool = False) -> ProjectContextResult:
+        """Create or refresh ``DARKWING.md`` in the project root and reload the frozen system prompt."""
+        self.project_context = ensure_project_darkwing_md(
+            self.cwd,
+            auto_create=True,
+            force_recreate=force,
+        )
+        self.system_prompt = self._build_system_prompt()
+        return self.project_context
+
+    def _get_luna_client(self, base_url: str, api_key: str) -> OpenAI:
+        key = (base_url, api_key)
+        cli = self._luna_clients.get(key)
+        if cli is None:
+            cli = OpenAI(base_url=base_url, api_key=api_key, timeout=180.0, max_retries=0)
+            self._luna_clients[key] = cli
+        return cli
+
+    def _bind_workspace_cwd(self, new_cwd: str) -> None:
+        """Rebind agent & all workspace-scoped tools to `new_cwd` (e.g., when resuming a session from another repo)."""
+        resolved = str(Path(new_cwd).resolve())
+        self.cwd = resolved
+        self.settings.cwd = resolved
+        self.registry.cwd = resolved
+        self.registry.code_kernel.cwd = resolved
+        if self.delegation_mgr is not None:
+            self.delegation_mgr.cwd = resolved
+        self.project_context = ensure_project_darkwing_md(self.cwd, auto_create=False)
+        self.system_prompt = self._build_system_prompt()
+
+    def _switch_archive_store(self, session_id: str) -> None:
+        """Bind EpochArchiveStore to the active session so archives never leak across /new or /resume."""
+        if self.archive_store is not None:
+            self.archive_store = EpochArchiveStore(default_archive_path(self.home, session_id))
+            self.registry.archive_store = self.archive_store
+            self.registry.code_kernel.archive_store = self.archive_store
+        self.terminal_mgr.bind_session(session_id, self.cwd, self.archive_store)
+
+    def _bind_checklist(self) -> None:
+        store = self.session_store
+        sid = self.settings.session_id
+        self.registry.todo_tracker = TodoTracker(functools.partial(store.checklist_items, sid) if store else None)
+        if store and self.messages:
+            legacy = last_checklist_receipt(self.messages)
+            if legacy is not None:
+                store.seed_checklist(sid, legacy)
+
+    def _reset_turn_context(self) -> None:
+        self._last_turn_tracker = None
+        self._last_user_prompt = ""
+        self._last_reply = ""
+        self.registry.active_user_prompt = ""
+        self.registry.force_local_only = self._requires_local(self.messages)
+        self.undo_mgr.reset()
+        self.registry.code_kernel._reset_ns()
+        self._bind_checklist()
+
+    def reset_conversation(self) -> None:
+        self.cancel()
+        reset_thread_fn = getattr(self._client, "reset_thread", None)
+        if callable(reset_thread_fn):
+            reset_thread_fn()
+        self._luna_batches.clear()
+        self._session_epoch += 1
+        # Rebind to a brand-new list (never .clear() in place) so any unwinding prior turn stays isolated!
+        self.messages = []
+        self.settings.session_id = f"dw_{uuid.uuid4().hex[:12]}"
+        self._session_revision = 0
+        self._session_base_len = 0
+        self._reset_turn_context()
+        self._switch_archive_store(self.settings.session_id)
+        if self.mmu is not None:
+            if self.session_store is not None:
+                self.mmu.switch_session_db(self.home / "archives" / f"mmu_{self.settings.session_id}.sqlite3")
+            else:
+                self.mmu.reset_session()
+        self._last_actual_prompt_tokens = 0
+        if self.memory_store is not None:
+            self.memory_store.load_from_disk()
+            self.memory_store.capture_system_prompt_snapshot()
+        self.project_context = ensure_project_darkwing_md(self.cwd, auto_create=False)
+        self.system_prompt = self._build_system_prompt()
+
+    def load_session(self, session_id: str) -> bool:
+        if self.session_store is None:
+            return False
+        if self._recover_tool_intent:
+            archive_path = default_archive_path(self.home, session_id) if self.archive_store is not None else None
+            self.session_store.recover_interrupted(session_id, archive_path=archive_path)
+        msgs, rev = self.session_store.load_messages_with_revision(session_id)
+        if not msgs:
+            return False
+        meta = self.session_store.get_session(session_id)
+        saved_cwd = str((meta or {}).get("cwd") or "").strip()
+        if saved_cwd:
+            if not Path(saved_cwd).is_dir():
+                return False
+        self.cancel()
+        self._session_epoch += 1
+        self.settings.session_id = session_id
+        self._luna_batches.clear()
+        self.messages = list(msgs)
+        self._session_revision = rev
+        self._session_base_len = len(self.messages)
+        self._reset_turn_context()
+        if saved_cwd:
+            self._bind_workspace_cwd(saved_cwd)
+        self._switch_archive_store(session_id)
+        if self.mmu is not None:
+            self.mmu.switch_session_db(self.home / "archives" / f"mmu_{session_id}.sqlite3")
+            self.mmu.hydrate_blobs_into(self.registry.code_kernel._ns)
+        self._last_actual_prompt_tokens = 0
+        return True
+
+    def _auto_verify_active(self) -> bool:
+        env_raw = os.environ.get("DARKWING_AUTO_VERIFY")
+        if env_raw is not None and env_raw.strip() != "":
+            return auto_verify_enabled()
+        feats = self.config.get("features") or {}
+        return bool(feats.get("auto_verify", False))
+
+    def _host_provenance_active(self) -> bool:
+        env_raw = os.environ.get("DARKWING_HOST_PROVENANCE")
+        if env_raw is not None and env_raw.strip() != "":
+            return env_flag("DARKWING_HOST_PROVENANCE", True)
+        feats = self.config.get("features") or {}
+        return bool(feats.get("host_provenance", True))
+
+    def reload_skills(self) -> list:
+        """Re-scan SKILL.md directories and refresh the system prompt."""
+        self.skills = discover_skills(self.home)
+        self.system_prompt = self._build_system_prompt()
+        return self.skills
+
+    def _requires_local(self, messages: list[dict[str, Any]], user_message: str = "") -> bool:
+        return self._force_local_only or local_only_enforced(
+            user_message, *(m.get("content") for m in messages if isinstance(m, dict) and m.get("role") == "user")
+        )
+
+    def _primary_policy_error(self, requires_local: bool) -> str:
+        if requires_local and not local_primary_available(self.settings.model, self.settings.base_url):
+            return "This conversation requires local inference. Select a local model to continue."
+        return ""
+
+    def verify_last_turn(self, target_files: Optional[list[str]] = None) -> dict[str, Any]:
+        """Run a fresh-context independent bug & rubric auditor against the last turn's real evidence."""
+        if not self._last_user_prompt and not target_files:
+            return {"verdict": "SKIP", "passed": True, "report": "No turn has run yet."}
+        policy_error = self._primary_policy_error(self._requires_local(self.messages, self._last_user_prompt))
+        if policy_error:
+            return {"verdict": "ERROR", "passed": False, "report": policy_error}
+        return run_fresh_verifier(
+            client=self._client,
+            model=self.settings.model,
+            base_url=self.settings.base_url,
+            cwd=self.cwd,
+            user_prompt=self._last_user_prompt or "Audit these modified code files for real bugs.",
+            assistant_reply=self._last_reply,
+            tracker=self._last_turn_tracker,
+            undo_mgr=self.undo_mgr,
+            target_files=target_files,
+        )
+
+    def compress_now(self) -> dict[str, Any]:
+        policy_error = self._primary_policy_error(self._requires_local(self.messages))
+        if policy_error:
+            return {"compacted": False, "removed_count": 0, "summary_chars": 0, "error": policy_error}
+        comp_cfg = self.config.get("compression") or {}
+        mmu_snap = self.mmu.compile_world_state(self._last_user_prompt) if self.mmu is not None else ""
+        res = compact_conversation(
+            self.messages,
+            client=self._client,
+            model=self.settings.model,
+            base_url=self.settings.base_url,
+            protect_tail=int(comp_cfg.get("protect_tail_messages") or 6),
+            mmu_snapshot=mmu_snap,
+            archive_store=self.archive_store if self._recover_tool_intent else None,
+        )
+        if res.compacted:
+            self.messages = res.messages
+        out = {
+            "compacted": res.compacted,
+            "removed_count": res.removed_count,
+            "summary_chars": res.summary_chars,
+        }
+        if res.error:
+            out["error"] = res.error
+        return out
+
+    def _apply_context_hygiene(
+        self,
+        tools: list[dict[str, Any]],
+        stats: dict[str, Any],
+        *,
+        messages: Optional[list[dict[str, Any]]] = None,
+    ) -> list[dict[str, Any]]:
+        """Keep KV cache hot via SQLite MMU (when active), else micro-compact/epoch-archive, then hybrid compact."""
+        msgs = self.messages if messages is None else messages
+        if self.mmu is None:
+            mc = micro_compact_superseded_reads(msgs)
+            if mc.compacted_count > 0:
+                msgs[:] = mc.messages
+                stats["micro_compactions"] += mc.compacted_count
+
+            if self.archive_store is not None:
+                ep = pack_aged_tool_results(msgs, self.archive_store)
+                if ep.archived_count > 0:
+                    msgs[:] = ep.messages
+                    stats["epoch_archives"] += ep.archived_count
+
+        comp_cfg = self.config.get("compression") or {}
+        if not comp_cfg.get("enabled", True):
+            return msgs
+        threshold_pct = float(comp_cfg.get("threshold_percent") or 0.72)
+
+        full_msgs = self._primary_request_messages([{"role": "system", "content": self.system_prompt}, *msgs])
+        exact = None
+        if env_flag("DARKWING_EXACT_LOCAL_ADMISSION", True) and parse_loopback_base(self.settings.base_url) is not None:
+            exact = measure_exact_local_context(
+                self.settings.base_url,
+                full_msgs,
+                tools=tools,
+                api_key=self.settings.api_key,
+            )
+        if exact is not None:
+            ctx_limit = exact.n_ctx
+            used_tokens = exact.prompt_tokens
+        else:
+            if self._detected_local_ctx is None and parse_loopback_base(self.settings.base_url) is not None:
+                detected = detect_local_context_length(
+                    self.settings.base_url,
+                    api_key=self.settings.api_key,
+                )
+                self._detected_local_ctx = int(detected) if detected else 0
+            cfg_ctx = int(self.settings.context_length or 131072)
+            ctx_limit = min(cfg_ctx, self._detected_local_ctx) if self._detected_local_ctx else cfg_ctx
+            est_all = _estimate_tokens(full_msgs, tools)
+            tail_est = _estimate_tokens(msgs[-2:], []) if len(msgs) >= 2 else 0
+            used_tokens = max(est_all, self._last_actual_prompt_tokens + tail_est)
+
+        if used_tokens >= int(ctx_limit * threshold_pct):
+            mmu_snap = self.mmu.compile_world_state(self._last_user_prompt) if self.mmu is not None else ""
+            res = compact_conversation(
+                msgs,
+                client=self._client,
+                model=self.settings.model,
+                base_url=self.settings.base_url,
+                protect_tail=int(comp_cfg.get("protect_tail_messages") or 6),
+                mmu_snapshot=mmu_snap,
+                archive_store=self.archive_store if self._recover_tool_intent else None,
+            )
+            if res.api_calls:
+                stats["api_calls"] += res.api_calls
+                stats["prompt_tokens"] += res.prompt_tokens
+                stats["completion_tokens"] += res.completion_tokens
+                stats["cached_tokens"] += res.cached_tokens
+                stats["fresh_input_tokens"] += max(0, res.prompt_tokens - res.cached_tokens)
+            if res.compacted:
+                msgs[:] = res.messages
+                self._last_actual_prompt_tokens = 0
+                stats["compactions"] += 1
+        return msgs
+
+    def _call_model(
+        self,
+        *,
+        full_messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        iteration: int,
+        user_text: str,
+        force_local_only: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, int]]:
+        is_local_llama = (
+            parse_loopback_base(self.settings.base_url) is not None
+            and is_llamacpp_model(self.settings.model)
+        )
+        is_qwen4 = is_qwen4_model(self.settings.model)
+        api_kwargs: dict[str, Any] = {
+            "model": self.settings.model,
+            "messages": full_messages,
+            "tools": tools,
+            "tool_choice": "auto",
+            "max_tokens": int(self.settings.max_output_tokens or 4096),
+        }
+        if is_local_llama and not is_qwen4:
+            # Balanced Qwen 3.8 anti-repetition sampling (llama.cpp); Qwen4 uses official model-card settings below.
+            api_kwargs["temperature"] = 0.6
+            api_kwargs["top_p"] = 0.9
+            api_kwargs["presence_penalty"] = 0.1
+        if self.settings.extra_body:
+            api_kwargs["extra_body"] = dict(self.settings.extra_body)
+        if is_local_llama and not is_qwen4:
+            eb = dict(api_kwargs.get("extra_body") or {})
+            eb.setdefault("dry_multiplier", 0.2)
+            eb.setdefault("dry_base", 1.75)
+            eb.setdefault("dry_allowed_length", 4)
+            api_kwargs["extra_body"] = eb
+
+        thinking_decision = apply_adaptive_thinking_kwargs(
+            api_kwargs,
+            self.messages,
+            base_url=self.settings.base_url,
+            iteration=iteration,
+            base_enabled=self.settings.enable_thinking,
+            effort_mode=self.settings.thinking_effort,
+        )
+        if is_local_llama and is_qwen4:
+            # Official Qwen4-35B-A3B model-card sampling:
+            # - Thinking ON (low/high/xhigh): temp=1.0, top_p=0.95, top_k=20, presence_penalty=0.0
+            # - Thinking OFF (off/fast_lane): temp=0.7, top_p=0.80, top_k=20, presence_penalty=1.5
+            eb = dict(api_kwargs.get("extra_body") or {})
+            eb.setdefault("top_k", 20)
+            api_kwargs["extra_body"] = eb
+            if thinking_decision.enable_thinking:
+                api_kwargs["temperature"] = 1.0
+                api_kwargs["top_p"] = 0.95
+            else:
+                api_kwargs["temperature"] = 0.7
+                api_kwargs["top_p"] = 0.80
+                api_kwargs["presence_penalty"] = 1.5
+
+        # Strictly opt-in hybrid Luna route check (enforces inherited/turn local-only unconditionally!)
+        if self._force_local_only or force_local_only:
+            route = HybridRouteDecision(target="local", reason="local_only_enforced")
+        else:
+            route = decide_hybrid_route(
+                primary_model=self.settings.model,
+                primary_base_url=self.settings.base_url,
+                messages=full_messages,
+                user_message=user_text,
+                iteration=iteration,
+            )
+        local_api_kwargs = dict(api_kwargs)
+        active_client = self._client
+        active_base_url = self.settings.base_url
+        if route.target == "luna" and route.base_url and route.api_key:
+            active_client = self._get_luna_client(route.base_url, route.api_key)
+            active_base_url = route.base_url
+            api_kwargs = prepare_luna_kwargs(api_kwargs, route, session_id=self.settings.session_id)
+
+        native_batches = None
+        if api_kwargs["model"] == "gpt-6-luna" and parse_loopback_base(active_base_url) is not None:
+            native_batches = self._luna_batches.setdefault(active_base_url, set())
+            try:
+                history = luna_request_history(full_messages, native_batches)
+            except ValueError:
+                if route.target != "luna":
+                    raise
+                # Opportunistic hybrid offload saw an incomplete/malformed foreign tool batch: stay on local primary!
+                native_batches = None
+                active_client = self._client
+                active_base_url = self.settings.base_url
+                api_kwargs = local_api_kwargs
+            else:
+                if history and history[0].get("role") == "system" and history[0].get("content") == self.system_prompt:
+                    history[0] = {**history[0], "content": luna_handoff_prompt(self.system_prompt)}
+                api_kwargs["messages"] = history
+
+        if active_client is self._client and parse_loopback_base(active_base_url) is not None:
+            if native_batches is None:
+                api_kwargs["messages"] = self._primary_request_messages(full_messages)
+            if is_loopback_listening(active_base_url, timeout=0.25) is False:
+                raise RuntimeError(
+                    f"Local LLM endpoint {active_base_url} is not listening (connection refused). "
+                    "Run `/setup` or `/models` to select a running local server (Ollama, LM Studio, llama.cpp, Strata, or `/qwen load`) "
+                    "or connect Claude / GPT / Codex, and retry."
+                )
+            wait_for_slot_idle(active_base_url, api_key=self.settings.api_key, timeout=8.0)
+
+        stream_mode = self.on_token is not None or self.on_reasoning is not None
+        if stream_mode:
+            api_kwargs["stream"] = True
+            api_kwargs["stream_options"] = {"include_usage": True}
+
+        if isinstance(active_client, (HarmonizedOpenAIClient, HarmonizedAnthropicClient, HarmonizedCodexAppServerClient)):
+            api_kwargs["_thinking_effort"] = str(self.settings.thinking_effort or "auto")
+
+        try:
+            if not stream_mode:
+                resp = active_client.chat.completions.create(**api_kwargs)
+                choice = resp.choices[0].message
+                msg_dict: dict[str, Any] = {"role": "assistant", "content": choice.content or ""}
+                r_txt = getattr(choice, "reasoning_content", None) or getattr(choice, "reasoning", None)
+                if r_txt:
+                    msg_dict["reasoning_content"] = str(r_txt)
+                    if self.on_reasoning is not None:
+                        self.on_reasoning(str(r_txt))
+                if getattr(choice, "tool_calls", None):
+                    msg_dict["tool_calls"] = [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.function.name,
+                                "arguments": tc.function.arguments or "{}",
+                            },
+                        }
+                        for tc in choice.tool_calls
+                    ]
+                    if native_batches is not None:
+                        native_batches.add(tuple(tc.id for tc in choice.tool_calls))
+                usage = getattr(resp, "usage", None)
+                usage_dict = _extract_usage(usage)
+                return msg_dict, usage_dict
+
+            # Streaming path for responsive interactive CLI
+            stream = active_client.chat.completions.create(**api_kwargs)
+            self._active_stream = stream
+            content_parts: list[str] = []
+            reasoning_parts: list[str] = []
+            tc_acc: dict[int, dict[str, Any]] = {}
+            usage_obj = None
+            cancelled_mid_stream = False
+            try:
+                for chunk in stream:
+                    if self._cancel_event.is_set():
+                        cancelled_mid_stream = True
+                        break
+                    if getattr(chunk, "usage", None) is not None:
+                        usage_obj = chunk.usage
+                    if not getattr(chunk, "choices", None):
+                        continue
+                    delta = chunk.choices[0].delta
+                    rtok = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+                    if rtok:
+                        reasoning_parts.append(rtok)
+                        if self.on_reasoning is not None:
+                            self.on_reasoning(rtok)
+                    tok = getattr(delta, "content", None)
+                    if tok:
+                        content_parts.append(tok)
+                        if self.on_token is not None:
+                            self.on_token(tok)
+                    for tc in getattr(delta, "tool_calls", None) or []:
+                        idx = int(getattr(tc, "index", 0) or 0)
+                        slot = tc_acc.setdefault(
+                            idx,
+                            {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                        )
+                        if getattr(tc, "id", None):
+                            slot["id"] = tc.id
+                        fn = getattr(tc, "function", None)
+                        if fn is not None:
+                            if getattr(fn, "name", None):
+                                slot["function"]["name"] += fn.name
+                            if getattr(fn, "arguments", None):
+                                slot["function"]["arguments"] += fn.arguments
+            except Exception:
+                if self._cancel_event.is_set():
+                    cancelled_mid_stream = True
+                else:
+                    raise
+            finally:
+                self._active_stream = None
+                if cancelled_mid_stream and hasattr(stream, "close"):
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+
+            msg_dict = {"role": "assistant", "content": "".join(content_parts)}
+            if reasoning_parts:
+                msg_dict["reasoning_content"] = "".join(reasoning_parts)
+            # Never emit half-streamed tool_calls on mid-stream cancel (protects message history integrity!)
+            if tc_acc and not cancelled_mid_stream:
+                msg_dict["tool_calls"] = [tc_acc[i] for i in sorted(tc_acc)]
+                if native_batches is not None:
+                    native_batches.add(tuple(tc["id"] for tc in msg_dict["tool_calls"]))
+            return msg_dict, _extract_usage(usage_obj)
+        except Exception as exc:
+            if is_dead_loopback_connection_error(active_base_url, exc):
+                raise RuntimeError(
+                    f"Local LLM endpoint {active_base_url} is not listening (connection refused). "
+                    "Run `/setup` or `/models` to select a running local server (Ollama, LM Studio, llama.cpp, Strata, or `/qwen load`) "
+                    "or connect Claude / GPT / Codex, and retry."
+                ) from exc
+            raise
+
+    def run(
+        self,
+        user_message: str,
+        *,
+        image_paths: Optional[list[str | Path]] = None,
+        max_iterations: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Run one user turn to completion (including multi-step tool loops & reactive wakeups)."""
+        t0 = time.monotonic()
+        self._cancel_event.clear()
+        # Bind this turn strictly to the session & message list that started it (prevents /api/new mid-turn races!)
+        turn_session_id = self.settings.session_id
+        turn_cwd = self.cwd
+        pending_turn_id = None
+        turn_epoch = self._session_epoch
+        turn_expected_rev = self._session_revision
+        turn_base_len = self._session_base_len
+        turn_msgs = self.messages
+        turn_local_only = self._requires_local(turn_msgs, user_message)
+        self.registry.active_user_prompt = user_message
+        self.registry.force_local_only = turn_local_only
+        self._turn_counter += 1
+        self.undo_mgr.begin_turn(f"turn-{self._turn_counter}", label=user_message[:100])
+
+        spec_first_active = (
+            env_flag(
+                "DARKWING_SPEC_FIRST",
+                bool((self.config.get("features") or {}).get("spec_first", True)),
+            )
+            and is_greenfield_build(self.cwd, user_message)
+        )
+        effective_user_msg = (user_message + SPEC_FIRST_PROTOCOL_BLOCK) if spec_first_active else user_message
+        content = build_user_content(effective_user_msg, image_paths=image_paths)
+        turn_msgs.append({"role": "user", "content": content})
+
+        tools = self.registry.active_schemas()
+        raw_limit = max_iterations if max_iterations is not None else self.settings.max_iterations
+        limit_iters = int(raw_limit) if raw_limit is not None else 0  # 0 = unlimited
+        tracker = TurnEvidenceTracker(cwd=self.cwd, user_prompt=user_message)
+        self._last_turn_tracker = tracker
+        self._last_user_prompt = user_message
+        stats: dict[str, Any] = {
+            "api_calls": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "fresh_input_tokens": 0,
+            "compactions": 0,
+            "micro_compactions": 0,
+            "epoch_archives": 0,
+            "prefinish_gate_triggered": False,
+            "provenance_warnings_emitted": 0,
+            "provenance_auto_audit_fired": False,
+            "savepoint_rollbacks": 0,
+            "spec_first_active": spec_first_active,
+            "loop_guards_triggered": 0,
+            "exploration_nudges": 0,
+            "cancelled": False,
+            "max_iterations_reached": False,
+            "tools_used": [],
+        }
+
+        final_response = ""
+        last_turn_text = ""
+        error_msg: Optional[str] = None
+        last_prompt_tokens = 0
+        last_cached_tokens = 0
+        consecutive_loop_guards = 0
+        clean_after_loop = 0
+        empty_thought_recoveries = 0
+        audit_strikes = 0
+        provenance_audit_fired = False
+        max_audit_strikes = max(1, int(os.environ.get("DARKWING_MAX_AUDIT_STRIKES", "3") or 3))
+        explore_nudge_step = max(0, int(os.environ.get("DARKWING_EXPLORATION_NUDGE", "28") or 0))
+        no_write_streak = 0
+        next_explore_nudge_at = explore_nudge_step
+
+        try:
+            policy_error = self._primary_policy_error(turn_local_only)
+            if policy_error:
+                raise ValueError(policy_error)
+            iteration = 0
+            while limit_iters <= 0 or iteration < limit_iters:
+                iteration += 1
+                if self._cancel_event.is_set() or self._session_epoch != turn_epoch:
+                    stats["cancelled"] = True
+                    final_response = "[Cancelled by user]"
+                    break
+
+                # Drain any already-finished background notifications before next LLM call
+                ready_bg = self.terminal_mgr.drain_notifications(turn_session_id)
+                if ready_bg:
+                    turn_msgs.append({"role": "user", "content": _format_bg_notifications(ready_bg)})
+
+                self._apply_context_hygiene(tools, stats, messages=turn_msgs)
+                _sanitize_history_tool_calls(turn_msgs)
+                full_messages = [{"role": "system", "content": self.system_prompt}, *turn_msgs]
+
+                assistant_msg = None
+                usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
+                for parse_retry in range(3):
+                    try:
+                        assistant_msg, usage = self._call_model(
+                            full_messages=full_messages,
+                            tools=tools,
+                            iteration=iteration,
+                            user_text=user_message,
+                            force_local_only=turn_local_only,
+                        )
+                        break
+                    except Exception as exc:
+                        exc_low = str(exc).lower()
+                        if (
+                            parse_retry < 2
+                            and not self._cancel_event.is_set()
+                            and self._session_epoch == turn_epoch
+                            and (
+                                "exceeds the context window" in exc_low
+                                or "context_length_exceeded" in exc_low
+                                or "maximum context length" in exc_low
+                            )
+                        ):
+                            mmu_snap = self.mmu.compile_world_state(self._last_user_prompt) if self.mmu is not None else ""
+                            cres = compact_conversation(
+                                turn_msgs,
+                                client=self._client,
+                                model=self.settings.model,
+                                base_url=self.settings.base_url,
+                                protect_tail=4,
+                                mmu_snapshot=mmu_snap,
+                                allow_deterministic_fallback=True,
+                                archive_store=self.archive_store if self._recover_tool_intent else None,
+                            )
+                            if cres.api_calls:
+                                stats["api_calls"] += cres.api_calls
+                                stats["prompt_tokens"] += cres.prompt_tokens
+                                stats["completion_tokens"] += cres.completion_tokens
+                                stats["cached_tokens"] += cres.cached_tokens
+                                stats["fresh_input_tokens"] += max(0, cres.prompt_tokens - cres.cached_tokens)
+                            if cres.compacted:
+                                turn_msgs[:] = cres.messages
+                                self._last_actual_prompt_tokens = 0
+                                stats["compactions"] += 1
+                                full_messages = [{"role": "system", "content": self.system_prompt}, *turn_msgs]
+                                continue
+                        if _is_tool_json_parse_error(exc) and parse_retry < 2 and not self._cancel_event.is_set() and self._session_epoch == turn_epoch:
+                            recovery_note = (
+                                "[System recovery: your previous tool call JSON was malformed or truncated due to repetition. "
+                                "Keep tool arguments short and valid JSON — for multi-line Python scripts or long regexes, "
+                                "write a `.py` file with `write_file` and execute `python script.py` instead of inline `python -c`.]"
+                            )
+                            turn_msgs.append({"role": "user", "content": recovery_note})
+                            full_messages = [{"role": "system", "content": self.system_prompt}, *turn_msgs]
+                            continue
+                        raise
+                assert assistant_msg is not None
+                stats["api_calls"] += 1
+                last_prompt_tokens = usage["prompt_tokens"]
+                if last_prompt_tokens > 0 and self._session_epoch == turn_epoch:
+                    self._last_actual_prompt_tokens = last_prompt_tokens
+                last_cached_tokens = usage["cached_tokens"]
+                stats["prompt_tokens"] += usage["prompt_tokens"]
+                stats["completion_tokens"] += usage["completion_tokens"]
+                stats["cached_tokens"] += usage["cached_tokens"]
+                stats["fresh_input_tokens"] += max(0, usage["prompt_tokens"] - usage["cached_tokens"])
+                if self.on_usage is not None and self._session_epoch == turn_epoch:
+                    self.on_usage({
+                        "iteration": iteration,
+                        "prompt_tokens": last_prompt_tokens,
+                        "cached_tokens": last_cached_tokens,
+                        "completion_tokens": usage["completion_tokens"],
+                        "context_length": int(self.settings.context_length or 131072),
+                        "total_completion_tokens": stats["completion_tokens"],
+                    })
+
+                if self._session_epoch != turn_epoch:
+                    # User switched to a new/different session mid-reply: keep this reply ONLY in its original session!
+                    stats["cancelled"] = True
+                    stats["session_switched"] = True
+                    partial = str(assistant_msg.get("content") or "").strip()
+                    final_response = partial or "[Cancelled by session switch]"
+                    turn_msgs.append({"role": "assistant", "content": final_response})
+                    break
+
+                if self._cancel_event.is_set():
+                    stats["cancelled"] = True
+                    partial = str(assistant_msg.get("content") or "").strip()
+                    final_response = (partial + "\n[Cancelled by user]").strip()
+                    turn_msgs.append({"role": "assistant", "content": final_response})
+                    break
+
+                _sanitize_tool_calls_in_message(assistant_msg)
+                turn_msgs.append(assistant_msg)
+                if text := str(assistant_msg.get("content") or "").strip():
+                    last_turn_text = text
+                tool_calls = assistant_msg.get("tool_calls") or []
+
+                if not tool_calls:
+                    # Guard against silent empty-reply termination when reasoning exhausts max_tokens!
+                    if (
+                        not str(assistant_msg.get("content") or "").strip()
+                        and assistant_msg.get("reasoning_content")
+                        and empty_thought_recoveries < 2
+                    ):
+                        empty_thought_recoveries += 1
+                        turn_msgs.append({
+                            "role": "user",
+                            "content": (
+                                "[system_nudge: Your reasoning hit the output token limit before emitting a tool call "
+                                "or final answer. Emit your next concrete tool call or final answer immediately now.]"
+                            ),
+                        })
+                        continue
+                    # Reactive wakeup: if a notifying background job is still running, wait for it!
+                    if reactive_wakeup_enabled() and self.terminal_mgr.has_pending_notifying_jobs(turn_session_id):
+                        events = self.terminal_mgr.wait_for_next_notification(timeout=60.0, session_id=turn_session_id)
+                        if events:
+                            turn_msgs.append({"role": "user", "content": _format_bg_notifications(events)})
+                            continue
+                    # Pre-finish verification gate (fires at most ONCE per turn if edits are unverified/broken)
+                    if limit_iters <= 0 or iteration < limit_iters:
+                        gate_nudge = check_pre_finish_gate(tracker)
+                        if gate_nudge:
+                            stats["prefinish_gate_triggered"] = True
+                            turn_msgs.append({"role": "user", "content": gate_nudge})
+                            continue
+                    # Epistemic Auto-Trigger (Exp I): fire 1 contract audit ONLY if unresolved host-provenance warnings remain
+                    if (
+                        self._host_provenance_active()
+                        and self.mmu is not None
+                        and not provenance_audit_fired
+                        and (limit_iters <= 0 or iteration < limit_iters)
+                    ):
+                        unresolved_prov = self.mmu.get_unresolved_provenance()
+                        if unresolved_prov:
+                            provenance_audit_fired = True
+                            stats["provenance_auto_audit_fired"] = True
+                            prov_files = list(unresolved_prov.keys())[:4]
+                            prov_summary = "\n".join(
+                                f"- {fp}: {w['message']}"
+                                for fp, ws in unresolved_prov.items()
+                                for w in ws[:3]
+                            )
+                            if self.on_tool_call is not None:
+                                self.on_tool_call("forensic_audit", {"mode": "contract", "files": prov_files})
+                            cres = run_contract_audit(
+                                client=self._client,
+                                model=self.settings.model,
+                                cwd=self.cwd,
+                                files=prov_files,
+                                symptom_or_log=f"Unresolved write-time host provenance warnings:\n{prov_summary}",
+                            )
+                            plan_txt = str(cres.get("verified_fix_plan") or "").strip()
+                            if self.on_tool_result is not None:
+                                self.on_tool_result(
+                                    "forensic_audit",
+                                    json.dumps({
+                                        "mode": "contract",
+                                        "ok": cres.get("ok"),
+                                        "host_files_scanned": cres.get("host_files_scanned", 0),
+                                        "elapsed_s": cres.get("total_elapsed_s", 0.0),
+                                    }),
+                                )
+                            if cres.get("ok") and plan_txt and "ALL_CONTRACTS_VERIFIED" not in plan_txt:
+                                tracker.gate_fired = False
+                                turn_msgs.append({
+                                    "role": "user",
+                                    "content": (
+                                        "[Host Provenance Contract Audit — Unresolved Integration Defects Found]\n"
+                                        f"{plan_txt}\n\n"
+                                        "Fix every real defect above against the cited host witnesses, re-verify, and then report back."
+                                    ),
+                                })
+                                continue
+                    # Pre-finish Fresh-Context Diff Audit (Anthropic 3-strike cap: fix bugs or escalate cleanly!)
+                    if (
+                        self._auto_verify_active()
+                        and audit_strikes < max_audit_strikes
+                        and tracker.edited_code_files
+                        and (limit_iters <= 0 or iteration < limit_iters)
+                    ):
+                        audit_strikes += 1
+                        candidate_reply = str(assistant_msg.get("content") or "").strip()
+                        if self.on_tool_call is not None:
+                            self.on_tool_call(
+                                "fresh_audit",
+                                {"files": ", ".join(tracker.edited_code_files[-4:]), "strike": f"{audit_strikes}/{max_audit_strikes}"},
+                            )
+                        vres = run_fresh_verifier(
+                            client=self._client,
+                            model=self.settings.model,
+                            base_url=self.settings.base_url,
+                            cwd=self.cwd,
+                            user_prompt=user_message,
+                            assistant_reply=candidate_reply,
+                            tracker=tracker,
+                            undo_mgr=self.undo_mgr,
+                            target_files=tracker.edited_code_files,
+                            home=self.home,
+                        )
+                        if self.on_tool_result is not None:
+                            self.on_tool_result(
+                                "fresh_audit",
+                                json.dumps({
+                                    "verdict": vres.get("verdict"),
+                                    "passed": vres.get("passed"),
+                                    "elapsed_s": vres.get("elapsed_s"),
+                                    "matched_checks": vres.get("matched_checks", []),
+                                }),
+                            )
+                        stats["verification"] = vres
+                        stats["audit_strikes"] = audit_strikes
+                        if vres.get("verdict") == "FAIL":
+                            if audit_strikes < max_audit_strikes:
+                                # Re-arm Pre-Finish Gate so audit-driven edits also get test-verified!
+                                tracker.gate_fired = False
+                                turn_msgs.append({
+                                    "role": "user",
+                                    "content": (
+                                        f"[Fresh-Context Bug Audit — FAIL (strike {audit_strikes}/{max_audit_strikes})]\n"
+                                        f"{vres.get('report', '')}\n\n"
+                                        "Fix every [CRITICAL]/[BUG] issue above in your code, re-verify at runtime/tests, and then report back."
+                                    ),
+                                })
+                                continue
+                            # 3-Strike Escalation: stop spinning blindly and hand compiled evidence to the user!
+                            escalation = (
+                                f"\n\n---\n**[3-Strike Escalation — Needs Human Review]**\n"
+                                f"Fresh-Context Bug Audit still flagged issues after {audit_strikes} rounds:\n\n"
+                                f"{vres.get('report', '')}"
+                            )
+                            final_response = (candidate_reply + escalation).strip()
+                            break
+                    final_response = str(assistant_msg.get("content") or "").strip()
+                    break
+
+                # Execute requested tool calls (parallelize pure read-only batches; pair call/result cleanly when sequential)
+                prepared: list[tuple[dict[str, Any], str, Any, dict[str, Any]]] = []
+                for tc in tool_calls:
+                    fn = tc.get("function") or {}
+                    tname = str(fn.get("name") or "")
+                    raw_args = fn.get("arguments") or "{}"
+                    try:
+                        parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                    except Exception:
+                        parsed_args = {}
+                    prepared.append((tc, tname, raw_args, parsed_args if isinstance(parsed_args, dict) else {}))
+
+                all_read_only = len(prepared) > 1 and all(tname in _READ_ONLY_TOOLS for _, tname, _, _ in prepared)
+                def stopped() -> bool:
+                    return self._cancel_event.is_set() or self._session_epoch != turn_epoch
+
+                def read_if_active(item):
+                    return None if stopped() else self.registry.dispatch(item[1], item[2])
+
+                results_list = []
+                if all_read_only and not stopped():
+                    for _, tname, _, parsed_args in prepared:
+                        if stopped():
+                            break
+                        if self.on_tool_call is not None:
+                            self.on_tool_call(tname, parsed_args)
+                    if not stopped():
+                        with ThreadPoolExecutor(max_workers=min(4, len(prepared))) as pool:
+                            results_list = list(pool.map(read_if_active, prepared))
+
+                last_idx = len(prepared) - 1
+                cancelled_mid_batch = False
+                for idx, (tc, tname, raw_args, parsed_args) in enumerate(prepared):
+                    if not all_read_only and not stopped() and not parsed_args.get("_corrupted_arguments"):
+                        inner_tool = parsed_args.get("name") if tname == "tool_call" else tname
+                        tool_args = parsed_args.get("arguments") if tname == "tool_call" else parsed_args
+                        checklist_write = inner_tool == "todo" and isinstance(tool_args, dict) and str(
+                            tool_args.get("action", "")
+                        ).strip().lower() in {"write", "update", "clear"}
+                        if self._recover_tool_intent and self.session_store is not None and pending_turn_id is None and (
+                            checklist_write or inner_tool in ("terminal", "code_mode", "patch", "write_file")
+                        ):
+                            intent = user_message
+                            if turn_local_only:
+                                intent = "[local-only] " + intent
+                            if image_paths:
+                                intent += "\n[The interrupted request also included image attachments.]"
+                            pending_turn_id = self.session_store.checkpoint_intent(
+                                turn_session_id, intent, inner_tool, model=self.settings.model, cwd=turn_cwd,
+                            )
+                        if self.on_tool_call is not None:
+                            self.on_tool_call(tname, parsed_args)
+                    # An observer can synchronously cancel or resume a different workspace.
+                    if stopped():
+                        cancelled_mid_batch = True
+                        stats["cancelled"] = True
+                        for offset, (rem_tc, rem_name, _, _) in enumerate(prepared[idx:], idx):
+                            ran = bool(results_list) and results_list[offset] is not None
+                            if ran:
+                                stats["tools_used"].append(rem_name)
+                            turn_msgs.append({
+                                "role": "tool",
+                                "tool_call_id": str(rem_tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"),
+                                "name": rem_name,
+                                "content": json.dumps({"cancelled": True, "error": (
+                                    "Read completed during cancellation; result discarded" if ran else "Cancelled by user before execution"
+                                )}),
+                            })
+                        final_response = "[Cancelled by user]"
+                        turn_msgs.append({"role": "assistant", "content": final_response})
+                        break
+                    if parsed_args.get("_corrupted_arguments"):
+                        if self.on_tool_call is not None and not all_read_only:
+                            self.on_tool_call(tname, {"_error": "truncated JSON arguments"})
+                        result_str = json.dumps({
+                            "error": (
+                                f"Your `{tname}` tool call arguments were truncated or invalid JSON and could not be executed. "
+                                "Keep tool arguments short and valid JSON — for multi-line Python scripts or long regexes, "
+                                "write a `.py` file via `write_file` and run `python script.py` instead of inline `python -c`."
+                            )
+                        })
+                    elif all_read_only:
+                        result_str = results_list[idx]
+                    else:
+                        if pending_turn_id is not None and self.session_store is not None and inner_tool in ("patch", "code_mode", "write_file"):
+                            token = patch_receipt_sink.set(functools.partial(self.session_store.record_patch_receipt, pending_turn_id))
+                            prepared_token = prepared_write_journal.set(functools.partial(self.session_store.journal_prepared_write, pending_turn_id))
+                            try:
+                                result_str = self.registry.dispatch(tname, raw_args)
+                            finally:
+                                prepared_write_journal.reset(prepared_token)
+                                patch_receipt_sink.reset(token)
+                        else:
+                            result_str = self.registry.dispatch(tname, raw_args)
+                    stats["tools_used"].append(tname)
+                    # Record real evidence + check for semantic repetition loop
+                    inner_name = str(parsed_args.get("name") or tname) if tname == "tool_call" else tname
+                    inner_args = (parsed_args.get("arguments") or {}) if tname == "tool_call" else parsed_args
+                    if not isinstance(inner_args, dict):
+                        inner_args = {}
+                    loop_note = tracker.record_tool_result(inner_name, inner_args, result_str)
+                    if inner_name in _WRITE_TOOLS or tracker.last_write_paths:
+                        no_write_streak = 0
+                        next_explore_nudge_at = explore_nudge_step
+                    else:
+                        no_write_streak += 1
+                    content_out = result_str
+                    if inner_name in ("write_file", "patch", "code_mode") and "savepoint_rollbacks" in result_str:
+                        stats["savepoint_rollbacks"] += len(decode_tool_receipt(result_str).get("savepoint_rollbacks", []))
+                    if tracker.last_write_paths and self._host_provenance_active() and self.mmu is not None:
+                        read_files = self.mmu.get_read_files()
+                        warnings = []
+                        for path in tracker.last_write_paths:
+                            observed = check_workspace_write_provenance(self.cwd, path, read_files)
+                            if observed is not None:
+                                self.mmu.record_provenance_warnings(path, observed)
+                                warnings.extend(observed)
+                        if warnings:
+                            stats["provenance_warnings_emitted"] += len(warnings)
+                            content_out += "\n[host_provenance: deterministic host-contract warnings]\n" + "\n".join(
+                                f"- {w['message']}" for w in warnings
+                            )
+                    if loop_note:
+                        stats["loop_guards_triggered"] += 1
+                        consecutive_loop_guards += 1
+                        clean_after_loop = 0
+                        content_out = content_out + "\n" + loop_note
+                    elif consecutive_loop_guards > 0:
+                        clean_after_loop += 1
+                        if clean_after_loop >= 2:
+                            consecutive_loop_guards = 0
+                            clean_after_loop = 0
+                    # Hard circuit breaker: if model keeps repeating calls >= 4 times in a row without recovering, abort!
+                    if consecutive_loop_guards >= 4:
+                        content_out = (
+                            content_out
+                            + "\n[loop_guard: HARD STOP — repeated stuck tool call 4+ times; aborting loop]"
+                        )
+                    # Append KV-cache-safe MMU Information-Gain Thermostat + live self-telemetry HUD ONLY on newest tool message
+                    if idx == last_idx:
+                        if self.mmu is not None and explore_nudge_step > 0:
+                            t_note = self.mmu.check_information_gain(
+                                window=12,
+                                breadth_cap=max(36, explore_nudge_step),
+                            )
+                            if t_note:
+                                stats["exploration_nudges"] += 1
+                                content_out = content_out + t_note
+                        elif explore_nudge_step > 0 and no_write_streak >= next_explore_nudge_at:
+                            stats["exploration_nudges"] += 1
+                            content_out = content_out + _format_exploration_nudge(no_write_streak)
+                            next_explore_nudge_at = no_write_streak + explore_nudge_step
+                        hud = format_live_hud_footer(
+                            prompt_tokens=last_prompt_tokens,
+                            context_length=int(self.settings.context_length or 131072),
+                            cached_tokens=last_cached_tokens,
+                            iteration=iteration,
+                            max_iterations=limit_iters,
+                            tracker=tracker,
+                        )
+                        if hud:
+                            content_out = content_out + hud
+                    if self.on_tool_result is not None and self._session_epoch == turn_epoch:
+                        self.on_tool_result(tname, result_str)
+                    turn_msgs.append({
+                        "role": "tool",
+                        "tool_call_id": str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"),
+                        "name": tname,
+                        "content": content_out,
+                    })
+                if cancelled_mid_batch:
+                    break
+                if consecutive_loop_guards >= 4:
+                    final_response = (
+                        "Stopped automatically because the model repeated stuck tool calls 4 times in a row "
+                        "without making progress. Try refining the prompt or pointing it to a specific script/skill."
+                    )
+                    turn_msgs.append({"role": "assistant", "content": final_response})
+                    break
+            else:
+                stats["max_iterations_reached"] = True
+                note = f"[Stopped after reaching max_iterations={limit_iters}. Send another message to continue or adjust strategy.]"
+                final_response = f"{last_turn_text}\n\n{note}" if last_turn_text else note
+        except Exception as exc:
+            error_msg = str(exc)
+            final_response = f"Error: {error_msg}"
+
+        still_same_session = self._session_epoch == turn_epoch
+        if still_same_session:
+            self._last_reply = final_response
+            if not error_msg and audit_strikes == 0 and self._auto_verify_active() and tracker.edited_files:
+                stats["verification"] = self.verify_last_turn()
+
+        if self.session_store is not None:
+            try:
+                title = user_message.strip().splitlines()[0][:120] if user_message.strip() else "Session"
+                merged_msgs, saved_revision = self.session_store.save_messages_with_revision(
+                    turn_session_id,
+                    turn_msgs,
+                    title=title,
+                    model=self.settings.model,
+                    cwd=turn_cwd,
+                    expected_revision=turn_expected_rev,
+                    base_message_count=turn_base_len,
+                    pending_turn_id=pending_turn_id,
+                )
+                if self._session_epoch == turn_epoch:
+                    turn_msgs[:] = merged_msgs
+                    self._session_revision = saved_revision
+                    self._session_base_len = len(turn_msgs)
+            except SessionConflictError as exc:
+                stats["session_conflict"] = str(exc)
+            except Exception:
+                pass
+
+        stats["elapsed_s"] = round(time.monotonic() - t0, 2)
+        stats["final_response"] = final_response
+        stats["messages"] = list(turn_msgs)
+        stats["session_id"] = turn_session_id
+        if error_msg:
+            stats["error"] = error_msg
+        return stats
+
+    def close(self) -> None:
+        self.terminal_mgr.cleanup()
+        if self.mmu is not None:
+            self.mmu.close()
+        for client in (self._client, *self._luna_clients.values()):
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+        self._luna_clients.clear()
+
+
+def _is_tool_json_parse_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        "failed to parse tool call arguments as json" in msg
+        or "json.exception.parse_error" in msg
+        or "invalid tool call arguments" in msg
+    )
+
+
+def _sanitize_tool_calls_in_message(msg: dict[str, Any]) -> bool:
+    """Guarantee every ``tool_calls[i].function.arguments`` is valid JSON object text.
+
+    Prevents llama-server's Jinja chat template from rejecting subsequent requests with
+    permanent HTTP 500 ``Failed to parse tool call arguments as JSON`` after a truncated
+    streaming tool call! Returns True if any tool call was repaired.
+    """
+    tcs = msg.get("tool_calls")
+    if not isinstance(tcs, list):
+        return False
+    repaired = False
+    for tc in tcs:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function")
+        if not isinstance(fn, dict):
+            continue
+        raw = fn.get("arguments")
+        if isinstance(raw, dict):
+            fn["arguments"] = json.dumps(raw, ensure_ascii=False)
+            continue
+        s = str(raw or "").strip()
+        if not s:
+            fn["arguments"] = "{}"
+            continue
+        try:
+            parsed = json.loads(s)
+            if not isinstance(parsed, dict):
+                fn["arguments"] = json.dumps({"_corrupted_arguments": True, "_raw_type": type(parsed).__name__})
+                repaired = True
+        except Exception:
+            fn["arguments"] = json.dumps({
+                "_corrupted_arguments": True,
+                "_note": "Tool call arguments were truncated or invalid JSON and sanitized.",
+            })
+            repaired = True
+    return repaired
+
+
+def _sanitize_history_tool_calls(messages: list[dict[str, Any]]) -> int:
+    fixed = 0
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "assistant" and m.get("tool_calls"):
+            if _sanitize_tool_calls_in_message(m):
+                fixed += 1
+    return fixed
+
+
+def _extract_usage(usage: Any) -> dict[str, int]:
+    if usage is None:
+        return {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
+    pt = int(getattr(usage, "prompt_tokens", 0) or 0)
+    ct = int(getattr(usage, "completion_tokens", 0) or 0)
+    cached = 0
+    details = getattr(usage, "prompt_tokens_details", None)
+    if details is not None:
+        cached = int(getattr(details, "cached_tokens", 0) or 0)
+    elif isinstance(usage, dict):
+        pt = int(usage.get("prompt_tokens") or 0)
+        ct = int(usage.get("completion_tokens") or 0)
+        det = usage.get("prompt_tokens_details") or {}
+        if isinstance(det, dict):
+            cached = int(det.get("cached_tokens") or 0)
+    return {"prompt_tokens": pt, "completion_tokens": ct, "cached_tokens": cached}

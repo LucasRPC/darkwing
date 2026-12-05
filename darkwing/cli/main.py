@@ -1,0 +1,1173 @@
+"""Standalone Darkwing CLI — 'Flight Deck' Rich/PTK REPL + 3-engine RTX 3090 hub + Vision + --web."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+from typing import Optional
+
+from darkwing.cli.setup_wizard import quick_connect, run_setup_wizard
+from darkwing.cli.ui import DarkwingUI, git_dirty_snapshot
+from darkwing.config import env_flag, get_darkwing_home, load_config, save_default_config_if_missing
+from darkwing.core.agent import DarkwingAgent
+from darkwing.core.prompt_sharpen import sharpen_prompt
+from darkwing.providers import (
+    ModelProfile,
+    apply_profile_to_config,
+    delete_profile,
+    detected_provider_auth,
+    discover_local_servers,
+    get_profile,
+    get_provider_spec,
+    list_profiles,
+    resolve_provider_id,
+    save_profile,
+    set_active_profile,
+)
+from darkwing.runtime.adaptive_thinking import next_thinking_effort, normalize_thinking_effort
+from darkwing.runtime.local_qwen import (
+    ENGINE_SPECS,
+    LocalEngineHub,
+    Qwen4Control,
+    QwenControl,
+    StrataControl,
+    resolve_engine_key,
+)
+
+_AT_FILE_RE = re.compile(r"(?:^|(?<=\s))@([A-Za-z0-9_./\\-]{1,180})")
+
+
+def grab_clipboard_image(home: Optional[Path] = None) -> Optional[Path]:
+    """Capture a screenshot or copied image from the Windows clipboard into ``~/.darkwing/clipboard/``."""
+    try:
+        from PIL import Image, ImageGrab
+    except ImportError:
+        return None
+    data = ImageGrab.grabclipboard()
+    if data is None:
+        return None
+    if isinstance(data, list):
+        for item in data:
+            p = Path(str(item))
+            if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
+                return p
+        return None
+    if isinstance(data, Image.Image):
+        out_dir = (home or get_darkwing_home()) / "clipboard"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        out_path = out_dir / f"clip_{stamp}.png"
+        data.save(out_path, format="PNG")
+        return out_path
+    return None
+
+
+def _parse_image_cmd(rest: str) -> tuple[Optional[str], str]:
+    text = rest.strip()
+    if not text:
+        return None, ""
+    try:
+        tokens = shlex.split(text, posix=False)
+    except ValueError:
+        tokens = text.split(None, 1)
+    if not tokens:
+        return None, ""
+    img = tokens[0].strip().strip('"').strip("'")
+    prompt = " ".join(tokens[1:]).strip() if len(tokens) > 1 else "Describe this image in detail."
+    return img, prompt
+
+
+def expand_at_mentions(text: str, cwd: str) -> tuple[str, list[str]]:
+    """Resolve inline ``@path/to/file`` mentions confined safely inside ``cwd``.
+
+    Returns ``(augmented_prompt, attached_relative_paths)``. Small files (<=4 KB, up to 3)
+    are attached directly so the model skips redundant read calls; larger files include
+    their verified relative path and line count.
+    """
+    root = Path(cwd).resolve()
+    attached: list[str] = []
+    seen: set[str] = set()
+    snippets: list[str] = []
+
+    for m in _AT_FILE_RE.finditer(text):
+        raw_rel = m.group(1).strip().rstrip(".,;:!?)\"'")
+        if not raw_rel or raw_rel in seen:
+            continue
+        try:
+            cand = (root / raw_rel).resolve()
+            cand.relative_to(root)
+        except Exception:
+            continue
+        if not cand.is_file():
+            continue
+        rel_posix = cand.relative_to(root).as_posix()
+        if rel_posix in seen:
+            continue
+        seen.add(rel_posix)
+        attached.append(rel_posix)
+        try:
+            content = cand.read_text(encoding="utf-8", errors="replace")
+            n_lines = content.count("\n") + (1 if content else 0)
+            if len(snippets) < 3 and len(content) <= 4000:
+                snippets.append(f"### @{rel_posix} ({n_lines} lines)\n```\n{content.rstrip()}\n```")
+            else:
+                snippets.append(f"### @{rel_posix} ({n_lines} lines — use read_file to inspect sections)")
+        except OSError:
+            snippets.append(f"### @{rel_posix}")
+
+    if not snippets:
+        return text, []
+    block = "\n\n[Attached workspace @file references]\n" + "\n\n".join(snippets)
+    return text + block, attached
+
+
+def _make_confirm_callback(ui: DarkwingUI, pause_watch: threading.Event) -> object:
+    def _confirm(command: str, reason: str) -> bool:
+        pause_watch.set()
+        try:
+            ui.render_safety_prompt(command, reason)
+            sys.stdout.flush()
+            try:
+                ans = input("Allow this destructive command? [y/N]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                return False
+            return ans in ("y", "yes")
+        finally:
+            pause_watch.clear()
+
+    return _confirm
+
+
+def _run_with_cancel_keys(
+    agent: DarkwingAgent,
+    ui: DarkwingUI,
+    prompt: str,
+    *,
+    image_paths: Optional[list[str]] = None,
+    pause_watch: threading.Event,
+) -> dict:
+    """Execute ``agent.run(...)`` while watching Windows Esc / Ctrl+C for instant (<0.2s) cancel."""
+    stop_watch = threading.Event()
+    notified = {"done": False}
+
+    def _trigger_cancel() -> None:
+        if not notified["done"]:
+            notified["done"] = True
+            ui.stop_live()
+            ui.warn("Cancelling active turn...")
+        agent.cancel()
+
+    def _sigint_handler(_signum: int, _frame: object) -> None:
+        _trigger_cancel()
+
+    def _key_watcher() -> None:
+        if os.name != "nt" or not sys.stdin.isatty():
+            return
+        try:
+            import msvcrt
+        except ImportError:
+            return
+        while not stop_watch.is_set():
+            if pause_watch.is_set():
+                time.sleep(0.05)
+                continue
+            try:
+                if msvcrt.kbhit():
+                    ch = msvcrt.getwch()
+                    if ch in ("\x1b", "\x03"):  # Esc or Ctrl+C
+                        _trigger_cancel()
+                        return
+            except Exception:
+                return
+            time.sleep(0.05)
+
+    prev_sig = None
+    try:
+        prev_sig = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, _sigint_handler)
+    except Exception:
+        prev_sig = None
+
+    ui.start_turn_display()
+    watcher = threading.Thread(target=_key_watcher, daemon=True)
+    watcher.start()
+    try:
+        return agent.run(prompt, image_paths=image_paths)
+    except KeyboardInterrupt:
+        _trigger_cancel()
+        return {
+            "cancelled": True,
+            "final_response": "[Cancelled by user]",
+            "elapsed_s": 0,
+            "api_calls": 0,
+            "prompt_tokens": 0,
+            "cached_tokens": 0,
+        }
+    finally:
+        stop_watch.set()
+        watcher.join(timeout=0.3)
+        ui.stop_live()
+        if prev_sig is not None:
+            try:
+                signal.signal(signal.SIGINT, prev_sig)
+            except Exception:
+                pass
+
+
+def _env_on(name: str) -> bool:
+    return env_flag(name, default=False)
+
+
+def _export_conversation_md(agent: DarkwingAgent, target: Optional[str] = None) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    if target:
+        p = Path(target).expanduser()
+        if not p.is_absolute():
+            p = Path(agent.cwd) / p
+    else:
+        out_dir = agent.home / "exports"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        p = out_dir / f"session_{agent.settings.session_id}_{stamp}.md"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        f"# Darkwing Session `{agent.settings.session_id}`",
+        "",
+        f"- **Model:** `{agent.settings.model}` (`{agent.settings.base_url}`)",
+        f"- **Workspace:** `{agent.cwd}`",
+        f"- **Exported:** `{datetime.now().isoformat(timespec='seconds')}`",
+        "",
+    ]
+    for msg in getattr(agent, "messages", []) or []:
+        role = str(msg.get("role") or "")
+        if role not in ("user", "assistant"):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            text = "\n".join(
+                str(part.get("text") or "[image]") for part in content if isinstance(part, dict)
+            )
+        else:
+            text = str(content or "")
+        if not text.strip():
+            continue
+        hdr = "## User" if role == "user" else "## Darkwing"
+        lines.extend([hdr, "", text.strip(), ""])
+    p.write_text("\n".join(lines), encoding="utf-8")
+    return p
+
+
+def _run_repl(
+    agent: DarkwingAgent,
+    ui: DarkwingUI,
+    *,
+    qwen: QwenControl,
+    strata: Optional[StrataControl] = None,
+    qwen4: Optional[Qwen4Control] = None,
+    pause_watch: threading.Event,
+    auto_sharpen: bool = False,
+    auto_attach_live: bool = False,
+) -> int:
+    hub = LocalEngineHub(
+        qwen4=qwen4 or Qwen4Control(),
+        qwen=qwen,
+        strata=strata or StrataControl(),
+    )
+    last_ctx_tokens = 0
+    sharpen_on = auto_sharpen
+
+    cached_engine_key: Optional[str] = None
+
+    def _refresh_engine_state() -> dict[str, dict]:
+        nonlocal cached_engine_key
+        sts = hub.statuses()
+        cached_engine_key = None
+        for key in ("qwen4", "qwen", "strata"):
+            if (sts.get(key) or {}).get("state") == "ready":
+                cached_engine_key = key
+                break
+        return sts
+
+    init_statuses = _refresh_engine_state()
+    if auto_attach_live and cached_engine_key:
+        spec = ENGINE_SPECS[cached_engine_key]
+        ctrl = hub.controller(cached_engine_key)
+        agent.switch_backend(
+            base_url=f"http://127.0.0.1:{ctrl.port}/v1",
+            model=str(spec["model"]),
+            context_length=int(spec["context_length"]),
+            max_output_tokens=int(spec["max_output_tokens"]),
+        )
+
+    def _draw_banner(sts: Optional[dict[str, dict]] = None) -> None:
+        cur_sts = sts if sts is not None else _refresh_engine_state()
+        from darkwing.runtime.local_qwen import has_managed_local_engines
+
+        managed_avail = bool(cached_engine_key) or has_managed_local_engines(cur_sts)
+        ui.render_banner(
+            model=agent.settings.model,
+            cwd=agent.cwd,
+            qwen_state=cur_sts["qwen"].get("state", "off"),
+            engine_statuses=cur_sts,
+            active_engine=cached_engine_key,
+            project_md=agent.project_context.path,
+            project_md_created=agent.project_context.created,
+            skills_count=len(agent.skills),
+            ctx_limit=int(agent.settings.context_length or 131072),
+            max_output_tokens=int(agent.settings.max_output_tokens or 12288),
+            thinking_on=bool(agent.settings.enable_thinking),
+            thinking_effort=str(getattr(agent.settings, "thinking_effort", "auto") or "auto"),
+            hybrid_on=_env_on("DARKWING_HYBRID_ROUTER"),
+            web_on=_env_on("DARKWING_WEB_FETCH"),
+            local_only=_env_on("DARKWING_LOCAL_ONLY") or bool(getattr(agent, "_force_local_only", False)),
+            managed_engines_available=managed_avail,
+        )
+
+    def _set_thinking_effort(mode: str) -> str:
+        norm = normalize_thinking_effort(mode)
+        agent.settings.thinking_effort = norm
+        agent.settings.enable_thinking = norm in ("low", "high", "xhigh")
+        return norm
+
+    # Wire live Flight Deck keyboard shortcuts
+    def _kb_toggle_think() -> str:
+        cur = str(getattr(agent.settings, "thinking_effort", "auto") or "auto")
+        nxt = _set_thinking_effort(next_thinking_effort(cur))
+        return f"Thinking: {nxt.upper()}"
+
+    def _kb_toggle_verbose() -> str:
+        ui.verbose_tools = not ui.verbose_tools
+        return "Tools: VERBOSE" if ui.verbose_tools else "Tools: COMPACT"
+
+    def _kb_inspect_trace() -> None:
+        ui.console.print()
+        if ui.last_reasoning.strip():
+            ui.render_thoughts()
+        if ui.last_tool_steps:
+            ui.render_trace()
+        if not ui.last_reasoning.strip() and not ui.last_tool_steps:
+            ui.info("No reasoning or tool trace captured yet.", "dim #64748b")
+
+    def _kb_clear() -> None:
+        ui.console.clear()
+        _draw_banner()
+
+    ui._on_toggle_think = _kb_toggle_think
+    ui._on_toggle_verbose = _kb_toggle_verbose
+    ui._on_inspect_trace = _kb_inspect_trace
+    ui._on_clear_screen = _kb_clear
+
+    _draw_banner(init_statuses)
+
+    def _toolbar():
+        # Strictly O(1) in-memory read — NEVER probe sockets/subprocesses on keystrokes!
+        undo_depth = int(getattr(agent.undo_mgr, "turn_count", 0) or 0)
+        return ui.build_toolbar(
+            model=agent.settings.model,
+            qwen_ready=cached_engine_key is not None,
+            active_engine=cached_engine_key,
+            last_ctx_tokens=last_ctx_tokens,
+            ctx_limit=int(agent.settings.context_length or 131072),
+            sharpen_on=sharpen_on,
+            web_on=_env_on("DARKWING_WEB_FETCH"),
+            thinking_on=bool(agent.settings.enable_thinking),
+            thinking_effort=str(getattr(agent.settings, "thinking_effort", "auto") or "auto"),
+            hybrid_on=_env_on("DARKWING_HYBRID_ROUTER"),
+            local_only=_env_on("DARKWING_LOCAL_ONLY") or bool(getattr(agent, "_force_local_only", False)),
+            undo_depth=undo_depth,
+        )
+
+    def _switch_local_engine(target_key: str) -> None:
+        nonlocal cached_engine_key
+        spec = ENGINE_SPECS[target_key]
+        ui.info(f"Switching RTX 3090 to {spec['label']} ({spec['note']})...", "#fbbf24")
+        try:
+            st = hub.switch_to(target_key, agent=agent)
+            sts = _refresh_engine_state()
+            cached_engine_key = target_key if st.get("state") == "ready" else cached_engine_key
+            # If no chat turns yet, refresh the Flight Deck header cleanly so the top strip lights up live
+            if last_ctx_tokens == 0 and sys.stdout.isatty():
+                ui.console.clear()
+                _draw_banner(sts)
+            ui.render_qwen_status(st)
+        except Exception as exc:
+            _refresh_engine_state()
+            ui.error(f"Failed to start {spec['label']}: {exc}")
+
+    try:
+        while True:
+            try:
+                raw = ui.prompt_user(_toolbar)
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+
+            line = raw.strip()
+            if not line:
+                continue
+
+            # Zero-token direct local shell escape: !<command>
+            if line.startswith("!"):
+                sh_cmd = line[1:].strip()
+                if not sh_cmd:
+                    ui.info("Usage: !<shell command> (runs directly in workspace without calling the LLM)", "dim #94a3b8")
+                    continue
+                t0 = time.monotonic()
+                try:
+                    proc = subprocess.run(
+                        sh_cmd,
+                        shell=True,
+                        cwd=agent.cwd,
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                        check=False,
+                    )
+                    ui.render_shell_result(sh_cmd, proc.returncode, proc.stdout, proc.stderr, time.monotonic() - t0)
+                except subprocess.TimeoutExpired:
+                    ui.error(f"Shell command timed out after 120s: {sh_cmd}")
+                except Exception as exc:
+                    ui.error(f"Shell execution failed: {exc}")
+                continue
+
+            low = line.lower()
+            if low in ("/exit", "/quit", "exit", "quit"):
+                break
+            if low == "/help":
+                ui.render_help()
+                continue
+            if low == "/clear":
+                ui.console.clear()
+                _draw_banner()
+                continue
+
+            if low in ("/status", "/cockpit"):
+                ui.render_cockpit_status(
+                    agent=agent,
+                    statuses=_refresh_engine_state(),
+                    last_ctx_tokens=last_ctx_tokens,
+                    sharpen_on=sharpen_on,
+                    web_on=_env_on("DARKWING_WEB_FETCH"),
+                    hybrid_on=_env_on("DARKWING_HYBRID_ROUTER"),
+                    local_only=_env_on("DARKWING_LOCAL_ONLY") or bool(getattr(agent, "_force_local_only", False)),
+                )
+                continue
+
+            if low == "/thoughts":
+                ui.render_thoughts()
+                continue
+
+            if low == "/trace":
+                ui.render_trace()
+                continue
+
+            # Universal model discovery, cloud/local connect, and saved profiles
+            if low == "/setup":
+                prof = run_setup_wizard(home=agent.home)
+                if prof is not None:
+                    mb = prof.to_model_block(home=agent.home)
+                    agent.switch_backend(
+                        base_url=str(mb["base_url"]),
+                        model=str(mb["name"]),
+                        provider=prof.provider,
+                        protocol=prof.protocol,
+                        api_key=str(mb["api_key"]),
+                        api_key_env=prof.api_key_env,
+                        profile=prof.name,
+                        context_length=prof.context_length,
+                        max_output_tokens=prof.max_output_tokens,
+                        supports_vision=prof.supports_vision,
+                        thinking_effort=prof.thinking_effort,
+                    )
+                    ui.success(f"Switched live session to profile '{prof.name}' ({prof.provider}:{prof.model}).")
+                continue
+
+            if low.startswith("/models"):
+                ui.info("Scanning local servers and saved profiles...", "#38bdf8")
+                discovered = discover_local_servers(timeout=0.6)
+                saved_profiles = list_profiles(home=agent.home)
+                cloud_auth = detected_provider_auth(home=agent.home)
+                if saved_profiles:
+                    ui.info("Saved profiles (switch with /use <name>):", "#a78bfa")
+                    for pname, prof in saved_profiles.items():
+                        mark = "*" if pname == agent.settings.profile else " "
+                        ui.info(f"  {mark} {pname:<20} {prof.provider}:{prof.model} ({prof.base_url})", "dim #cbd5e1")
+                if discovered:
+                    ui.info("Discovered running/installed local models (connect with /connect <provider> <model>):", "#34d399")
+                    for m in discovered:
+                        badge = "LOADED" if m.loaded else "installed"
+                        ui.info(f"    {m.provider:<10} {m.model} [{badge}, {m.context_length // 1024}K ctx] ({m.base_url})", "dim #cbd5e1")
+                else:
+                    ui.info("No local servers detected on default ports (Ollama :11434, LM Studio :1234, llama.cpp :8080, Strata :8084, vLLM :8000).", "dim #94a3b8")
+                ready_cloud = [pid for pid, info in cloud_auth.items() if info.get("configured")]
+                if ready_cloud:
+                    ui.info(f"Cloud API keys detected: {', '.join(ready_cloud)} (connect with /connect <provider> [model])", "#fbbf24")
+                else:
+                    ui.info("Connect Claude, GPT, OpenRouter, DeepSeek, Groq, xAI, or Gemini API via /setup or /connect <provider> [model].", "dim #94a3b8")
+                continue
+
+            if low.startswith("/connect"):
+                parts = line.split()
+                if len(parts) < 2:
+                    ui.info("Usage: /connect <provider|url> [model]   (e.g. /connect claude, /connect openai gpt-5.4, /connect ollama qwen3:32b)", "dim #94a3b8")
+                    continue
+                target_prov = parts[1]
+                target_model = parts[2] if len(parts) >= 3 else None
+                try:
+                    prof = quick_connect(target_prov, model=target_model, save=True, home=agent.home)
+                    mb = prof.to_model_block(home=agent.home)
+                    agent.switch_backend(
+                        base_url=str(mb["base_url"]),
+                        model=str(mb["name"]),
+                        provider=prof.provider,
+                        protocol=prof.protocol,
+                        api_key=str(mb["api_key"]),
+                        api_key_env=prof.api_key_env,
+                        profile=prof.name,
+                        context_length=prof.context_length,
+                        max_output_tokens=prof.max_output_tokens,
+                        supports_vision=prof.supports_vision,
+                        thinking_effort=prof.thinking_effort,
+                    )
+                    ui.success(f"Connected & saved profile '{prof.name}' -> {prof.provider}:{prof.model} ({prof.base_url})")
+                except Exception as exc:
+                    ui.error(f"Connect failed: {exc}")
+                continue
+
+            if low.startswith("/profile"):
+                parts = line.split()
+                sub = parts[1].lower() if len(parts) >= 2 else "list"
+                if sub == "list":
+                    saved_profiles = list_profiles(home=agent.home)
+                    if not saved_profiles:
+                        ui.info("No saved profiles yet. Run /setup or /profile save <name>.", "dim #94a3b8")
+                    else:
+                        for pname, prof in saved_profiles.items():
+                            mark = "*" if pname == agent.settings.profile else " "
+                            ui.info(f"  {mark} {pname:<20} {prof.provider}:{prof.model} ({prof.base_url})", "dim #cbd5e1")
+                elif sub == "save" and len(parts) >= 3:
+                    pname = parts[2]
+                    prof = ModelProfile(
+                        name=pname,
+                        provider=agent.settings.provider,
+                        protocol=agent.settings.protocol or "openai",
+                        model=agent.settings.model,
+                        base_url=agent.settings.base_url,
+                        api_key_env=agent.settings.api_key_env,
+                        context_length=int(agent.settings.context_length or 131072),
+                        max_output_tokens=int(agent.settings.max_output_tokens or 16384),
+                        supports_vision=bool(agent.settings.supports_vision),
+                        thinking_effort=str(agent.settings.thinking_effort or "auto"),
+                    )
+                    saved_p = save_profile(prof, set_active=True, home=agent.home)
+                    agent.settings.profile = saved_p.name
+                    ui.success(f"Saved active model as profile '{saved_p.name}'.")
+                elif sub in ("use", "switch") and len(parts) >= 3:
+                    try:
+                        prof = set_active_profile(parts[2], home=agent.home)
+                        mb = prof.to_model_block(home=agent.home)
+                        agent.switch_backend(
+                            base_url=str(mb["base_url"]),
+                            model=str(mb["name"]),
+                            provider=prof.provider,
+                            protocol=prof.protocol,
+                            api_key=str(mb["api_key"]),
+                            api_key_env=prof.api_key_env,
+                            profile=prof.name,
+                            context_length=prof.context_length,
+                            max_output_tokens=prof.max_output_tokens,
+                            supports_vision=prof.supports_vision,
+                            thinking_effort=prof.thinking_effort,
+                        )
+                        ui.success(f"Activated profile '{prof.name}' ({prof.provider}:{prof.model}).")
+                    except KeyError as exc:
+                        ui.error(str(exc))
+                elif sub in ("delete", "rm", "remove") and len(parts) >= 3:
+                    if delete_profile(parts[2], home=agent.home):
+                        ui.success(f"Deleted profile '{parts[2]}'.")
+                    else:
+                        ui.error(f"Profile not found: {parts[2]!r}")
+                else:
+                    ui.info("Usage: /profile list | /profile save <name> | /profile use <name> | /profile delete <name>", "dim #94a3b8")
+                continue
+
+            # Unified switcher: /use <saved-profile | qwen4 | qwen | flash | off> (or /engine)
+            if low.startswith("/use") or low.startswith("/engine"):
+                arg = line.split(None, 1)[1].strip() if len(line.split(None, 1)) > 1 else ""
+                arg_low = arg.lower()
+                if not arg or arg_low == "status":
+                    ui.render_engines(_refresh_engine_state(), agent.settings.model)
+                    saved_profiles = list_profiles(home=agent.home)
+                    if saved_profiles:
+                        ui.info(f"Saved profiles: {', '.join(saved_profiles.keys())} (use /use <profile> or /models)", "dim #94a3b8")
+                    continue
+                if arg_low in ("off", "unload", "stop", "none"):
+                    hub.stop_all()
+                    cached_engine_key = None
+                    ui.success("All local GPU engines stopped (VRAM freed).")
+                    continue
+                saved_prof = get_profile(arg, home=agent.home)
+                if saved_prof is not None:
+                    set_active_profile(saved_prof.name, home=agent.home)
+                    mb = saved_prof.to_model_block(home=agent.home)
+                    agent.switch_backend(
+                        base_url=str(mb["base_url"]),
+                        model=str(mb["name"]),
+                        provider=saved_prof.provider,
+                        protocol=saved_prof.protocol,
+                        api_key=str(mb["api_key"]),
+                        api_key_env=saved_prof.api_key_env,
+                        profile=saved_prof.name,
+                        context_length=saved_prof.context_length,
+                        max_output_tokens=saved_prof.max_output_tokens,
+                        supports_vision=saved_prof.supports_vision,
+                        thinking_effort=saved_prof.thinking_effort,
+                    )
+                    ui.success(f"Switched to saved profile '{saved_prof.name}' -> {saved_prof.provider}:{saved_prof.model} ({saved_prof.base_url})")
+                    continue
+                resolved = resolve_engine_key(arg_low)
+                if resolved is None:
+                    ui.error(f"Unknown profile or engine '{arg}'. Use /models, /setup, or /use qwen4 | qwen | flash | off")
+                    continue
+                _switch_local_engine(resolved)
+                continue
+
+            if low.startswith("/qwen4"):
+                sub = line[6:].strip().lower() or "status"
+                if sub == "load":
+                    _switch_local_engine("qwen4")
+                elif sub in ("unload", "stop"):
+                    st = hub.qwen4.stop()
+                    _refresh_engine_state()
+                    ui.success(f"Qwen4 35B-A3B stopped (state={st.get('state')}, VRAM freed).")
+                else:
+                    st = hub.qwen4.status()
+                    if st.get("state") == "ready":
+                        cached_engine_key = "qwen4"
+                    ui.render_qwen_status(st)
+                continue
+
+            if low.startswith("/qwen"):
+                sub = line[5:].strip().lower() or "status"
+                if sub == "load":
+                    _switch_local_engine("qwen")
+                elif sub in ("unload", "stop"):
+                    hub.stop_all()
+                    cached_engine_key = None
+                    ui.success("Model stopped (state=off, VRAM freed).")
+                else:
+                    st = hub.qwen.status()
+                    if st.get("state") == "ready":
+                        cached_engine_key = "qwen"
+                    ui.render_qwen_status(st)
+                continue
+
+            if low.startswith("/strata"):
+                sub = line[7:].strip().lower() or "status"
+                if sub == "load":
+                    _switch_local_engine("strata")
+                elif sub in ("unload", "stop"):
+                    st = hub.strata.stop()
+                    _refresh_engine_state()
+                    ui.success(f"Strata Flash stopped (state={st.get('state')}, VRAM freed).")
+                else:
+                    st = hub.strata.status()
+                    if st.get("state") == "ready":
+                        cached_engine_key = "strata"
+                    ui.render_qwen_status(st)
+                continue
+
+            if low.startswith("/undo"):
+                arg = line[5:].strip()
+                n = int(arg) if arg.isdigit() else 1
+                res = agent.undo_mgr.undo_turns(n)
+                ui.success(
+                    f"Reverted {res['turns_reverted']} turn(s): "
+                    f"restored={len(res['restored_files'])}, removed={len(res['removed_files'])}"
+                )
+                for p in res["restored_files"]:
+                    ui.info(f"  restored: {p}", "dim #94a3b8")
+                for p in res["removed_files"]:
+                    ui.info(f"  removed:  {p}", "dim #94a3b8")
+                continue
+
+            if low.startswith("/diff"):
+                r = subprocess.run(["git", "diff"], cwd=agent.cwd, capture_output=True, text=True, check=False)
+                ui.render_diff(r.stdout or "")
+                continue
+
+            if low == "/compress":
+                res = agent.compress_now()
+                if res.get("error"):
+                    ui.error(res["error"])
+                elif res.get("compacted"):
+                    ui.success(f"Compacted {res['removed_count']} older messages ({res['summary_chars']:,} char handoff).")
+                else:
+                    ui.info("Conversation is already compact (nothing to fold).", "dim #94a3b8")
+                continue
+
+            if low.startswith("/verify"):
+                rest = line[7:].strip().lower()
+                if rest == "auto on":
+                    os.environ["DARKWING_AUTO_VERIFY"] = "1"
+                    ui.success("Automatic fresh-context /verify enabled after code edits.")
+                    continue
+                if rest == "auto off":
+                    os.environ["DARKWING_AUTO_VERIFY"] = "0"
+                    ui.warn("Automatic fresh-context /verify disabled.")
+                    continue
+                ui.info("Running fresh-context verifier against on-disk diff & evidence...", "#fbbf24")
+                v = agent.verify_last_turn()
+                ui.render_verify(v)
+                continue
+
+            if low.startswith("/init"):
+                force = "--force" in low or "force" in low
+                pc = agent.init_project_md(force=force)
+                if pc.path is not None:
+                    verb = "Refreshed" if force else ("Created" if pc.created else "Loaded existing")
+                    ui.success(f"{verb} project context: {pc.path}")
+                else:
+                    ui.error("Could not create DARKWING.md in this directory.")
+                continue
+
+            if low.startswith("/think"):
+                rest = line[6:].strip().lower()
+                if rest in ("auto", "adaptive"):
+                    _set_thinking_effort("auto")
+                    ui.success("Thinking set to AUTO (off fast lane → high on code rescue → xhigh on hard logic).")
+                elif rest in ("off", "none", "0"):
+                    _set_thinking_effort("off")
+                    ui.info("Thinking set to OFF (0 think tokens, instant answers).", "dim #94a3b8")
+                elif rest == "low":
+                    _set_thinking_effort("low")
+                    ui.success("Thinking set to LOW (native brief thinking).")
+                elif rest in ("high", "on", "deep"):
+                    _set_thinking_effort("high")
+                    ui.success("Thinking set to HIGH (unclipped native default — coding sweet spot).")
+                elif rest in ("xhigh", "max"):
+                    _set_thinking_effort("xhigh")
+                    ui.success("Thinking set to XHIGH (unclipped max reasoning — logic/audits sweet spot).")
+                elif rest == "medium":
+                    ui.warn("Qwen4 does not support 'medium' natively (HTTP 400). Use: /think auto | off | low | high | xhigh")
+                else:
+                    cur = str(getattr(agent.settings, "thinking_effort", "auto") or "auto").upper()
+                    ui.info(f"Thinking is currently {cur}. Use /think auto | off | low | high | xhigh (or press Ctrl+T to cycle).")
+                continue
+
+            if low.startswith("/verbose"):
+                rest = line[8:].strip().lower()
+                if rest == "on":
+                    ui.verbose_tools = True
+                    ui.success("Verbose tool logging enabled (Ctrl+V to toggle).")
+                elif rest == "off":
+                    ui.verbose_tools = False
+                    ui.success("Compact rolling cockpit drawer enabled (Ctrl+V to toggle).")
+                else:
+                    ui.info(f"Verbose tools: {'ON' if ui.verbose_tools else 'OFF (compact)'}. Use /verbose on or /verbose off.")
+                continue
+
+            if low.startswith("/hybrid"):
+                rest = line[7:].strip().lower()
+                if rest == "on":
+                    os.environ["DARKWING_HYBRID_ROUTER"] = "1"
+                    ui.success("Hybrid cloud escalation router enabled (still respects [local-only]).")
+                elif rest == "off":
+                    os.environ["DARKWING_HYBRID_ROUTER"] = "0"
+                    ui.info("Hybrid router disabled (100% local execution).", "dim #94a3b8")
+                else:
+                    ui.info(f"Hybrid router is currently {'ON' if _env_on('DARKWING_HYBRID_ROUTER') else 'OFF'}. Use /hybrid on or /hybrid off.")
+                continue
+
+            if low.startswith("/local"):
+                rest = line[6:].strip().lower()
+                if rest in ("on", ""):
+                    os.environ["DARKWING_LOCAL_ONLY"] = "1"
+                    agent._force_local_only = True
+                    ui.success("Strict air-gapped LOCAL-ONLY lock enabled (parent + delegated children).")
+                elif rest == "off":
+                    os.environ["DARKWING_LOCAL_ONLY"] = "0"
+                    agent._force_local_only = False
+                    ui.warn("Strict local-only lock released.")
+                else:
+                    cur = _env_on("DARKWING_LOCAL_ONLY") or bool(getattr(agent, "_force_local_only", False))
+                    ui.info(f"Local-only lock: {'ON' if cur else 'OFF'}. Use /local on or /local off.")
+                continue
+
+            if low.startswith("/web"):
+                rest = line[4:].strip().lower()
+                if rest == "on":
+                    os.environ["DARKWING_WEB_FETCH"] = "1"
+                    ui.success("Opt-in web_fetch enabled (still blocked under [local-only] or DARKWING_LOCAL_ONLY=1).")
+                elif rest == "off":
+                    os.environ["DARKWING_WEB_FETCH"] = "0"
+                    ui.warn("web_fetch disabled (air-gapped local mode).")
+                else:
+                    ui.info(f"web_fetch is currently {'ON' if _env_on('DARKWING_WEB_FETCH') else 'OFF'}. Use /web on or /web off.")
+                continue
+
+            if low == "/new":
+                agent.reset_conversation()
+                last_ctx_tokens = 0
+                ui.last_reasoning = ""
+                ui.last_tool_steps = []
+                ui.success(f"Started fresh session: {agent.settings.session_id}")
+                continue
+
+            if low.startswith("/export"):
+                target = line[7:].strip() or None
+                try:
+                    out_p = _export_conversation_md(agent, target)
+                    ui.success(f"Exported transcript -> {out_p}")
+                except Exception as exc:
+                    ui.error(f"Export failed: {exc}")
+                continue
+
+            if low.startswith("/resume"):
+                sid = line[7:].strip()
+                if not sid:
+                    if agent.session_store is None:
+                        ui.info("Sessions disabled.", "dim")
+                    else:
+                        ui.render_sessions(agent.session_store.list_sessions(12))
+                else:
+                    ok = agent.load_session(sid)
+                    if ok:
+                        ui.success(f"Resumed session {sid}")
+                    else:
+                        ui.error(f"Session not found: {sid}")
+                continue
+
+            if low == "/skills":
+                agent.reload_skills()
+                ui.render_skills(agent.skills)
+                continue
+
+            if low.startswith("/learn"):
+                from darkwing.tools.skill_tool import build_learn_prompt
+                topic = line[6:].strip()
+                line = build_learn_prompt(topic)
+                ui.info("Crystallizing session lessons into reusable skill / DARKWING.md...", "#38bdf8")
+
+            if low == "/memory":
+                if agent.memory_store is None:
+                    ui.info("Memory disabled.", "dim")
+                else:
+                    blk = agent.memory_store.format_current_block()
+                    if blk:
+                        from rich.markdown import Markdown
+                        from rich.panel import Panel
+                        ui.console.print(Panel(Markdown(blk), title="Persistent Memory", border_style="#1e3a5f"))
+                    else:
+                        ui.info("Memory is currently empty.", "dim #64748b")
+                continue
+
+            if low.startswith("/model"):
+                parts = line.split()
+                if len(parts) == 1:
+                    ui.info(f"model={agent.settings.model}  │  endpoint={agent.settings.base_url}  │  ctx={agent.settings.context_length:,}  │  max_out={agent.settings.max_output_tokens:,}")
+                else:
+                    new_model = parts[1]
+                    new_url = parts[2] if len(parts) >= 3 else agent.settings.base_url
+                    agent.switch_backend(base_url=new_url, model=new_model)
+                    ui.success(f"Switched to model={agent.settings.model}  │  {agent.settings.base_url}")
+                continue
+
+            if low.startswith("/sharpen"):
+                rest = line[8:].strip()
+                if rest.lower() == "on":
+                    sharpen_on = True
+                    ui.success("Auto-sharpen enabled.")
+                    continue
+                if rest.lower() == "off":
+                    sharpen_on = False
+                    ui.warn("Auto-sharpen disabled.")
+                    continue
+                if rest:
+                    line = sharpen_prompt(rest, cwd=agent.cwd, force=True)
+                    ui.info(f"Sharpened prompt:\n{line}\n", "dim #94a3b8")
+                else:
+                    ui.info(f"Auto-sharpen is currently {'ON' if sharpen_on else 'OFF'}.")
+                    continue
+
+            images: list[str] = []
+            if low.startswith("/paste"):
+                clip_path = grab_clipboard_image(agent.home)
+                if clip_path is None:
+                    ui.error("No image found on clipboard. Take a screenshot (Win+Shift+S) and try /paste again.")
+                    continue
+                images = [str(clip_path)]
+                line = line[6:].strip() or "Inspect this pasted image and explain what you see."
+                ui.success(f"Attached clipboard image: {clip_path.name}")
+            elif low.startswith("/image"):
+                img_path, prompt = _parse_image_cmd(line[6:])
+                if not img_path or not Path(img_path).expanduser().is_file():
+                    ui.error(f"Image file not found: {img_path}")
+                    continue
+                images = [img_path]
+                line = prompt
+                ui.success(f"Attached image: {Path(img_path).name}")
+            else:
+                if "@" in line:
+                    line, mentioned = expand_at_mentions(line, agent.cwd)
+                    if mentioned:
+                        ui.info(f"  @attached: {', '.join(mentioned)}", "dim #38bdf8")
+                if sharpen_on:
+                    line = sharpen_prompt(line, cwd=agent.cwd, force=False)
+
+            before_git = git_dirty_snapshot(agent.cwd)
+            ui.last_reasoning = ""
+            res = _run_with_cancel_keys(
+                agent,
+                ui,
+                line,
+                image_paths=images or None,
+                pause_watch=pause_watch,
+            )
+            after_git = git_dirty_snapshot(agent.cwd)
+            touched = sorted(
+                path for path, state in after_git.items() if before_git.get(path) != state
+            )
+            actual_ctx = int(getattr(agent, "_last_actual_prompt_tokens", 0) or 0)
+            if actual_ctx > 0:
+                last_ctx_tokens = actual_ctx
+            elif res.get("prompt_tokens") and res.get("api_calls"):
+                last_ctx_tokens = int(res["prompt_tokens"]) // max(1, int(res["api_calls"]))
+            undo_depth = int(getattr(agent.undo_mgr, "turn_count", 0) or 0)
+            ui.finish_turn(
+                res,
+                ctx_limit=int(agent.settings.context_length or 131072),
+                touched_files=touched or None,
+                undo_depth=undo_depth,
+            )
+    finally:
+        ui.stop_live()
+        agent.close()
+    return 0
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "setup":
+        save_default_config_if_missing()
+        run_setup_wizard()
+        return 0
+
+    parser = argparse.ArgumentParser(prog="darkwing", description="Darkwing: Universal Local-First & Cloud-Harmonized AI Coding Agent Harness")
+    parser.add_argument("-q", "--query", help="Run a single prompt non-interactively and exit")
+    parser.add_argument("--image", action="append", default=[], help="Attach local image path(s) for native vision")
+    parser.add_argument("--cwd", default=os.getcwd(), help="Working directory")
+    parser.add_argument("--profile", default=None, help="Use a saved model profile from ~/.darkwing/config.yaml")
+    parser.add_argument("--provider", default=None, help="Provider ID (ollama, lmstudio, llamacpp, strata, anthropic, openai, openrouter, deepseek, groq, xai, gemini)")
+    parser.add_argument("--model", default=None, help="Override model name")
+    parser.add_argument("--base-url", default=None, help="Override OpenAI/Anthropic-compatible base URL")
+    parser.add_argument("--api-key", default=None, help="Override API key (prefer env vars like ANTHROPIC_API_KEY / OPENAI_API_KEY)")
+    parser.add_argument("--setup", action="store_true", help="Launch interactive model discovery & provider setup wizard")
+    parser.add_argument("--engine", default=None, help="Auto-start local RTX 3090 engine: qwen4 | qwen | flash")
+    parser.add_argument("--max-iterations", type=int, default=None, help="Max tool iterations per turn (0 = unlimited, default)")
+    parser.add_argument("--sharpen", action="store_true", help="Sharpen the prompt before running")
+    parser.add_argument("--auto-qwen", action="store_true", help="Ensure local Qwen 27B server is running before executing")
+    parser.add_argument("--auto-qwen4", action="store_true", help="Ensure local Qwen4 35B-A3B (256K) server is running before executing")
+    parser.add_argument("--no-stream", action="store_true", help="Disable token streaming")
+    parser.add_argument("--web", action="store_true", help="Launch the local Darkwing Web UI")
+    parser.add_argument("--port", type=int, default=8765, help="Port for --web server (default 8765)")
+    args = parser.parse_args(raw_argv)
+
+    is_first_run = not (get_darkwing_home() / "config.yaml").exists()
+    save_default_config_if_missing()
+    if args.setup:
+        run_setup_wizard()
+        return 0
+
+    requested_engine = resolve_engine_key(args.engine) if args.engine else None
+    if args.engine and requested_engine is None:
+        print(f"Unknown --engine value: {args.engine!r} (expected qwen4, qwen, or flash)", file=sys.stderr)
+        return 2
+    if requested_engine is None:
+        if args.auto_qwen4:
+            requested_engine = "qwen4"
+        elif args.auto_qwen:
+            requested_engine = "qwen"
+
+    if args.provider and resolve_provider_id(args.provider) is None:
+        print(f"Unknown --provider value: {args.provider!r}", file=sys.stderr)
+        return 2
+
+    if (
+        is_first_run
+        and not args.query
+        and not args.web
+        and not requested_engine
+        and not args.profile
+        and not args.provider
+        and not args.model
+        and not args.base_url
+        and getattr(sys.stdin, "isatty", lambda: False)()
+    ):
+        run_setup_wizard()
+
+    if args.web:
+        from darkwing.web.server import run_web_server
+        run_web_server(
+            cwd=args.cwd,
+            port=args.port,
+            auto_qwen=args.auto_qwen,
+            engine=requested_engine,
+            profile=args.profile,
+        )
+        return 0
+
+    cfg = load_config()
+    if args.profile:
+        try:
+            cfg, _ = apply_profile_to_config(cfg, profile_name=args.profile)
+        except KeyError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+    if args.provider:
+        spec = get_provider_spec(args.provider, base_url=args.base_url or "", model=args.model or "")
+        cfg = dict(cfg)
+        m_cfg = dict(cfg.get("model") or {})
+        m_cfg["provider"] = spec.id
+        m_cfg["protocol"] = spec.protocol
+        m_cfg["context_length"] = spec.default_context_length
+        m_cfg["max_output_tokens"] = spec.default_max_output_tokens
+        m_cfg["supports_vision"] = spec.supports_vision
+        if spec.env_vars:
+            m_cfg["api_key_env"] = spec.env_vars[0]
+        cfg["model"] = m_cfg
+        if not args.base_url and spec.default_base_url:
+            args.base_url = spec.default_base_url
+        if not args.model and spec.suggested_models:
+            args.model = spec.suggested_models[0]
+    qwen = QwenControl()
+    qwen4 = Qwen4Control()
+    strata = StrataControl()
+
+    launch: dict = {}
+    started_ctrl = None
+    if requested_engine is not None:
+        hub = LocalEngineHub(qwen4=qwen4, qwen=qwen, strata=strata)
+        launch = hub.switch_to(requested_engine)
+        started_ctrl = hub.controller(requested_engine)
+        spec = ENGINE_SPECS[requested_engine]
+        if not args.model:
+            args.model = str(launch.get("model") or spec["model"])
+        if not args.base_url:
+            port = getattr(started_ctrl, "port", None) or spec["port"]
+            args.base_url = str(launch.get("base_url") or f"http://127.0.0.1:{port}/v1")
+        cfg = dict(cfg)
+        m_cfg = dict(cfg.get("model") or {})
+        m_cfg["context_length"] = int(launch.get("n_ctx") or spec["context_length"])
+        m_cfg["max_output_tokens"] = int(launch.get("max_output_tokens") or spec["max_output_tokens"])
+        cfg["model"] = m_cfg
+
+    try:
+        return _run_cli_session(args, cfg, qwen, qwen4=qwen4, strata=strata)
+    finally:
+        if started_ctrl is not None and launch.get("started_by_call"):
+            if hasattr(started_ctrl, "stop_if_started"):
+                started_ctrl.stop_if_started(launch)
+            else:
+                started_ctrl.stop()
+
+
+def _run_cli_session(
+    args: argparse.Namespace,
+    cfg: dict,
+    qwen: QwenControl,
+    *,
+    qwen4: Optional[Qwen4Control] = None,
+    strata: Optional[StrataControl] = None,
+) -> int:
+    if args.query:
+        agent_kw = {
+            "config": cfg,
+            "cwd": args.cwd,
+            "model": args.model,
+            "base_url": args.base_url,
+            "max_iterations": args.max_iterations,
+            "auto_init_project_md": False,
+        }
+        if getattr(args, "provider", None):
+            agent_kw["provider"] = args.provider
+        if getattr(args, "profile", None):
+            agent_kw["profile"] = args.profile
+        if getattr(args, "api_key", None):
+            agent_kw["api_key"] = args.api_key
+        agent = DarkwingAgent(**agent_kw)
+        try:
+            prompt = args.query
+            if "@" in prompt:
+                prompt, _ = expand_at_mentions(prompt, agent.cwd)
+            if args.sharpen:
+                prompt = sharpen_prompt(prompt, cwd=agent.cwd, force=True)
+            res = agent.run(prompt, image_paths=args.image or None)
+            print(res.get("final_response") or "")
+            return 1 if (res.get("error") or res.get("cancelled") or res.get("max_iterations_reached")) else 0
+        finally:
+            agent.close()
+
+    ui = DarkwingUI(
+        history_path=get_darkwing_home() / "history.txt",
+        cwd_getter=lambda: str(Path(args.cwd).resolve()),
+    )
+    pause_watch = threading.Event()
+    stream_cb = None if args.no_stream else ui.on_token
+    confirm_cb = _make_confirm_callback(ui, pause_watch)
+
+    repl_agent_kw = {
+        "config": cfg,
+        "cwd": args.cwd,
+        "model": args.model,
+        "base_url": args.base_url,
+        "max_iterations": args.max_iterations,
+        "auto_init_project_md": True,
+        "on_token": stream_cb,
+        "on_reasoning": None if args.no_stream else ui.on_reasoning,
+        "on_tool_call": ui.show_tool_call,
+        "on_tool_result": ui.show_tool_result,
+        "confirm_destructive": confirm_cb,
+    }
+    if getattr(args, "provider", None):
+        repl_agent_kw["provider"] = args.provider
+    if getattr(args, "profile", None):
+        repl_agent_kw["profile"] = args.profile
+    if getattr(args, "api_key", None):
+        repl_agent_kw["api_key"] = args.api_key
+    agent = DarkwingAgent(**repl_agent_kw)
+
+    try:
+        return _run_repl(
+            agent,
+            ui,
+            qwen=qwen,
+            qwen4=qwen4,
+            strata=strata,
+            pause_watch=pause_watch,
+            auto_sharpen=bool((cfg.get("features") or {}).get("auto_sharpen", False)),
+            auto_attach_live=not bool(
+                args.model or args.base_url or args.engine or args.auto_qwen or args.auto_qwen4
+                or getattr(args, "profile", None) or getattr(args, "provider", None) or cfg.get("active_profile")
+            ),
+        )
+    finally:
+        agent.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

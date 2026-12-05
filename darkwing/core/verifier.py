@@ -1,0 +1,906 @@
+"""Evidence-first verification engine for Darkwing v2 Pro:
+- Live KV-cache-safe Self-Telemetry & Workspace HUD footer
+- Semantic Failure-Loop Circuit Breaker
+- Pre-Finish Verification Gate (anti-unverified-edit & test-tamper check)
+- Immutable base-branch rubric reader (`git show HEAD:REVIEW.md`)
+- Fresh-context independent `/verify` rubric grader (zero sunk-cost bias)
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import difflib
+import hashlib
+import json
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import time
+from typing import Any, Optional
+
+from darkwing.config import env_flag
+from darkwing.core.reliability import format_reliability_checks_block, select_reliability_checks
+from darkwing.runtime.adaptive_thinking import build_auxiliary_thinking_kwargs, is_qwen4_model
+from darkwing.tools.file_safety import walk_workspace_files
+from darkwing.tools.impact_tool import find_tests_for_modified_files
+from darkwing.tools.turn_undo import TurnUndoManager, extract_v4a_paths
+from darkwing.core.mmu import decode_tool_receipt
+
+_CODE_EXTS = frozenset({
+    ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+    ".go", ".rs", ".java", ".cs", ".c", ".cpp", ".h", ".hpp",
+})
+_TEST_INTENT_RE = re.compile(
+    r"\b(?:add\s+tests?|write\s+tests?|update\s+tests?|edit\s+tests?|modify\s+tests?|fix\s+tests?|new\s+test|unit\s+test|pytest\s+file)\b",
+    re.IGNORECASE,
+)
+_VERDICT_RE = re.compile(r"^\s*VERDICT\s*:\s*(PASS|FAIL)\b", re.IGNORECASE | re.MULTILINE)
+_SCRATCH_SCRIPT_RE = re.compile(
+    r"(?:^|/)(?:(?:test|probe|bisect|tmp|temp|debug|check|enum|capture|readmsg|steamwin|closedlg|closegame|pp\d|comp\d|t\d|t_|v[A-Z]|AB\d)[^/]*\.(?:bat|cmd|ps1|sh|cpp|c|py)|[^/]*\.(?:bat|cmd|ps1))$",
+    re.IGNORECASE,
+)
+_SYS_HEADER_PROBE_RE = re.compile(
+    r"(?:Windows Kits|Program Files[^'\"]*Include|/usr/include|Microsoft Visual Studio[^'\"]*include|\bwinnt\.h\b|\bwindows\.h\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_scratch_probe_path(path_str: str) -> bool:
+    norm = path_str.replace("\\", "/")
+    return bool(_SCRATCH_SCRIPT_RE.search(norm))
+
+
+def live_hud_enabled() -> bool:
+    return env_flag("DARKWING_LIVE_HUD", default=True)
+
+
+def prefinish_gate_enabled() -> bool:
+    return env_flag("DARKWING_PREFINISH_GATE", default=True)
+
+
+def auto_verify_enabled() -> bool:
+    return env_flag("DARKWING_AUTO_VERIFY", default=False)
+
+
+def _is_test_path(path_str: str) -> bool:
+    low = path_str.replace("\\", "/").lower()
+    parts = low.split("/")
+    name = parts[-1] if parts else low
+    return (
+        "tests" in parts
+        or "test" in parts
+        or "__tests__" in parts
+        or name.startswith("test_")
+        or name.endswith(("_test.py", ".test.ts", ".test.js", ".spec.ts", ".spec.js"))
+    )
+
+
+def _is_code_path(path_str: str) -> bool:
+    return Path(path_str).suffix.lower() in _CODE_EXTS
+
+
+def invalidates_verification(path: str) -> bool:
+    return _is_code_path(path) and not _is_test_path(path)
+
+
+def _rel_display(path_str: str, cwd: str) -> str:
+    try:
+        root = Path(cwd).resolve()
+        return (root / path_str).resolve().relative_to(root).as_posix()
+    except Exception:
+        return path_str.replace("\\", "/")
+
+
+_DELIV_FILE_RE = re.compile(
+    r"`([A-Za-z0-9_./\\-]+\.(?:py|rs|ts|tsx|js|jsx|go|c|cc|cpp|h|hpp|lua|md|toml|json|yaml|yml|html|css|sh|ps1))`"
+)
+_DELIV_CMD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("cargo test", re.compile(r"\bcargo\s+test\b", re.IGNORECASE)),
+    ("cargo build --release", re.compile(r"\bcargo\s+build\s+--release\b", re.IGNORECASE)),
+    ("pytest", re.compile(r"\bpytest\b", re.IGNORECASE)),
+    ("go test", re.compile(r"\bgo\s+test\b", re.IGNORECASE)),
+    ("npm test", re.compile(r"\bnpm\s+test\b", re.IGNORECASE)),
+)
+_GREENFIELD_CODE_EXTS = frozenset({".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".go", ".c", ".cc", ".cpp", ".java", ".cs"})
+
+SPEC_FIRST_PROTOCOL_BLOCK = (
+    "\n\n[Execution Protocol — Lean Spec-First Build]\n"
+    "1. Keep every source module lean, idiomatic, and concise: avoid doc-comment bloat, `#![warn(missing_docs)]`, "
+    "or speculative unused helpers.\n"
+    "2. Implement the minimal clean modules + ONE focused black-box acceptance test covering ONLY the prompt's explicit "
+    "external contract first, then run your build/test command.\n"
+    "3. Before adding extra internal unit tests or polishing, finish EVERY explicit deliverable in the prompt "
+    "(including release builds and docs like README.md) and verify end-to-end, then stop cleanly."
+)
+
+
+def extract_prompt_deliverables(user_prompt: str) -> tuple[list[str], list[str]]:
+    """Deterministically extract explicit file & build/test deliverables from user prompt (<1ms)."""
+    files: list[str] = []
+    for m in _DELIV_FILE_RE.finditer(user_prompt or ""):
+        cand = m.group(1).replace("\\", "/").lstrip("./")
+        if cand and cand not in files and len(cand) <= 60:
+            files.append(cand)
+        if len(files) >= 8:
+            break
+    cmds: list[str] = []
+    for label, rx in _DELIV_CMD_PATTERNS:
+        for match in rx.finditer(user_prompt or ""):
+            requested = label
+            if label == "pytest":
+                tail = re.split(r"[`\n;&|,]|\.\s|\b(?:and|then|pytest)\b", user_prompt[match.end():], maxsplit=1)[0]
+                requested = _pytest_label(tail.rstrip(".").split())
+            if requested not in cmds:
+                cmds.append(requested)
+            if len(cmds) >= 3:
+                break
+        if len(cmds) >= 3:
+            break
+    return files, cmds
+
+
+def is_greenfield_build(cwd: str, user_prompt: str) -> bool:
+    """True ONLY when workspace is greenfield (<=1 existing code file) AND prompt asks for >=3 deliverables."""
+    files, cmds = extract_prompt_deliverables(user_prompt)
+    if len(files) + len(cmds) < 3:
+        return False
+    root = Path(cwd)
+    if not root.is_dir():
+        return True
+    existing = [
+        p
+        for p in walk_workspace_files(root, exts=_GREENFIELD_CODE_EXTS, max_files=8)
+        if not any(part.startswith(".") for part in p.relative_to(root).parts)
+    ]
+    return len(existing) <= 1
+
+
+_VERIFY_EXECUTABLES = frozenset({
+    "pytest", "py.test", "python", "python3", "py", "node", "npm", "pnpm", "yarn", "bun",
+    "cargo", "rustc", "go", "ruff", "mypy", "tsc", "eslint", "vitest", "jest", "mocha",
+    "gcc", "g++", "clang", "clang++", "cl", "msbuild", "cmake", "ctest", "make",
+    "dotnet", "mvn", "gradle", "phpunit", "rspec", "rake", "mix", "zig", "lua", "luajit",
+})
+_ENV_ASSIGN_RE = re.compile(r"^(?:\$env:)?[A-Za-z_][A-Za-z0-9_]*=.*$")
+
+# These pytest modes can exit zero without running a single test.
+_PYTEST_INSPECTIONS = {
+    "--co": "--collect-only", "--collectonly": "--collect-only", "--collect-only": "--collect-only",
+    "-h": "--help", "--help": "--help", "-V": "--version", "--version": "--version",
+    "--fixtures": "--fixtures", "--funcargs": "--fixtures", "--fixtures-per-test": "--fixtures-per-test", "--markers": "--markers",
+    "--setup-plan": "--setup-plan", "--setup-only": "--setup-only",
+}
+
+
+def _pytest_label(args: list[str]) -> str:
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in _PYTEST_INSPECTIONS:
+            return "pytest " + _PYTEST_INSPECTIONS[arg]
+    return "pytest"
+
+
+_TEST_FAIL_OUT_RE = re.compile(
+    r"(?:"
+    r"^[ \t]*==[^\n]*\b[1-9]\d*[ \t]+(?:failed|errors?)\b[^\n]*=="
+    r"|^[ \t]*[1-9]\d*[ \t]+failed\b"
+    r"|test result:\s*FAILED\b"
+    r"|^---\s*FAIL:\s"
+    r"|FAILED\s*\((?:failures|errors)=\d+"
+    r"|^[ \t]*FAILED[ \t]+\S+::\S+"
+    r")",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def output_shows_test_failure(output: str) -> bool:
+    """True if captured command output explicitly reports failing tests/errors despite rc=0."""
+    if not output:
+        return False
+    return bool(_TEST_FAIL_OUT_RE.search(output))
+
+
+def _split_shell_segments_with_ops(cmd: str) -> list[tuple[list[str], str]]:
+    """Split a shell command into (tokens, trailing_operator) tuples outside quotes.
+
+    trailing_operator is one of: '', '&&', '||', '|', ';'.
+    """
+    if not cmd:
+        return []
+    raw_pairs: list[tuple[str, str]] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if ch == "\\" and in_dq and i + 1 < n:
+            buf.append(ch)
+            buf.append(cmd[i + 1])
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_sq and not in_dq:
+            if ch == "#" and (not buf or buf[-1].isspace()):
+                newline = cmd.find("\n", i)
+                i = n if newline < 0 else newline
+                continue
+            if ch in "()" and any(op in cmd for op in ("&&", "||", "|", ";", "\n")):
+                # Nested lists and command substitutions have their own exit statuses.
+                # A flat list cannot prove which checks inside them ran.
+                return []
+            if ch in (";", "\n"):
+                raw_pairs.append(("".join(buf), ";"))
+                buf = []
+                i += 1
+                continue
+            if ch == "|":
+                if i + 1 < n and cmd[i + 1] == "|":
+                    raw_pairs.append(("".join(buf), "||"))
+                    buf = []
+                    i += 2
+                else:
+                    raw_pairs.append(("".join(buf), "|"))
+                    buf = []
+                    i += 1
+                continue
+            if ch == "&" and i + 1 < n and cmd[i + 1] == "&":
+                raw_pairs.append(("".join(buf), "&&"))
+                buf = []
+                i += 2
+                continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        raw_pairs.append(("".join(buf), ""))
+
+    tokenized: list[tuple[list[str], str]] = []
+    for seg, op in raw_pairs:
+        s = seg.strip()
+        if not s or s.startswith("#"):
+            continue
+        try:
+            parts = shlex.split(s, posix=False)
+        except ValueError:
+            parts = s.split()
+        # Strip surrounding quotes on tokens & unwrap leading `&` / env assignments
+        cleaned = [p.strip("\"'") for p in parts if p.strip("\"'")]
+        while cleaned and (cleaned[0] == "&" or _ENV_ASSIGN_RE.match(cleaned[0])):
+            cleaned.pop(0)
+        # Unwrap thin runners like `uv run ...`, `npx ...`, `poetry run ...`, `env ...`
+        while len(cleaned) >= 2:
+            head = Path(cleaned[0]).stem.lower()
+            if head in ("uv", "poetry", "pipenv", "pdm") and cleaned[1].lower() == "run":
+                cleaned = cleaned[2:]
+            elif head in ("npx", "env", "time", "nohup"):
+                cleaned = cleaned[1:]
+            else:
+                break
+        # Even an assignment-only segment can short-circuit the following command.
+        tokenized.append((cleaned, op))
+    return tokenized
+
+
+def _checked_shell_segments(cmd: str) -> list[list[str]]:
+    """Return ONLY shell command segments whose non-zero exit code cannot be masked by `|`, `||`, or `; <next>`.
+
+    Examples:
+    - `cd app && python -m pytest -q` -> BOTH segments checked (failing pytest fails the command)
+    - `python -m pytest -q | Select-Object -Last 20` -> pytest is piped (exit code masked by RHS!) -> EXCLUDED
+    - `python -m pytest -q || true` -> pytest failure swallowed by `||` -> EXCLUDED
+    - `python -m pytest -q ; echo done` -> pytest exit code overwritten by `; echo done` -> EXCLUDED
+    """
+    pairs = _split_shell_segments_with_ops(cmd)
+    if not pairs:
+        return []
+    checked: list[list[str]] = []
+    optional_pipeline = False
+    for idx, (toks, op) in enumerate(pairs):
+        if op == "|":
+            # A pipeline reports the last command's status. The entire pipeline
+            # can also be skipped when it is the right side of an OR.
+            continue
+        if toks and not optional_pipeline:
+            checked.append(toks)
+        if idx + 1 < len(pairs) and op in (";", "||"):
+            # The next list can succeed even if the entire prefix failed.
+            checked.clear()
+        optional_pipeline = op == "||"
+    return checked
+
+
+def _pytest_args(exe: str, args: list[str]) -> list[str] | None:
+    if exe in ("pytest", "py.test"):
+        return args
+    if exe not in ("py", "python", "python3"):
+        return None
+    # Interpreter options precede the module. Arguments to a script or to
+    # -c are not interpreter options, even if they literally contain "-m pytest".
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "-m":
+            return args[i + 2:] if args[i + 1:i + 2] == ["pytest"] else None
+        if not arg.startswith("-") or arg in ("-", "--", "-c", "-h", "--help", "-V", "--version"):
+            return None
+        i += 2 if arg in ("-W", "-X", "--check-hash-based-pycs") else 1
+    return None
+
+
+def classify_command(cmd: str) -> dict[str, Any]:
+    """Classify only unmasked work, before shortening commands for display."""
+    verification = False
+    labels: set[str] = set()
+    for toks in _checked_shell_segments(cmd):
+        raw = toks[0]
+        name = Path(raw.replace("\\", "/")).name.lower()
+        exe = name.removesuffix(".exe").removesuffix(".cmd").removesuffix(".bat")
+        if re.fullmatch(r"python\d+(?:\.\d+)*", exe):
+            exe = "python"
+        args = toks[1:]
+        pytest_args = _pytest_args(exe, args)
+        if pytest_args is not None:
+            label = _pytest_label(pytest_args)
+            labels.add(label)
+            verification |= label == "pytest"
+            continue
+        if args[:1] in (["--version"], ["--help"], ["-V"], ["-h"]) and exe in _VERIFY_EXECUTABLES:
+            continue
+        verification |= (exe in _VERIFY_EXECUTABLES or exe.startswith("check_")
+                         or (("/" in raw or "\\" in raw) and name.endswith(".exe")))
+        rest = [t.lower() for t in args]
+        non_flag = [t for t in rest if not t.startswith("-")]
+        if exe == "cargo" and non_flag[:1] and non_flag[0].startswith("+"):
+            non_flag = non_flag[1:]
+        if exe == "cargo" and non_flag[:1] == ["test"]:
+            labels.add("cargo test")
+        elif exe == "cargo" and non_flag[:1] == ["build"] and ("--release" in rest or "-r" in rest):
+            labels.add("cargo build --release")
+        elif exe == "go" and non_flag[:1] == ["test"]:
+            labels.add("go test")
+        elif exe in ("npm", "pnpm", "yarn", "bun") and (non_flag[:1] in (["test"], ["t"]) or non_flag[:2] == ["run", "test"]):
+            labels.add("npm test")
+    return {"verification": verification, "deliverables": sorted(labels)}
+
+
+@dataclass
+class TurnEvidenceTracker:
+    """Tracks objective ground-truth edits, diagnostics, test runs, and failure loops in a turn."""
+
+    cwd: str
+    user_prompt: str
+    edited_files: list[str] = field(default_factory=list)
+    last_write_paths: list[str] = field(default_factory=list, init=False)
+    edited_code_files: list[str] = field(default_factory=list)
+    modified_test_files: list[str] = field(default_factory=list)
+    unresolved_diagnostics: dict[str, list[str]] = field(default_factory=dict)
+    verified_after_last_edit: bool = True
+    last_failed_cmd: str = ""
+    terminal_runs: list[dict[str, Any]] = field(default_factory=list)
+    prompt_file_deliverables: list[str] = field(default_factory=list)
+    prompt_cmd_deliverables: list[str] = field(default_factory=list)
+    completed_cmd_deliverables: set[str] = field(default_factory=set)
+    _failure_counts: dict[str, int] = field(default_factory=dict)
+    _call_counts: dict[str, int] = field(default_factory=dict)
+    _output_counts: dict[str, int] = field(default_factory=dict)
+    _scratch_write_streak: int = 0
+    _scratch_rewrite_counts: dict[str, int] = field(default_factory=dict)
+    _sdk_probe_streak: int = 0
+    _code_mode_err_streak: int = 0
+    gate_fired: bool = False
+
+    def __post_init__(self) -> None:
+        files, cmds = extract_prompt_deliverables(self.user_prompt)
+        self.prompt_file_deliverables = files
+        self.prompt_cmd_deliverables = cmds
+
+    def _record_command(
+        self, cmd: str, rc: int, tail: str, *, current: bool = True, checks: Optional[dict[str, Any]] = None,
+    ) -> None:
+        self.terminal_runs.append({"command": cmd[:120], "exit_code": rc, "tail": tail})
+        self.last_failed_cmd = f"`{cmd[:60]}` (exit={rc})" if rc else ""
+        if not current:
+            return
+        if checks is None:
+            checks = classify_command(cmd)
+        verification = checks.get("verification") is True
+        matched = set(checks.get("deliverables", [])).intersection(self.prompt_cmd_deliverables)
+        if rc:
+            self.completed_cmd_deliverables.difference_update(matched)
+        else:
+            self.completed_cmd_deliverables.update(matched)
+        if verification:
+            self.verified_after_last_edit = rc == 0
+
+    def record_tool_result(self, tool_name: str, args: dict[str, Any], result_str: str) -> Optional[str]:
+        """Update evidence state and return an optional semantic loop-breaker warning."""
+        self.last_write_paths.clear()
+        data = decode_tool_receipt(result_str)
+
+        # Track file mutations uniformly across patch, write_file, AND code_mode (dw.write / dw.patch)
+        is_file_mut = (
+            (tool_name in ("patch", "write_file") and (data.get("success") or data.get("savepoint_rollbacks")))
+            or (tool_name == "code_mode" and bool(data.get("files_modified")))
+        )
+        if is_file_mut:
+            touched: list[str] = []
+            if isinstance(data.get("files_modified"), list):
+                touched.extend(str(p) for p in data["files_modified"])
+            elif isinstance(data.get("path"), str):
+                touched.append(data["path"])
+            elif isinstance(args.get("path"), str):
+                touched.append(args["path"])
+            elif tool_name == "patch" and isinstance(args.get("patch"), str):
+                touched.extend(extract_v4a_paths(args["patch"]))
+
+            touched_scratch: list[str] = []
+            touched_real_code = False
+            for raw in touched:
+                rel = _rel_display(raw, self.cwd)
+                if rel not in self.last_write_paths:
+                    self.last_write_paths.append(rel)
+                if _is_scratch_probe_path(rel):
+                    touched_scratch.append(rel)
+                elif _is_code_path(rel):
+                    touched_real_code = True
+                if rel not in self.edited_files:
+                    self.edited_files.append(rel)
+                if _is_test_path(rel):
+                    if rel not in self.modified_test_files:
+                        self.modified_test_files.append(rel)
+                elif _is_code_path(rel):
+                    if rel not in self.edited_code_files:
+                        self.edited_code_files.append(rel)
+                    self.verified_after_last_edit = False
+                    self.completed_cmd_deliverables.clear()
+
+                diags = data.get("diagnostics")
+                if isinstance(diags, list) and diags:
+                    self.unresolved_diagnostics[rel] = [str(d) for d in diags[:5]]
+                elif isinstance(diags, dict) and diags:
+                    for k, v in diags.items():
+                        self.unresolved_diagnostics[_rel_display(str(k), self.cwd)] = [str(x) for x in (v or [])[:5]]
+                else:
+                    self.unresolved_diagnostics.pop(rel, None)
+
+            if touched_real_code and not touched_scratch:
+                self._scratch_write_streak = 0
+                self._sdk_probe_streak = 0
+            elif touched_scratch:
+                self._scratch_write_streak += 1
+                hot_file = ""
+                hot_count = 0
+                for sp in touched_scratch:
+                    c = self._scratch_rewrite_counts.get(sp, 0) + 1
+                    self._scratch_rewrite_counts[sp] = c
+                    if c > hot_count:
+                        hot_count = c
+                        hot_file = sp
+                if hot_count >= 3:
+                    self._scratch_rewrite_counts[hot_file] = 0
+                    self._scratch_write_streak = 0
+                    return (
+                        f"[loop_guard: scratch-script thrashing — rewrote `{hot_file}` {hot_count}x without fixing the target source. "
+                        "STOP editing probe scripts! Step back, read the FIRST compiler/runtime error line, check exact character-by-character "
+                        "spelling of failing identifiers and working directory (CWD) in your real code, or use `code_mode` in RAM.]"
+                    )
+                if self._scratch_write_streak >= 4:
+                    n = self._scratch_write_streak
+                    self._scratch_write_streak = 0
+                    return (
+                        f"[loop_guard: scratch-script thrashing — wrote {n} throwaway probe/test scripts without fixing the target source. "
+                        "STOP creating `.bat`/`.ps1`/repro files! Step back and check your actual source file: "
+                        "(1) exact character-by-character spelling of the failing symbol/field (watch for missing underscores!), "
+                        "(2) working directory (CWD) & arguments, (3) FIRST error line. Use `code_mode` in RAM for quick diffs.]"
+                    )
+
+        # Ingest command runs executed inside code_mode (dw.sh) + track consecutive code_mode error streaks
+        if tool_name == "code_mode":
+            runs = data.get("commands_run") or []
+            # Legacy mixed receipts do not establish that verification followed the edit.
+            mixed = any(invalidates_verification(str(p)) for p in data.get("files_modified") or [])
+            cutoff = data.get("commands_before_last_edit")
+            if type(cutoff) is not int or not 0 <= cutoff <= len(runs):
+                cutoff = len(runs) if mixed else 0
+            for idx, r in enumerate(runs):
+                if not isinstance(r, dict) or "exit_code" not in r:
+                    continue
+                rc = int(r["exit_code"])
+                cmd = str(r.get("command") or "").strip()
+                out_tail = str(r.get("tail") or "")[-400:]
+                failed_in_out = rc == 0 and (r.get("reported_test_failure") or output_shows_test_failure(out_tail))
+                eff_rc = 1 if failed_in_out else rc
+                checks = r.get("command_checks")
+                if not isinstance(checks, dict):
+                    checks = None
+                complete = len(cmd) < 120 or checks is not None
+                self._record_command(cmd, eff_rc, out_tail, current=idx >= cutoff and complete, checks=checks)
+            if data.get("ok") is False or data.get("error"):
+                self._code_mode_err_streak += 1
+                if self._code_mode_err_streak >= 4:
+                    n = self._code_mode_err_streak
+                    self._code_mode_err_streak = 0
+                    return (
+                        f"[loop_guard: code_mode failed {n}x in a row — STOP tweaking broken Python snippets! "
+                        "Pause, inspect the exact exception/line, check `dw.vars()` or use an installed library (e.g. pefile/json/etc.) instead of hand-parsing.]"
+                    )
+            else:
+                self._code_mode_err_streak = 0
+
+        elif tool_name == "speculate" and data.get("status") == "passed" and data.get("promoted"):
+            for rel in data.get("promoted_files") or []:
+                rel_s = str(rel)
+                if rel_s not in self.edited_files:
+                    self.edited_files.append(rel_s)
+                if _is_code_path(rel_s) and not _is_test_path(rel_s) and rel_s not in self.edited_code_files:
+                    self.edited_code_files.append(rel_s)
+                self.unresolved_diagnostics.pop(rel_s, None)
+            self.verified_after_last_edit = True
+            self.last_failed_cmd = ""
+            self.terminal_runs.append({
+                "command": f"speculate({args.get('verify_command', '')})",
+                "exit_code": 0,
+                "tail": str(data.get("verify_tail") or "")[-300:],
+            })
+
+        elif tool_name == "terminal":
+            cmd = str(args.get("command") or "").strip()
+            if "exit_code" in data:
+                rc = int(data["exit_code"])
+                raw_out = str(data.get("output") or data.get("tail") or "")
+                out_tail = "\n".join(raw_out.splitlines()[-6:])[-400:]
+                failed_in_out = rc == 0 and (data.get("reported_test_failure") or output_shows_test_failure(raw_out))
+                eff_rc = 1 if failed_in_out else rc
+                self._record_command(cmd, eff_rc, out_tail)
+            if _SYS_HEADER_PROBE_RE.search(cmd):
+                self._sdk_probe_streak += 1
+                if self._sdk_probe_streak >= 5:
+                    n = self._sdk_probe_streak
+                    self._sdk_probe_streak = 0
+                    return (
+                        f"[loop_guard: spent {n} commands inspecting system/SDK headers without editing your source — "
+                        "STOP suspecting the OS/SDK! 99% of the time the bug is a typo (e.g. missing underscore), wrong struct field, "
+                        "or wrong include/flag in YOUR own code. Re-read the EXACT failing line character-by-character against the FIRST compiler error.]"
+                    )
+
+        # Semantic repetition circuit breaker (catches BOTH failing loops AND exit=0 identical loops!)
+        is_fail = bool(data.get("error")) or (tool_name == "terminal" and int(data.get("exit_code", 0) or 0) != 0)
+        raw_err = str(data.get("error") or "")
+        # Use tail of error (actual exception line, not boilerplate Traceback header) and FULL args before hashing!
+        sig_payload = raw_err[-240:] if raw_err else str(data.get("output") or result_str)[:240]
+        key_src = f"{tool_name}|{json.dumps(args, sort_keys=True, default=str)}|{sig_payload}"
+        sig = hashlib.sha256(key_src.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+        if is_fail:
+            count = self._failure_counts.get(sig, 0) + 1
+            self._failure_counts[sig] = count
+            if count >= 2:
+                return (
+                    f"[loop_guard: identical {tool_name} failure repeated {count}x — STOP repeating the same call; "
+                    "think carefully about the root cause, re-read the failing region, or try a genuinely different approach.]"
+                )
+        else:
+            count = self._call_counts.get(sig, 0) + 1
+            self._call_counts[sig] = count
+            if count >= 2:
+                return (
+                    f"[loop_guard: identical {tool_name} call repeated {count}x with the EXACT same output — "
+                    "STOP repeating this command immediately! Pause, think through why the output looks this way "
+                    "(e.g., compressed/binary header, wrong offset, wrong parser), and switch strategy.]"
+                )
+            # Near-duplicate output detector: catches minor command mutations (e.g. range(6)->range(8))
+            # that keep producing the exact same output prefix without making progress.
+            norm_out = re.sub(r"\s+", " ", str(data.get("output") or "")).strip()
+            if tool_name == "terminal" and len(norm_out) >= 40:
+                out_sig = hashlib.sha256(f"{tool_name}|{norm_out[:120]}".encode("utf-8", errors="ignore")).hexdigest()[:16]
+                out_count = self._output_counts.get(out_sig, 0) + 1
+                self._output_counts[out_sig] = out_count
+                if out_count >= 3:
+                    return (
+                        f"[loop_guard: near-duplicate {tool_name} output repeated {out_count}x despite minor command edits — "
+                        "STOP tweaking the same snippet! Think through what the raw bytes/output actually mean and use a different method.]"
+                    )
+        return None
+
+
+def format_live_hud_footer(
+    *,
+    prompt_tokens: int,
+    context_length: int,
+    cached_tokens: int,
+    iteration: int,
+    max_iterations: int,
+    tracker: TurnEvidenceTracker,
+) -> str:
+    """Compact 1-line live self-telemetry & workspace HUD (KV-safe: appended only to latest tool msg)."""
+    if not live_hud_enabled():
+        return ""
+    ctx_k = prompt_tokens / 1000.0
+    max_k = max(1, context_length) / 1000.0
+    pct = int(round((prompt_tokens / max(1, context_length)) * 100.0))
+    parts = [f"ctx={ctx_k:.1f}k/{max_k:.0f}k ({pct}%)"]
+    if prompt_tokens > 0 and cached_tokens > 0:
+        kv_pct = int(round((cached_tokens / prompt_tokens) * 100.0))
+        parts.append(f"kv={kv_pct}%")
+    parts.append(f"iter={iteration}/{max_iterations}" if max_iterations > 0 else f"iter={iteration}")
+    if tracker.edited_files:
+        shown = ",".join(tracker.edited_files[-4:])
+        parts.append(f"edited={shown}")
+    if tracker.unresolved_diagnostics:
+        parts.append(f"diags={len(tracker.unresolved_diagnostics)} file(s)")
+    elif tracker.edited_code_files and not tracker.verified_after_last_edit:
+        parts.append("unverified_edits")
+    if tracker.last_failed_cmd:
+        parts.append(f"last_fail={tracker.last_failed_cmd}")
+    return "\n[hud: " + " | ".join(parts) + "]"
+
+
+def check_pre_finish_gate(tracker: TurnEvidenceTracker) -> Optional[str]:
+    """Return a one-time verification nudge if the agent tries to finish with unverified/broken edits."""
+    if not prefinish_gate_enabled() or tracker.gate_fired:
+        return None
+    if not tracker.edited_files:
+        return None
+
+    reasons: list[str] = []
+
+    if tracker.unresolved_diagnostics:
+        files_s = ", ".join(tracker.unresolved_diagnostics.keys())
+        reasons.append(f"Unresolved static diagnostics remain in: {files_s}. Fix them before finishing.")
+
+    if tracker.edited_code_files and not tracker.verified_after_last_edit:
+        related_tests = find_tests_for_modified_files(tracker.cwd, tracker.edited_code_files)
+        has_tests_dir = (Path(tracker.cwd) / "tests").is_dir() or bool(related_tests)
+        if has_tests_dir:
+            if related_tests:
+                reasons.append(
+                    f"You edited {', '.join(tracker.edited_code_files)} after your last test run. "
+                    f"Run verification (e.g. `pytest -q {' '.join(related_tests[:3])}`) before claiming done."
+                )
+            else:
+                reasons.append(
+                    f"You edited {', '.join(tracker.edited_code_files)} after your last test run. "
+                    "Run the relevant verification command (`pytest -q`) before claiming done."
+                )
+
+    if tracker.modified_test_files and not _TEST_INTENT_RE.search(tracker.user_prompt):
+        reasons.append(
+            f"Test-tamper check: you modified test file(s) {', '.join(tracker.modified_test_files)} "
+            "even though the request did not ask to edit tests. Confirm those test edits were strictly required or revert them."
+        )
+
+    # Exp M: Missing explicit prompt deliverable check (files & build/test commands)
+    if env_flag("DARKWING_SPEC_FIRST", default=True):
+        root = Path(tracker.cwd)
+        missing_files = [
+            f for f in tracker.prompt_file_deliverables
+            if not ((root / f).is_file() and (root / f).stat().st_size > 0)
+        ]
+        missing_cmds = [
+            c for c in tracker.prompt_cmd_deliverables
+            if c not in tracker.completed_cmd_deliverables
+        ]
+        if missing_files:
+            reasons.append(
+                f"Explicit prompt file deliverable(s) still missing on disk: {', '.join(missing_files)}. Create them before finishing."
+            )
+        if missing_cmds:
+            reasons.append(
+                f"Explicit prompt verification/build command(s) not yet passed after your latest code edit: {', '.join(missing_cmds)}. Run them now."
+            )
+
+    if not reasons:
+        return None
+
+    tracker.gate_fired = True
+    return "[Pre-Finish Verification Gate]\n" + "\n".join(f"- {r}" for r in reasons)
+
+
+def read_immutable_review_rubric(cwd: str) -> tuple[str, str]:
+    """Read `REVIEW.md` / `VERIFY.md` from immutable git `HEAD` (prevents self-editing the grading rubric!).
+
+    Returns ``(rubric_text, source_label)``.
+    """
+    root = Path(cwd).resolve()
+    in_git = False
+    try:
+        chk = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=root, capture_output=True, text=True, timeout=5, check=False)
+        in_git = chk.returncode == 0 and chk.stdout.strip() == "true"
+    except Exception:
+        in_git = False
+
+    for fname in ("REVIEW.md", "VERIFY.md", ".darkwing/REVIEW.md"):
+        if in_git:
+            res = subprocess.run(["git", "show", f"HEAD:{fname}"], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False)
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip()[:4000], f"git HEAD:{fname}"
+        else:
+            p = root / fname
+            if p.is_file():
+                try:
+                    return p.read_text(encoding="utf-8", errors="replace").strip()[:4000], f"file:{fname}"
+                except OSError:
+                    pass
+    return "", "none"
+
+
+def collect_workspace_diff(
+    cwd: str,
+    undo_mgr: Optional[TurnUndoManager] = None,
+    target_files: Optional[list[str]] = None,
+    max_chars: int = 12000,
+) -> str:
+    """Collect real ground-truth diff (git diff, else TurnUndoManager diff, else modified code snapshots)."""
+    root = Path(cwd).resolve()
+    try:
+        res = subprocess.run(["git", "diff"], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False)
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout[:max_chars]
+    except Exception:
+        pass
+
+    if undo_mgr is not None and undo_mgr._turns:
+        chunks: list[str] = []
+        last_turn = undo_mgr._turns[-1]
+        for snap in last_turn.files.values():
+            p = Path(snap.path)
+            before = snap.content.decode("utf-8", errors="replace").splitlines() if (snap.existed and snap.content is not None) else []
+            after = p.read_text(encoding="utf-8", errors="replace").splitlines() if p.is_file() else []
+            ud = list(difflib.unified_diff(before, after, fromfile=f"a/{p.name}", tofile=f"b/{p.name}", lineterm=""))
+            if ud:
+                chunks.append("\n".join(ud))
+        joined = "\n".join(chunks)
+        if joined:
+            return joined[:max_chars]
+
+    # Fallback for non-git workspaces or newly created/audited code files: read exact file snapshots with line numbers!
+    if target_files:
+        snaps: list[str] = []
+        per_file = max(1500, max_chars // max(1, len(target_files)))
+        for raw in target_files:
+            p = Path(raw)
+            if not p.is_absolute():
+                p = root / p
+            if not p.is_file():
+                continue
+            try:
+                lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            numbered = "\n".join(f"{i + 1:4d}: {ln}" for i, ln in enumerate(lines))
+            snaps.append(f"=== FILE: {_rel_display(str(p), str(root))} ===\n{numbered[:per_file]}")
+        if snaps:
+            return "\n\n".join(snaps)[:max_chars]
+
+    return "(no file diffs detected)"
+
+
+_VERIFIER_SYSTEM = (
+    "You are an adversarial, senior systems & software QA auditor with ZERO prior chat bias. "
+    "Audit the actual on-disk code/diff, the diff-filtered reliability checks, and observed command evidence "
+    "to catch real bugs BEFORE the user sees them.\n"
+    "Severity rules (Anthropic Code Review discipline — zero false-positive nitpick spam):\n"
+    "- Tag every finding with [CRITICAL], [BUG], or [NIT].\n"
+    "- [CRITICAL]: crash, infinite recursion, memory corruption, security/SQLi/auth bypass, hardcoded secret, wrong vtable/API causing silent no-op.\n"
+    "- [BUG]: broken logic, wrong execution order, resource/handle leak, missing required setup, hand-rolled fragile parser/decoder where a standard lib/simpler native pattern exists, dead/unused locks, unverified runtime claims, or missing user requirement.\n"
+    "- [NIT]: minor style/formatting/naming preference only.\n"
+    "- ONLY output `VERDICT: FAIL` if there is at least one [CRITICAL] or [BUG] finding. NEVER fail a diff solely for [NIT] items.\n"
+    "- Claims in the assistant's reply are NOT proof — trust ONLY the code/diff and command evidence.\n"
+    "- Cite exact filenames, line numbers, and symbols for every finding.\n"
+    "- Respond in this exact format:\n"
+    "VERDICT: PASS  (or VERDICT: FAIL)\n"
+    "SUMMARY: <one crisp sentence>\n"
+    "ISSUES:\n"
+    "- <none, or [CRITICAL]/[BUG]/[NIT] file:line description>"
+)
+
+
+def run_fresh_verifier(
+    *,
+    client: Any,
+    model: str,
+    base_url: str,
+    cwd: str,
+    user_prompt: str,
+    assistant_reply: str,
+    tracker: Optional[TurnEvidenceTracker] = None,
+    undo_mgr: Optional[TurnUndoManager] = None,
+    target_files: Optional[list[str]] = None,
+    enable_thinking: bool = True,
+    home: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Run a fresh zero-history Qwen adversarial bug & reliability audit (~5-20s, zero sunk-cost bias)."""
+    t0 = time.monotonic()
+    rubric_text, rubric_source = read_immutable_review_rubric(cwd)
+    files_for_diff = list(target_files or (tracker.edited_code_files if tracker is not None else []))
+    diff_text = collect_workspace_diff(cwd, undo_mgr=undo_mgr, target_files=files_for_diff)
+    matched_checks = select_reliability_checks(diff_text, files_for_diff, home=home, cwd=cwd, max_checks=6)
+    checks_block = format_reliability_checks_block(matched_checks)
+
+    evidence_lines = [
+        f"## Original User Request\n{user_prompt.strip()[:1500]}",
+    ]
+    if rubric_text:
+        evidence_lines.append(f"## Immutable Repository Rubric ({rubric_source})\n{rubric_text}")
+    if checks_block:
+        evidence_lines.append(checks_block)
+    evidence_lines.append(f"## Actual On-Disk Code / Diff\n```diff\n{diff_text}\n```")
+
+    if tracker is not None:
+        if tracker.modified_test_files:
+            evidence_lines.append(f"## Test Files Modified\n{', '.join(tracker.modified_test_files)}")
+        if tracker.unresolved_diagnostics:
+            evidence_lines.append(f"## Unresolved Static Diagnostics\n{json.dumps(tracker.unresolved_diagnostics)}")
+        if tracker.terminal_runs:
+            runs_txt = "\n".join(
+                f"- `{r['command']}` -> exit={r['exit_code']}\n  {r['tail']}"
+                for r in tracker.terminal_runs[-5:]
+            )
+            evidence_lines.append(f"## Observed Verification Commands\n{runs_txt}")
+        else:
+            evidence_lines.append("## Observed Verification Commands\n(none executed)")
+
+    evidence_lines.append(f"## Assistant Claimed Reply\n{assistant_reply.strip()[:1200]}")
+    payload = "\n\n".join(evidence_lines)
+
+    req: dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": _VERIFIER_SYSTEM},
+            {"role": "user", "content": payload},
+        ],
+        "max_tokens": (4096 if is_qwen4_model(model) else 2048) if enable_thinking else 600,
+        "temperature": 0.0,
+    }
+    eb = build_auxiliary_thinking_kwargs(
+        model,
+        base_url=base_url,
+        enable_thinking=bool(enable_thinking),
+        effort="high" if enable_thinking else "off",
+    )
+    if eb:
+        req["extra_body"] = eb
+
+    try:
+        resp = client.chat.completions.create(**req)
+        raw = str(resp.choices[0].message.content or "").strip() if (resp and getattr(resp, "choices", None)) else ""
+    except Exception as exc:
+        return {
+            "verdict": "ERROR",
+            "passed": False,
+            "rubric_source": rubric_source,
+            "matched_checks": [c.id for c in matched_checks],
+            "elapsed_s": round(time.monotonic() - t0, 2),
+            "report": f"Verifier call failed: {exc}",
+        }
+
+    m = _VERDICT_RE.search(raw)
+    if m:
+        verdict = m.group(1).upper()
+    elif not raw:
+        verdict = "ERROR"
+    else:
+        verdict = "INCONCLUSIVE"
+    # Severity safeguard: if the model mistakenly said FAIL with ONLY [NIT] findings and zero [CRITICAL]/[BUG], downgrade to PASS!
+    if verdict == "FAIL" and "[NIT]" in raw.upper() and "[CRITICAL]" not in raw.upper() and "[BUG]" not in raw.upper():
+        verdict = "PASS"
+    return {
+        "verdict": verdict,
+        "passed": verdict == "PASS",
+        "rubric_source": rubric_source,
+        "matched_checks": [c.id for c in matched_checks],
+        "elapsed_s": round(time.monotonic() - t0, 2),
+        "report": raw,
+    }

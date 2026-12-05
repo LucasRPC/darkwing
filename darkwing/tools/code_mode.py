@@ -1,0 +1,519 @@
+"""Indent-inspired Persistent Python Code Mode for Darkwing.
+
+Lets the LLM write one short Python snippet that:
+- Keeps variables (binaries, parsed PE/DCX objects, DataFrames, ASTs, API clients) alive in RAM across turns.
+- Calls typed ``dw.*`` workspace/tool APIs returning raw structured objects (no pre-truncated display strings).
+- Pre-checks syntax + ``dw.<method>(...)`` names & signatures via AST + ``inspect.signature`` BEFORE executing.
+- Returns partial ``dw.emit()`` / ``print()`` results + preserved kernel state if an error occurs mid-script.
+- Respects Darkwing's ``command_guard`` (via ``TerminalManager``) and ``TurnUndoManager``.
+"""
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import inspect
+import io
+import json
+import os
+from pathlib import Path
+import re
+import threading
+import time
+import traceback
+from typing import Any, Callable, Optional
+
+from darkwing.core.epoch_archive import EpochArchiveStore
+from darkwing.core.verifier import classify_command, invalidates_verification
+from darkwing.tools.file_ops import patch_tool, write_file_tool
+from darkwing.tools.file_safety import get_read_block_error, resolve_safe_path
+from darkwing.tools.search_tool import search_files_tool
+from darkwing.tools.terminal_tool import TerminalManager
+from darkwing.tools.turn_undo import TurnUndoManager
+
+# Serializes process-global os.chdir() + stdout/stderr redirection across concurrent subagent kernels.
+_CODE_MODE_EXEC_LOCK = threading.Lock()
+
+
+class StrictResult(dict):
+    """Dict with attribute access that fails loudly with available keys on typos (Indent-style safety)."""
+
+    def __getattr__(self, key: str) -> Any:
+        try:
+            return self[key]
+        except KeyError:
+            avail = ", ".join(sorted(str(k) for k in self.keys()))
+            raise AttributeError(f"No field '{key}' on result; available fields: [{avail}]") from None
+
+
+def _wrap_result(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return StrictResult({k: _wrap_result(v) for k, v in obj.items()})
+    if isinstance(obj, list):
+        return [_wrap_result(x) for x in obj]
+    return obj
+
+
+class DarkwingSDK:
+    """Typed Python API exposed as ``dw`` inside the persistent ``code_mode`` kernel."""
+
+    def __init__(
+        self,
+        *,
+        cwd: str,
+        terminal_mgr: TerminalManager,
+        undo_mgr: Optional[TurnUndoManager],
+        emit_buf: list[str],
+        ns_getter: Callable[[], dict[str, Any]],
+    ) -> None:
+        self._cwd = str(Path(cwd).resolve())
+        self._terminal_mgr = terminal_mgr
+        self._undo_mgr = undo_mgr
+        self._emit_buf = emit_buf
+        self._ns_getter = ns_getter
+        self._files_modified: list[str] = []
+        self._files_read: list[str] = []
+        self._write_receipts: list[dict[str, Any]] = []
+        self._savepoint_rollbacks: list[str] = []
+        self._savepoint_errors: dict[str, str] = {}
+        self._diagnostics: dict[str, list[str]] = {}
+        self._commands_run: list[dict[str, Any]] = []
+        self._commands_before_last_edit: Optional[int] = None
+
+    def _record_file_read(self, resolved: Path) -> None:
+        try:
+            rel = resolved.resolve().relative_to(Path(self._cwd).resolve()).as_posix()
+        except Exception:
+            rel = str(resolved).replace("\\", "/")
+        if rel not in self._files_read:
+            self._files_read.append(rel)
+
+    def _record_file_op(self, parsed: dict[str, Any], fallback_path: str) -> None:
+        if not isinstance(parsed, dict) or not (parsed.get("success") or parsed.get("savepoint_rollbacks")):
+            return
+        self._savepoint_rollbacks.extend(parsed.get("savepoint_rollbacks", []))
+        self._savepoint_errors.update(parsed.get("savepoint_errors", {}))
+        paths: list[str] = []
+        if isinstance(parsed.get("files_modified"), list):
+            paths.extend(str(x) for x in parsed["files_modified"])
+        elif isinstance(parsed.get("path"), str):
+            paths.append(parsed["path"])
+        elif fallback_path:
+            paths.append(fallback_path)
+        if "write_receipt" in parsed:
+            self._write_receipts.append({"path": parsed["path"], **parsed["write_receipt"]})
+        for raw_p in paths:
+            try:
+                p = Path(raw_p).resolve().relative_to(Path(self._cwd).resolve()).as_posix()
+            except Exception:
+                p = str(raw_p).replace("\\", "/")
+            if p not in self._files_modified:
+                self._files_modified.append(p)
+            if invalidates_verification(p):
+                self._commands_before_last_edit = len(self._commands_run)
+            diags = parsed.get("diagnostics")
+            if isinstance(diags, list) and diags:
+                self._diagnostics[p] = [str(d) for d in diags[:5]]
+            elif isinstance(diags, dict) and diags:
+                for k, v in diags.items():
+                    self._diagnostics[str(k)] = [str(x) for x in (v or [])[:5]]
+            else:
+                self._diagnostics.pop(p, None)
+
+    def _resolve(self, path: str) -> Path:
+        return resolve_safe_path(path, self._cwd)
+
+    def emit(self, *args: Any, sep: str = " ") -> None:
+        """Emit concise text directly into the tool result (survives later exceptions as partial output)."""
+        line = sep.join(str(a) for a in args)
+        self._emit_buf.append(line + "\n")
+
+    def read(self, path: str, start: int = 1, end: Optional[int] = None) -> str:
+        """Read a UTF-8 text file cleanly (raw text, no line-number prefixes or silent truncation)."""
+        p = self._resolve(path)
+        block_err = get_read_block_error(p)
+        if block_err:
+            raise PermissionError(block_err)
+        text = p.read_text(encoding="utf-8", errors="replace")
+        self._record_file_read(p)
+        if start <= 1 and end is None:
+            return text
+        lines = text.splitlines(keepends=True)
+        s = max(0, int(start) - 1)
+        e = None if end is None else max(s, int(end))
+        return "".join(lines[s:e])
+
+    def read_bytes(self, path: str, offset: int = 0, length: Optional[int] = None) -> bytes:
+        """Read raw bytes from a file (ideal for binary / PE / DCX / archive inspection)."""
+        p = self._resolve(path)
+        block_err = get_read_block_error(p)
+        if block_err:
+            raise PermissionError(block_err)
+        with p.open("rb") as fh:
+            self._record_file_read(p)
+            if offset > 0:
+                fh.seek(offset)
+            return fh.read() if length is None else fh.read(int(length))
+
+    def write(self, path: str, content: str) -> StrictResult:
+        """Write a UTF-8 file tracked by Darkwing TurnUndoManager and static diagnostics."""
+        raw = write_file_tool(path, content, cwd=self._cwd, undo_mgr=self._undo_mgr)
+        parsed = json.loads(raw)
+        self._record_file_op(parsed, path)
+        return _wrap_result(parsed)
+
+    def patch(
+        self,
+        path: str,
+        old_string: str,
+        new_string: str,
+        *,
+        replace_all: bool = False,
+    ) -> StrictResult:
+        """Atomically patch a file tracked by TurnUndoManager and static diagnostics."""
+        raw = patch_tool(
+            cwd=self._cwd,
+            mode="replace",
+            path=path,
+            old_string=old_string,
+            new_string=new_string,
+            replace_all=replace_all,
+            undo_mgr=self._undo_mgr,
+        )
+        parsed = json.loads(raw)
+        self._record_file_op(parsed, path)
+        return _wrap_result(parsed)
+
+    def ls(self, path: str = ".", glob: str = "*") -> list[str]:
+        """List matching relative file/directory paths."""
+        root = self._resolve(path)
+        if not root.is_dir():
+            raise FileNotFoundError(f"Directory not found: {root}")
+        return sorted(str(p.relative_to(root)).replace("\\", "/") for p in root.glob(glob))
+
+    def search(
+        self,
+        pattern: str,
+        *,
+        path: str = ".",
+        target: str = "content",
+        file_glob: Optional[str] = None,
+        limit: int = 50,
+    ) -> StrictResult:
+        """Structured codebase search (content, files, outline, symbols, impact)."""
+        raw = search_files_tool(
+            pattern,
+            cwd=self._cwd,
+            target=target,
+            path=path,
+            file_glob=file_glob,
+            limit=limit,
+        )
+        return _wrap_result(json.loads(raw))
+
+    def sh(
+        self,
+        command: str,
+        *,
+        workdir: Optional[str] = None,
+        timeout: int = 60,
+    ) -> StrictResult:
+        """Run a shell command through Darkwing's command_guard & fast-exec runner."""
+        raw = self._terminal_mgr.run_command(
+            command,
+            workdir=workdir or self._cwd,
+            timeout=timeout,
+            background=False,
+        )
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and "exit_code" in parsed:
+            out_tail = "\n".join(str(parsed.get("output") or "").splitlines()[-6:])[-400:]
+            cmd = command.strip()
+            run = {
+                "command": cmd[:120],
+                "exit_code": int(parsed["exit_code"]),
+                "tail": out_tail,
+            }
+            if len(cmd) >= 120:
+                run["command_checks"] = classify_command(cmd)
+            if parsed.get("reported_test_failure"):
+                run["reported_test_failure"] = True
+            self._commands_run.append(run)
+        return _wrap_result(parsed)
+
+    def vars(self) -> dict[str, str]:
+        """Return currently live user variables in the persistent kernel with types & sizes."""
+        ns = self._ns_getter()
+        out: dict[str, str] = {}
+        for k, v in sorted(ns.items()):
+            if k.startswith("_") or k in ("dw", "Path", "json", "re", "os"):
+                continue
+            tname = type(v).__name__
+            if isinstance(v, (bytes, bytearray, str, list, dict, set, tuple)):
+                out[k] = f"{tname}(len={len(v)})"
+            else:
+                out[k] = tname
+        return out
+
+
+def _precheck_code(code: str, sdk: DarkwingSDK) -> Optional[str]:
+    """Fast (<5ms) AST syntax + ``dw.<method>(...)`` signature validator before execution."""
+    try:
+        tree = ast.parse(code, filename="<code_mode>", mode="exec")
+    except SyntaxError as exc:
+        return f"SyntaxError at line {exc.lineno}, col {exc.offset}: {exc.msg}"
+
+    public_methods = {
+        name: inspect.signature(getattr(sdk, name))
+        for name in dir(sdk)
+        if not name.startswith("_") and callable(getattr(sdk, name))
+    }
+
+    errors: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id == "dw":
+            mname = fn.attr
+            if mname not in public_methods:
+                avail = ", ".join(sorted(public_methods))
+                errors.append(f"Line {node.lineno}: unknown dw.{mname}(). Available dw methods: {avail}")
+                continue
+            sig = public_methods[mname]
+            # Validate keyword names & positional arity when no *args/**kwargs unpacking is used
+            has_star = any(isinstance(a, ast.Starred) for a in node.args)
+            has_dstar = any(kw.arg is None for kw in node.keywords)
+            if not has_star and not has_dstar:
+                pos_placeholders = [object() for _ in node.args]
+                kw_placeholders = {kw.arg: object() for kw in node.keywords if kw.arg is not None}
+                try:
+                    sig.bind(*pos_placeholders, **kw_placeholders)
+                except TypeError as exc:
+                    errors.append(f"Line {node.lineno}: bad call dw.{mname}{sig}: {exc}")
+    if errors:
+        return "Pre-execution type/signature check failed (nothing was executed):\n" + "\n".join(errors)
+    return None
+
+
+_BLOB_HANDLE_RE = re.compile(r"_blob_\d+")
+
+
+class _TrackedNamespace(dict):
+    """Namespace dict that records genuine runtime reads of untampered `_blob_N` handles during code_mode exec."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._tracking_blobs: bool = False
+        self._authentic_blobs: set[str] = set()
+        self._blobs_read: set[str] = set()
+        for k in self:
+            if isinstance(k, str) and _BLOB_HANDLE_RE.fullmatch(k):
+                self._authentic_blobs.add(k)
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        super().__setitem__(key, value)
+        if isinstance(key, str) and _BLOB_HANDLE_RE.fullmatch(key):
+            if self._tracking_blobs:
+                # User code rebound this handle -> invalidate its MMU provenance immediately!
+                self._authentic_blobs.discard(key)
+            else:
+                self._authentic_blobs.add(key)
+
+    def __delitem__(self, key: Any) -> None:
+        super().__delitem__(key)
+        if isinstance(key, str):
+            self._authentic_blobs.discard(key)
+
+    def pop(self, key: Any, *args: Any) -> Any:
+        if isinstance(key, str):
+            self._authentic_blobs.discard(key)
+        return super().pop(key, *args)
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        other = dict(*args, **kwargs)
+        for k, v in other.items():
+            self[k] = v
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        if key not in self:
+            self[key] = default
+            return default
+        return self[key]
+
+    def __getitem__(self, key: Any) -> Any:
+        val = super().__getitem__(key)
+        if self._tracking_blobs and isinstance(key, str) and key in self._authentic_blobs:
+            self._blobs_read.add(key)
+        return val
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        if key in self:
+            return self[key]
+        return default
+
+
+class CodeModeKernel:
+    """Session-persistent Python execution kernel for Darkwing Code Mode."""
+
+    def __init__(
+        self,
+        *,
+        cwd: str,
+        terminal_mgr: TerminalManager,
+        undo_mgr: Optional[TurnUndoManager] = None,
+        archive_store: Optional[EpochArchiveStore] = None,
+    ) -> None:
+        self.cwd = str(Path(cwd).resolve())
+        self.terminal_mgr = terminal_mgr
+        self.undo_mgr = undo_mgr
+        self.archive_store = archive_store
+        self._ns: _TrackedNamespace = _TrackedNamespace()
+        self._reset_ns()
+
+    def _reset_ns(self) -> None:
+        self._ns = _TrackedNamespace(
+            {
+                "__builtins__": __builtins__,
+                "__name__": "__darkwing_code_mode__",
+                "Path": Path,
+                "json": json,
+                "re": re,
+                "os": os,
+            }
+        )
+
+    def execute(
+        self,
+        code: str,
+        *,
+        reset: bool = False,
+        max_output_chars: int = 12_000,
+    ) -> str:
+        """Pre-check and execute Python in the persistent kernel, returning structured JSON."""
+        if reset:
+            self._reset_ns()
+        src = (code or "").strip()
+        emit_buf: list[str] = []
+        sdk = DarkwingSDK(
+            cwd=self.cwd,
+            terminal_mgr=self.terminal_mgr,
+            undo_mgr=self.undo_mgr,
+            emit_buf=emit_buf,
+            ns_getter=lambda: self._ns,
+        )
+        if not src:
+            return json.dumps({"ok": True, "output": "", "live_vars": sdk.vars()})
+
+        # 1) Pre-execution AST + dw.* signature check (fails fast before side effects!)
+        pre_err = _precheck_code(src, sdk)
+        if pre_err is not None:
+            return json.dumps({
+                "ok": False,
+                "error": pre_err,
+            }, ensure_ascii=False)
+
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        t0 = time.monotonic()
+        err_text: Optional[str] = None
+        real_open = open
+
+        def _tracked_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+            fh = real_open(file, mode, *args, **kwargs)
+            if isinstance(file, (str, os.PathLike)) and "r" in str(mode):
+                try:
+                    sdk._record_file_read(sdk._resolve(os.fspath(file)))
+                except Exception:
+                    pass
+            return fh
+
+        with _CODE_MODE_EXEC_LOCK:
+            orig_cwd = os.getcwd()
+            prev_open = self._ns.get("open")
+            self._ns["dw"] = sdk
+            self._ns["open"] = _tracked_open
+            if isinstance(self._ns, _TrackedNamespace):
+                self._ns._blobs_read.clear()
+                self._ns._tracking_blobs = True
+            try:
+                os.chdir(self.cwd)
+                compiled = compile(src, "<code_mode>", "exec")
+                with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                    exec(compiled, self._ns, self._ns)
+            except Exception:
+                tb_lines = traceback.format_exc().splitlines()
+                # Keep traceback compact & actionable
+                err_text = "\n".join(tb_lines[-12:])
+            finally:
+                if isinstance(self._ns, _TrackedNamespace):
+                    self._ns._tracking_blobs = False
+                if prev_open is None:
+                    self._ns.pop("open", None)
+                else:
+                    self._ns["open"] = prev_open
+                try:
+                    os.chdir(orig_cwd)
+                except OSError:
+                    pass
+
+        elapsed_s = round(time.monotonic() - t0, 3)
+        combined = "".join(emit_buf) + stdout_buf.getvalue()
+        err_stream = stderr_buf.getvalue().strip()
+        if err_stream:
+            combined = (combined + "\n[stderr]\n" + err_stream).strip()
+
+        digest: Optional[str] = None
+        cap = max(1000, int(max_output_chars or 12_000))
+        truncated = False
+        if len(combined) > cap:
+            truncated = True
+            if self.archive_store is not None:
+                digest = self.archive_store.put("code_mode", combined)
+            head = combined[: cap - 400]
+            tail = combined[-300:]
+            hint = f" [full output archived: read_archive(digest='{digest[:12]}', mode='search'|'read')]" if digest else ""
+            combined = f"{head}\n... [truncated {len(combined) - cap:,} chars{hint}] ...\n{tail}"
+
+        if err_text is not None:
+            # Error-focused layout: surface the exact exception first and omit noisy live_vars
+            # unless the error actually involves a missing name/key/attribute.
+            payload: dict[str, Any] = {
+                "ok": False,
+                "error": err_text,
+                "elapsed_s": elapsed_s,
+            }
+            if combined:
+                payload["output"] = combined
+                payload["note"] = "Partial output and variables assigned before the error were preserved in the kernel."
+            if any(k in err_text for k in ("NameError", "KeyError", "AttributeError")):
+                payload["live_vars"] = sdk.vars()
+        else:
+            payload = {
+                "ok": True,
+                "elapsed_s": elapsed_s,
+                "output": combined,
+                "live_vars": sdk.vars(),
+            }
+        if sdk._files_modified:
+            payload["files_modified"] = list(sdk._files_modified)
+        if sdk._write_receipts:
+            payload["write_receipts"] = sdk._write_receipts
+        if sdk._savepoint_rollbacks:
+            payload["savepoint_rollbacks"] = list(sdk._savepoint_rollbacks)
+        if sdk._savepoint_errors:
+            payload["savepoint_errors"] = dict(sdk._savepoint_errors)
+        if sdk._files_read:
+            payload["files_read"] = list(sdk._files_read)
+        blobs_read = sorted(self._ns._blobs_read) if isinstance(self._ns, _TrackedNamespace) else []
+        if blobs_read:
+            payload["blobs_read"] = blobs_read
+        if sdk._diagnostics:
+            payload["diagnostics"] = dict(sdk._diagnostics)
+        if sdk._commands_run:
+            payload["commands_run"] = list(sdk._commands_run)
+            if sdk._commands_before_last_edit is not None:
+                payload["commands_before_last_edit"] = sdk._commands_before_last_edit
+        if truncated and digest:
+            payload["archive_digest"] = digest[:12]
+        return json.dumps(payload, ensure_ascii=False)

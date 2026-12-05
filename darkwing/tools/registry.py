@@ -1,0 +1,575 @@
+"""Lean OpenAI tool registry with deferred tool loading for Darkwing.
+
+Core hot tools (`read_file`, `write_file`, `patch`, `search_files`, `terminal`, `memory`)
+are always exposed in the OpenAI tool schema list. Cold tools (`read_archive`,
+`delegate_task`, `process_manage`) are kept deferred behind `tool_search` / `tool_call`
+to keep prompt overhead minimal (~600 tokens total!), while still allowing direct calls
+if the model invokes them by name (e.g. from an archive stub hint).
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Optional
+
+from darkwing.core.epoch_archive import EpochArchiveStore
+from darkwing.core.memory_store import MemoryStore
+from darkwing.core.mmu import SQLiteMMUStore
+from darkwing.tools.archive_tool import read_archive_tool
+from darkwing.tools.code_mode import CodeModeKernel
+from darkwing.tools.delegate_tool import DelegationManager
+from darkwing.tools.file_ops import patch_tool, read_file_tool, write_file_tool
+from darkwing.tools.memory_tool import memory_tool
+from darkwing.tools.search_tool import search_files_tool
+from darkwing.tools.skill_tool import save_skill_tool
+from darkwing.tools.speculate_tool import speculate_patch_tool
+from darkwing.tools.terminal_tool import TerminalManager
+from darkwing.tools.todo_tool import TodoTracker
+from darkwing.tools.turn_undo import TurnUndoManager
+from darkwing.tools.web_fetch import web_fetch_tool
+
+
+def _tool_def(name: str, description: str, properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": required or [],
+            },
+        },
+    }
+
+
+ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
+    "read_file": _tool_def(
+        "read_file",
+        "Read a file with line numbers (or list directory entries).",
+        {
+            "path": {"type": "string", "description": "File or directory path (relative to cwd or absolute)."},
+            "offset": {"type": "integer", "description": "1-based start line (default 1)."},
+            "limit": {"type": "integer", "description": "Max lines to read (default 500)."},
+        },
+        required=["path"],
+    ),
+    "write_file": _tool_def(
+        "write_file",
+        "Create or overwrite a file with UTF-8 text. Returns instant post-edit syntax/lint diagnostics.",
+        {
+            "path": {"type": "string", "description": "Target file path."},
+            "content": {"type": "string", "description": "Complete file contents."},
+        },
+        required=["path", "content"],
+    ),
+    "patch": _tool_def(
+        "patch",
+        "Edit existing files atomically. Supports single replace (old_string/new_string), multi-edit batch (edits=[{old_string, new_string}]), or multi-file V4A patch (mode='patch'). Returns instant post-edit diagnostics.",
+        {
+            "mode": {"type": "string", "enum": ["replace", "patch"], "description": "Default 'replace'."},
+            "path": {"type": "string", "description": "File path for mode='replace'."},
+            "old_string": {"type": "string", "description": "Exact existing text to replace."},
+            "new_string": {"type": "string", "description": "Replacement text."},
+            "edits": {
+                "type": "array",
+                "description": "Atomic batch of {old_string, new_string, replace_all?} edits on one file.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "old_string": {"type": "string"},
+                        "new_string": {"type": "string"},
+                        "replace_all": {"type": "boolean"},
+                    },
+                    "required": ["old_string", "new_string"],
+                },
+            },
+            "replace_all": {"type": "boolean", "description": "Replace every occurrence of old_string."},
+            "patch": {"type": "string", "description": "V4A patch text for mode='patch'."},
+        },
+    ),
+    "search_files": _tool_def(
+        "search_files",
+        "Fast codebase search: target='content' (regex), 'files' (glob), 'files_only', 'outline' (AST file outline), 'symbols' (symbol definitions), or 'impact' (1-call AST callers + affected tests for a symbol).",
+        {
+            "pattern": {"type": "string", "description": "Regex, glob, or symbol query."},
+            "target": {"type": "string", "enum": ["content", "files", "files_only", "outline", "symbols", "impact"], "description": "Default 'content'."},
+            "path": {"type": "string", "description": "Root path (default '.')."},
+            "file_glob": {"type": "string", "description": "Optional filename glob filter (e.g. '*.py')."},
+            "limit": {"type": "integer", "description": "Max results (default 50)."},
+            "offset": {"type": "integer", "description": "Pagination offset."},
+        },
+    ),
+    "terminal": _tool_def(
+        "terminal",
+        "Run a shell/CLI command in the workspace. Set background=true for long jobs (auto-notifies on completion; do not poll).",
+        {
+            "command": {"type": "string", "description": "Command line to execute."},
+            "workdir": {"type": "string", "description": "Optional working directory."},
+            "timeout": {"type": "integer", "description": "Timeout in seconds (default 120)."},
+            "background": {"type": "boolean", "description": "Run asynchronously with automatic completion wakeup."},
+            "notify": {"type": "boolean", "description": "Emit reactive wakeup when background job ends (default true)."},
+        },
+        required=["command"],
+    ),
+    "code_mode": _tool_def(
+        "code_mode",
+        (
+            "Execute Python in a persistent session kernel (variables stay alive in RAM across turns!). "
+            "Has a typed `dw` SDK: dw.read(path), dw.read_bytes(path), dw.write(path, content), dw.patch(path, old, new), "
+            "dw.ls(path, glob), dw.search(pattern), dw.sh(cmd), dw.emit(...), dw.vars(). "
+            "Use this to batch multi-step file/binary/data/API inspections into 1 turn instead of many separate tool calls."
+        ),
+        {
+            "code": {"type": "string", "description": "Python code to execute in the persistent kernel."},
+            "reset": {"type": "boolean", "description": "Optional: clear persistent kernel variables before running."},
+            "max_output_chars": {"type": "integer", "description": "Max output chars before archiving (default 12000)."},
+        },
+        required=["code"],
+    ),
+    "todo": _tool_def(
+        "todo",
+        "Maintain a structured task checklist across long multi-step runs (action='write'|'update'|'read'|'clear').",
+        {
+            "action": {"type": "string", "enum": ["read", "write", "update", "clear"]},
+            "items": {
+                "type": "array",
+                "description": "Checklist items [{id, task, status: 'pending'|'in_progress'|'done'|'blocked'}].",
+                "items": {"type": "object"},
+            },
+        },
+        required=["action"],
+    ),
+    "memory": _tool_def(
+        "memory",
+        "Read or update persistent cross-session MEMORY.md / USER.md notes.",
+        {
+            "action": {"type": "string", "enum": ["read", "add", "replace", "remove"]},
+            "target": {"type": "string", "enum": ["memory", "user", "all"], "description": "Default 'memory'."},
+            "content": {"type": "string", "description": "Note text for add/replace."},
+            "old_text": {"type": "string", "description": "Unique substring for replace/remove."},
+        },
+        required=["action"],
+    ),
+    "read_archive": _tool_def(
+        "read_archive",
+        "Find archived outputs in the current session by literal text with mode='locate' when the digest is unknown. Read or search a known digest.",
+        {
+            "mode": {"type": "string", "enum": ["read", "search", "list", "locate"]},
+            "digest": {"type": "string", "description": "Full or 12-char digest prefix."},
+            "query": {"type": "string", "description": "Literal substring. Locate is case-sensitive; search within one digest is case-insensitive."},
+            "before": {"type": "integer", "description": "For locate, continue with next_before until complete is true."},
+            "offset": {"type": "integer", "description": "Character offset for mode='read'."},
+            "limit": {"type": "integer", "description": "Max chars (read) or matches (search)."},
+        },
+    ),
+    "process_manage": _tool_def(
+        "process_manage",
+        "List, inspect, or stop running background terminal jobs.",
+        {
+            "action": {"type": "string", "enum": ["list", "status", "output", "kill"]},
+            "job_id": {"type": "string", "description": "Background job ID."},
+        },
+        required=["action"],
+    ),
+    "delegate_task": _tool_def(
+        "delegate_task",
+        "Spawn isolated subagents (auto git-worktree for parallel edits) or apply a subagent worktree branch.",
+        {
+            "action": {"type": "string", "enum": ["spawn", "apply_worktree", "list"]},
+            "goal": {"type": "string", "description": "Single subagent goal."},
+            "context": {"type": "string", "description": "Optional context."},
+            "tasks": {
+                "type": "array",
+                "description": "Up to 3 parallel subagent tasks [{goal, context?}].",
+                "items": {
+                    "type": "object",
+                    "properties": {"goal": {"type": "string"}, "context": {"type": "string"}},
+                    "required": ["goal"],
+                },
+            },
+            "branch": {"type": "string", "description": "Worktree branch name for action='apply_worktree'."},
+        },
+    ),
+    "speculate": _tool_def(
+        "speculate",
+        "Try-before-commit sandbox: apply a candidate patch in an isolated copy, run verify_command (and optional differential_command comparing baseline vs candidate), and atomically promote to workspace ONLY if verification passes.",
+        {
+            "verify_command": {"type": "string", "description": "Command that must exit 0 before promoting (e.g. 'pytest -q')."},
+            "mode": {"type": "string", "enum": ["replace", "patch"], "description": "Default 'replace'."},
+            "path": {"type": "string", "description": "File path for mode='replace'."},
+            "old_string": {"type": "string"},
+            "new_string": {"type": "string"},
+            "edits": {"type": "array", "items": {"type": "object"}},
+            "replace_all": {"type": "boolean"},
+            "patch": {"type": "string", "description": "V4A patch for mode='patch'."},
+            "differential_command": {"type": "string", "description": "Optional command run on baseline vs candidate to diff outputs."},
+            "auto_promote": {"type": "boolean", "description": "Promote on pass (default true)."},
+        },
+        required=["verify_command"],
+    ),
+    "web_fetch": _tool_def(
+        "web_fetch",
+        "Opt-in public documentation fetcher (disabled unless DARKWING_WEB_FETCH=1 or /web on; blocked under [local-only]; SSRF-protected).",
+        {
+            "url": {"type": "string", "description": "Public http:// or https:// documentation URL."},
+            "max_chars": {"type": "integer", "description": "Max inline characters (default 12000)."},
+        },
+        required=["url"],
+    ),
+    "save_skill": _tool_def(
+        "save_skill",
+        "Crystallize hard-won debugging fixes, verified API patterns, or incident checks into a reusable SKILL.md (~/.agents/skills/), project DARKWING.md, or diff-filtered reliability check (scope='check').",
+        {
+            "name": {"type": "string", "description": "Kebab-case slug (e.g. 'd3d11-overlay-hook', 'stripe-raw-body')."},
+            "description": {"type": "string", "description": "1-sentence trigger summary of what this skill/check covers."},
+            "content": {"type": "string", "description": "Concise markdown playbook or reliability check rule."},
+            "scope": {"type": "string", "enum": ["global", "darkwing", "project", "check"], "description": "Default 'global' (~/.agents/skills/); 'check' adds a diff-filtered incident check; 'project' appends to DARKWING.md."},
+            "file_exts": {"type": "array", "items": {"type": "string"}, "description": "Optional file extensions for scope='check' (e.g. ['.py', '.tsx'])."},
+            "patterns": {"type": "array", "items": {"type": "string"}, "description": "Optional regex patterns in diff for scope='check'."},
+            "severity": {"type": "string", "enum": ["CRITICAL", "BUG"], "description": "Severity for scope='check' (default 'BUG')."},
+        },
+        required=["name", "description", "content"],
+    ),
+    "forensic_audit": _tool_def(
+        "forensic_audit",
+        "Run an isolated fresh-context Forensic Audit: mode='crash' (3 narrow crash/race/memory lenses + Skeptic compressor) OR mode='contract' (Anti-Mirage Gate: deterministic host call-site & lifecycle witness scan + 1 Skeptic pass for plugins/mods/integrations).",
+        {
+            "files": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Target source file paths to audit (up to 6 files).",
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["crash", "contract"],
+                "description": "'crash' (default) for multi-bug crash/race diagnosis; 'contract' for host call-site, serialization, & reachability verification.",
+            },
+            "host_dir": {
+                "type": "string",
+                "description": "Optional host codebase directory to scan for witnesses when mode='contract' (defaults to workspace cwd).",
+            },
+            "symptom_or_log": {
+                "type": "string",
+                "description": "Crash log excerpt, stack trace, or failure symptom.",
+            },
+            "log_file": {
+                "type": "string",
+                "description": "Optional path to a runtime/crash log file in the workspace.",
+            },
+        },
+        required=["files"],
+    ),
+    "tool_search": _tool_def(
+        "tool_search",
+        "Discover deferred Darkwing tools (`read_archive`, `delegate_task`, `process_manage`, `speculate`, `forensic_audit`, `web_fetch`, `save_skill`) and inspect their schemas.",
+        {
+            "query": {"type": "string", "description": "Keyword or '*' to list deferred tools."},
+        },
+    ),
+    "tool_call": _tool_def(
+        "tool_call",
+        "Invoke a deferred tool by name with JSON arguments.",
+        {
+            "name": {"type": "string", "description": "Deferred tool name."},
+            "arguments": {"type": "object", "description": "Arguments object for the tool."},
+        },
+        required=["name"],
+    ),
+}
+
+DEFAULT_DEFERRED = frozenset({"read_archive", "delegate_task", "process_manage", "speculate", "forensic_audit", "web_fetch", "save_skill"})
+
+
+class ToolRegistry:
+    """Binds live workspace/managers to Darkwing tool schemas and executes tool calls."""
+
+    def __init__(
+        self,
+        *,
+        cwd: str,
+        terminal_mgr: TerminalManager,
+        archive_store: Optional[EpochArchiveStore] = None,
+        memory_store: Optional[MemoryStore] = None,
+        undo_mgr: Optional[TurnUndoManager] = None,
+        delegation_mgr: Optional[DelegationManager] = None,
+        deferred_names: Optional[set[str] | frozenset[str]] = None,
+        allow_delegate: bool = True,
+        home: Optional[Any] = None,
+        on_skill_saved: Optional[Any] = None,
+        mmu: Optional[SQLiteMMUStore] = None,
+        forensic_runner: Optional[Any] = None,
+    ) -> None:
+        self.cwd = cwd
+        self.terminal_mgr = terminal_mgr
+        self.archive_store = archive_store
+        self.memory_store = memory_store
+        self.undo_mgr = undo_mgr
+        self.delegation_mgr = delegation_mgr
+        self.allow_delegate = allow_delegate
+        self.home = home
+        self.on_skill_saved = on_skill_saved
+        self.mmu = mmu
+        self.forensic_runner = forensic_runner
+        self.deferred_names = set(DEFAULT_DEFERRED if deferred_names is None else deferred_names)
+        self.active_user_prompt: str = ""
+        self.force_local_only: bool = False
+        self.todo_tracker = TodoTracker()
+        self.code_kernel = CodeModeKernel(
+            cwd=cwd,
+            terminal_mgr=terminal_mgr,
+            undo_mgr=undo_mgr,
+            archive_store=archive_store,
+        )
+        if not allow_delegate:
+            self.deferred_names.discard("delegate_task")
+
+    def active_schemas(self) -> list[dict[str, Any]]:
+        """Return OpenAI tool schemas with deferred tools hidden behind tool_search/tool_call."""
+        active: list[dict[str, Any]] = []
+        for name in ("read_file", "write_file", "patch", "search_files", "terminal", "code_mode", "todo", "memory"):
+            if name not in self.deferred_names:
+                active.append(ALL_TOOL_SCHEMAS[name])
+        for name in ("read_archive", "process_manage", "delegate_task", "speculate", "forensic_audit", "web_fetch", "save_skill"):
+            if name == "delegate_task" and not self.allow_delegate:
+                continue
+            if name not in self.deferred_names:
+                active.append(ALL_TOOL_SCHEMAS[name])
+        if self.deferred_names:
+            active.append(ALL_TOOL_SCHEMAS["tool_search"])
+            active.append(ALL_TOOL_SCHEMAS["tool_call"])
+        return active
+
+    def deferred_summary(self) -> str:
+        names = sorted(n for n in self.deferred_names if (n != "delegate_task" or self.allow_delegate))
+        if not names:
+            return ""
+        return ", ".join(names)
+
+    def _handle_tool_search(self, query: str = "") -> str:
+        """Keyword + parameter-aware BM25-style ranking over deferred tools."""
+        import re as _re
+        q = (query or "").strip().lower()
+        q_tokens = [t for t in _re.findall(r"[a-z0-9]+", q) if t]
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for name in sorted(self.deferred_names):
+            if name == "delegate_task" and not self.allow_delegate:
+                continue
+            schema = ALL_TOOL_SCHEMAS.get(name)
+            if not schema:
+                continue
+            fn = schema["function"]
+            if not q or q in ("*", "all"):
+                scored.append((1.0, fn))
+                continue
+            name_low = name.lower()
+            name_flat = name_low.replace("_", "")
+            desc_low = str(fn.get("description") or "").lower()
+            params = fn.get("parameters", {}).get("properties", {})
+            param_text = " ".join(
+                f"{pk} {pv.get('description', '')}" for pk, pv in params.items() if isinstance(pv, dict)
+            ).lower()
+            score = 0.0
+            q_flat = "".join(q_tokens)
+            if q == name_low or (q_flat and q_flat == name_flat):
+                score += 10.0
+            elif q in name_low or (q_flat and q_flat in name_flat):
+                score += 5.0
+            for tok in q_tokens:
+                if tok in name_low:
+                    score += 3.0
+                if tok in desc_low:
+                    score += 1.5
+                if tok in param_text:
+                    score += 1.0
+            if score > 0:
+                scored.append((score, fn))
+        scored.sort(key=lambda x: (-x[0], x[1]["name"]))
+        return json.dumps({"deferred_tools": [fn for _, fn in scored]}, ensure_ascii=False)
+
+    def dispatch(self, name: str, raw_args: Any) -> str:
+        """Execute a tool call (direct or via tool_call bridge)."""
+        if isinstance(raw_args, str):
+            try:
+                args = json.loads(raw_args) if raw_args.strip() else {}
+            except json.JSONDecodeError as exc:
+                return json.dumps({"error": f"Invalid JSON tool arguments for {name}: {exc}"})
+        elif isinstance(raw_args, dict):
+            args = raw_args
+        else:
+            args = {}
+
+        if name == "tool_search":
+            return self._handle_tool_search(str(args.get("query") or ""))
+        if name == "tool_call":
+            inner_name = str(args.get("name") or "").strip()
+            if not inner_name or inner_name in ("tool_call", "tool_search"):
+                return json.dumps({"error": f"Invalid deferred tool name: {inner_name}"})
+            return self.dispatch(inner_name, args.get("arguments") or {})
+
+        out = self._dispatch_inner(name, args)
+        if self.mmu is not None:
+            return self.mmu.intercept_tool_result(
+                name,
+                args,
+                out,
+                code_mode_ns=self.code_kernel._ns,
+            )
+        return out
+
+    def _dispatch_inner(self, name: str, args: dict[str, Any]) -> str:
+
+        if name == "read_file":
+            return read_file_tool(
+                str(args.get("path") or ""),
+                cwd=self.cwd,
+                offset=int(args.get("offset") or 1),
+                limit=int(args.get("limit") or 500),
+            )
+        if name == "write_file":
+            return write_file_tool(
+                str(args.get("path") or ""),
+                args.get("content", ""),
+                cwd=self.cwd,
+                undo_mgr=self.undo_mgr,
+            )
+        if name == "patch":
+            return patch_tool(
+                cwd=self.cwd,
+                mode=str(args.get("mode") or "replace"),
+                path=args.get("path"),
+                old_string=args.get("old_string"),
+                new_string=args.get("new_string"),
+                edits=args.get("edits"),
+                replace_all=bool(args.get("replace_all", False)),
+                patch=args.get("patch"),
+                undo_mgr=self.undo_mgr,
+            )
+        if name == "search_files":
+            return search_files_tool(
+                str(args.get("pattern") or ""),
+                cwd=self.cwd,
+                target=str(args.get("target") or "content"),
+                path=str(args.get("path") or "."),
+                file_glob=args.get("file_glob"),
+                limit=int(args.get("limit") or 50),
+                offset=int(args.get("offset") or 0),
+                case_sensitive=bool(args.get("case_sensitive", False)),
+            )
+        if name == "terminal":
+            return self.terminal_mgr.run_command(
+                str(args.get("command") or ""),
+                workdir=args.get("workdir"),
+                timeout=int(args.get("timeout") or 120),
+                background=bool(args.get("background", False)),
+                notify=bool(args.get("notify", True)),
+            )
+        if name == "code_mode":
+            return self.code_kernel.execute(
+                str(args.get("code") or ""),
+                reset=bool(args.get("reset", False)),
+                max_output_chars=int(args.get("max_output_chars") or 12_000),
+            )
+        if name == "todo":
+            return self.todo_tracker.handle(
+                action=str(args.get("action") or "read"),
+                items=args.get("items") if isinstance(args.get("items"), list) else None,
+            )
+        if name == "process_manage":
+            return self.terminal_mgr.manage_process(
+                str(args.get("action") or "list"),
+                job_id=args.get("job_id"),
+            )
+        if name == "memory":
+            return memory_tool(
+                self.memory_store,
+                action=str(args.get("action") or "read"),
+                target=str(args.get("target") or "memory"),
+                content=str(args.get("content") or ""),
+                old_text=str(args.get("old_text") or ""),
+            )
+        if name == "read_archive":
+            return read_archive_tool(
+                self.archive_store,
+                mode=str(args.get("mode") or "read"),
+                before=args.get("before"),
+                digest=str(args.get("digest") or ""),
+                query=str(args.get("query") or ""),
+                offset=int(args.get("offset") or 0),
+                limit=int(args.get("limit") or 4000),
+            )
+        if name == "delegate_task":
+            if not self.allow_delegate or self.delegation_mgr is None:
+                return json.dumps({"error": "Subagent delegation is not enabled in this context"})
+            return self.delegation_mgr.delegate(
+                action=str(args.get("action") or "spawn"),
+                goal=args.get("goal"),
+                context=args.get("context"),
+                tasks=args.get("tasks"),
+                branch=args.get("branch"),
+                parent_prompt=self.active_user_prompt,
+                force_local_only=self.force_local_only,
+            )
+
+        if name == "speculate":
+            return speculate_patch_tool(
+                cwd=self.cwd,
+                verify_command=str(args.get("verify_command") or ""),
+                mode=str(args.get("mode") or "replace"),
+                path=args.get("path"),
+                old_string=args.get("old_string"),
+                new_string=args.get("new_string"),
+                edits=args.get("edits"),
+                replace_all=bool(args.get("replace_all", False)),
+                patch=args.get("patch"),
+                differential_command=args.get("differential_command"),
+                auto_promote=bool(args.get("auto_promote", True)),
+                undo_mgr=self.undo_mgr,
+            )
+
+        if name == "forensic_audit":
+            if self.forensic_runner is None:
+                return json.dumps({"ok": False, "error": "forensic_audit is not configured in this session."})
+            files_arg = args.get("files")
+            files_list = [str(f) for f in files_arg] if isinstance(files_arg, list) else ([str(files_arg)] if files_arg else [])
+            call_kw: dict[str, Any] = {
+                "files": files_list,
+                "symptom_or_log": str(args.get("symptom_or_log") or ""),
+                "log_file": str(args.get("log_file") or ""),
+            }
+            if args.get("mode"):
+                call_kw["mode"] = str(args["mode"])
+            if args.get("host_dir"):
+                call_kw["host_dir"] = str(args["host_dir"])
+            return str(self.forensic_runner(**call_kw))
+
+        if name == "web_fetch":
+            return web_fetch_tool(
+                str(args.get("url") or ""),
+                archive_store=self.archive_store,
+                user_prompt=self.active_user_prompt,
+                force_local_only=self.force_local_only,
+                max_chars=int(args.get("max_chars") or 12_000),
+            )
+
+        if name == "save_skill":
+            out = save_skill_tool(
+                name=str(args.get("name") or ""),
+                description=str(args.get("description") or ""),
+                content=str(args.get("content") or ""),
+                scope=str(args.get("scope") or "global"),
+                cwd=self.cwd,
+                home=self.home,
+                file_exts=args.get("file_exts") if isinstance(args.get("file_exts"), list) else None,
+                patterns=args.get("patterns") if isinstance(args.get("patterns"), list) else None,
+                severity=str(args.get("severity") or "BUG"),
+            )
+            if self.on_skill_saved is not None and '"saved": true' in out:
+                try:
+                    self.on_skill_saved()
+                except Exception:
+                    pass
+            return out
+
+        return json.dumps({"error": f"Unknown tool: {name}"})

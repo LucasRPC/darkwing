@@ -1,0 +1,224 @@
+"""KV-cache-safe micro-compaction of superseded reads + deterministic working-state brief."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import os
+import re
+from typing import Any, Sequence
+
+from darkwing.config import env_flag
+from darkwing.tools.turn_undo import extract_v4a_paths
+
+_ARCHIVE_DIGEST_RE = re.compile(r"read_archive\(digest='([0-9a-f]{8,64})'", re.IGNORECASE)
+_STUB_PREFIXES = ("[Superseded read_file", "[Archived tool output")
+
+
+@dataclass(frozen=True)
+class MicroCompactResult:
+    messages: list[dict[str, Any]]
+    compacted_count: int
+    chars_reclaimed: int
+    superseded_paths: tuple[str, ...]
+
+
+def micro_compact_enabled() -> bool:
+    return env_flag("DARKWING_MICRO_COMPACT", default=True)
+
+
+def _norm_path(raw: str) -> str:
+    p = (raw or "").strip().strip("'\"")
+    if not p:
+        return ""
+    return os.path.normcase(os.path.normpath(p))
+
+
+def _parse_args(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            v = json.loads(raw)
+            return v if isinstance(v, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _extract_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(str(x.get("text") or "") for x in content if isinstance(x, dict))
+    return ""
+
+
+def _tool_call_index(messages: Sequence[dict[str, Any]]) -> dict[str, tuple[str, dict[str, Any]]]:
+    mapping: dict[str, tuple[str, dict[str, Any]]] = {}
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        for tc in msg.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            tid = str(tc.get("id") or "")
+            fn = tc.get("function") or {}
+            name = str(fn.get("name") or "")
+            if tid and name:
+                mapping[tid] = (name, _parse_args(fn.get("arguments")))
+    return mapping
+
+
+def micro_compact_superseded_reads(
+    messages: list[dict[str, Any]],
+    *,
+    min_item_chars: int = 800,
+    epoch_trigger_chars: int = 4_000,
+    protect_tail: int = 4,
+) -> MicroCompactResult:
+    """Fold older ``read_file`` outputs whose file was later re-read, patched, or overwritten.
+
+    Epoch-gated (fires only once reclaimable chars >= ``epoch_trigger_chars``) so the
+    local llama.cpp KV prefix stays hot between epochs.
+    """
+    if not micro_compact_enabled() or len(messages) <= protect_tail + 1:
+        return MicroCompactResult(messages, 0, 0, ())
+
+    calls = _tool_call_index(messages)
+    cutoff = max(0, len(messages) - max(0, int(protect_tail)))
+
+    # Record latest touch index per normalized file path
+    latest_touch: dict[str, tuple[int, str]] = {}
+    read_entries: list[tuple[int, str, str, int]] = []  # (msg_idx, norm_path, raw_path, len)
+
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            continue
+        tid = str(msg.get("tool_call_id") or "")
+        tname, args = calls.get(tid, (str(msg.get("name") or ""), {}))
+        content = msg.get("content")
+        if not isinstance(content, str):
+            continue
+
+        if tname == "read_file":
+            raw_p = str(args.get("path") or "")
+            np = _norm_path(raw_p)
+            if np:
+                latest_touch[np] = (idx, "re-read")
+                if idx < cutoff and len(content) >= min_item_chars and not content.startswith(_STUB_PREFIXES):
+                    read_entries.append((idx, np, raw_p, len(content)))
+        elif tname in ("write_file", "patch"):
+            paths: list[str] = []
+            if isinstance(args.get("path"), str) and args["path"].strip():
+                paths.append(args["path"].strip())
+            if tname == "patch" and isinstance(args.get("patch"), str):
+                paths.extend(extract_v4a_paths(args["patch"]))
+            for raw_p in paths:
+                np = _norm_path(raw_p)
+                if np:
+                    latest_touch[np] = (idx, tname)
+
+    candidates: list[tuple[int, str, str, int]] = []
+    reclaimable = 0
+    for idx, np, raw_p, clen in read_entries:
+        last_idx, reason = latest_touch.get(np, (-1, ""))
+        if last_idx > idx:
+            candidates.append((idx, raw_p, reason, clen))
+            reclaimable += clen
+
+    if not candidates or reclaimable < epoch_trigger_chars:
+        return MicroCompactResult(messages, 0, 0, ())
+
+    updated = list(messages)
+    reclaimed = 0
+    paths_folded: list[str] = []
+    for idx, raw_p, reason, clen in candidates:
+        stub = (
+            f"[Superseded read_file output for {raw_p!r} ({clen:,} chars) — "
+            f"file was later modified/re-read via {reason}; re-read if needed]"
+        )
+        cp = dict(messages[idx])
+        cp["content"] = stub
+        updated[idx] = cp
+        reclaimed += max(0, clen - len(stub))
+        if raw_p not in paths_folded:
+            paths_folded.append(raw_p)
+
+    return MicroCompactResult(updated, len(candidates), reclaimed, tuple(paths_folded))
+
+
+def build_working_state_brief(messages: Sequence[dict[str, Any]], *, max_chars: int = 1800) -> str:
+    """Deterministic working-state brief captured BEFORE compaction pruning.
+
+    Preserves active user goal, modified files (incl. V4A patches), recent terminal exit codes,
+    lossless archive digests, and saved memory notes.
+    """
+    calls = _tool_call_index(messages)
+    user_goals: list[str] = []
+    edited_files: list[str] = []
+    term_runs: list[str] = []
+    digests: list[str] = []
+    memory_notes: list[str] = []
+
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "user":
+            txt = _extract_text(msg.get("content")).strip()
+            if txt and not txt.startswith("[Compacted session context]"):
+                user_goals.append(txt[:220].replace("\n", " "))
+        elif role == "tool":
+            tid = str(msg.get("tool_call_id") or "")
+            tname, args = calls.get(tid, (str(msg.get("name") or ""), {}))
+            txt = _extract_text(msg.get("content"))
+
+            for m in _ARCHIVE_DIGEST_RE.finditer(txt):
+                d = m.group(1)[:12]
+                if d not in digests:
+                    digests.append(d)
+
+            if tname in ("write_file", "patch"):
+                paths: list[str] = []
+                if isinstance(args.get("path"), str) and args["path"].strip():
+                    paths.append(args["path"].strip())
+                if tname == "patch" and isinstance(args.get("patch"), str):
+                    paths.extend(extract_v4a_paths(args["patch"]))
+                for p in paths:
+                    if p not in edited_files:
+                        edited_files.append(p)
+            elif tname == "code_mode":
+                try:
+                    cm_parsed = json.loads(txt) if txt.strip().startswith("{") else {}
+                except Exception:
+                    cm_parsed = {}
+                if isinstance(cm_parsed, dict) and cm_parsed.get("ok") is not False:
+                    for p in cm_parsed.get("files_modified") or []:
+                        if isinstance(p, str) and p.strip() and p.strip() not in edited_files:
+                            edited_files.append(p.strip())
+            elif tname == "terminal":
+                cmd = str(args.get("command") or "").strip()[:90]
+                rc_m = re.search(r'"exit_code"\s*:\s*(-?\d+)', txt)
+                rc = rc_m.group(1) if rc_m else "?"
+                if cmd:
+                    term_runs.append(f"`{cmd}` -> exit={rc}")
+            elif tname == "memory" and str(args.get("action") or "") in ("add", "replace"):
+                note = str(args.get("content") or "").strip()[:120]
+                if note and note not in memory_notes:
+                    memory_notes.append(note)
+
+    lines: list[str] = ["[Working state]"]
+    if user_goals:
+        lines.append(f"- Goal: {user_goals[-1]}")
+    if edited_files:
+        lines.append("- Edited files: " + ", ".join(edited_files[-12:]))
+    if term_runs:
+        lines.append("- Recent commands: " + "; ".join(term_runs[-5:]))
+    if digests:
+        lines.append("- Archived outputs (exact bytes via read_archive): " + ", ".join(digests[-8:]))
+    if memory_notes:
+        lines.append("- Saved memories: " + "; ".join(memory_notes[-4:]))
+
+    brief = "\n".join(lines)
+    return brief if len(brief) <= max_chars else brief[: max_chars - 3] + "..."

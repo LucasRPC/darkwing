@@ -1,0 +1,391 @@
+"""Native fast terminal tool with reactive async background job notifications."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import os
+import sqlite3
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Optional
+import uuid
+
+from darkwing.config import env_flag
+from darkwing.core.epoch_archive import EpochArchiveStore
+from darkwing.core.verifier import output_shows_test_failure
+from darkwing.tools.command_guard import ApprovalCallback, authorize_command
+from darkwing.tools.output_distiller import distill_terminal_output
+from darkwing.tools.windows_fast_exec import build_exec_argv
+
+
+def reactive_wakeup_enabled() -> bool:
+    return env_flag("DARKWING_REACTIVE_WAKEUP", default=True)
+
+
+@dataclass
+class BackgroundJob:
+    job_id: str
+    command: str
+    cwd: str
+    proc: subprocess.Popen
+    started_at: float
+    session_id: str = ""
+    notification: Optional[dict[str, Any]] = None
+    notify: bool = True
+    output_chunks: list[str] = field(default_factory=list)
+    done: bool = False
+    exit_code: Optional[int] = None
+    finished_at: Optional[float] = None
+    notified: bool = False
+
+
+class TerminalManager:
+    """Per-agent terminal runner supporting fast native exec + reactive background jobs."""
+
+    def __init__(
+        self,
+        cwd: str | Path,
+        *,
+        session_id: str = "",
+        archive_store: Optional[EpochArchiveStore] = None,
+        confirm_destructive: Optional[ApprovalCallback] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
+        self.cwd = str(Path(cwd).resolve())
+        self.session_id = session_id
+        self.archive_store = archive_store
+        self.confirm_destructive = confirm_destructive
+        self.cancel_event = cancel_event
+        self._lock = threading.Condition()
+        self._jobs: dict[str, BackgroundJob] = {}
+
+    def bind_session(self, session_id: str, cwd: str, archive_store: Optional[EpochArchiveStore]) -> None:
+        with self._lock:
+            self.session_id = session_id
+            self.cwd = cwd
+            self.archive_store = archive_store
+            self._lock.notify_all()
+
+    def _build_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        venv_bin = str(Path(sys.executable).parent)
+        path_val = env.get("PATH", "")
+        if not path_val.startswith(venv_bin):
+            path_val = venv_bin + os.pathsep + path_val
+        if os.name == "nt":
+            git_usr_bin = r"C:\Program Files\Git\usr\bin"
+            if os.path.isdir(git_usr_bin) and git_usr_bin.lower() not in path_val.lower():
+                path_val = path_val + os.pathsep + git_usr_bin
+        env["PATH"] = path_val
+        return env
+
+    def _watch_job(self, job: BackgroundJob, store: Optional[EpochArchiveStore]) -> None:
+        try:
+            stdout, _ = job.proc.communicate()
+            if stdout:
+                job.output_chunks.append(stdout)
+            job.exit_code = int(job.proc.returncode or 0)
+        except Exception as exc:
+            job.output_chunks.append(f"\n[job watcher error: {exc}]")
+            job.exit_code = -1
+        finally:
+            job.finished_at = time.time()
+            event = None
+            if job.notify:
+                raw = "".join(job.output_chunks)
+                try:
+                    text, digest = distill_terminal_output(job.command, raw, job.exit_code or 0, store=store)
+                except (OSError, sqlite3.Error):
+                    text, digest = raw[-4000:], None
+                event = {
+                    "job_id": job.job_id,
+                    "command": job.command,
+                    "exit_code": job.exit_code,
+                    "elapsed_s": round((job.finished_at - job.started_at), 2),
+                    "output": text,
+                    "digest": digest[:12] if digest else None,
+                }
+            with self._lock:
+                job.notification = event
+                job.done = True
+                self._lock.notify_all()
+
+    def drain_notifications(self, session_id: Optional[str] = None) -> list[dict[str, Any]]:
+        owner = self.session_id if session_id is None else session_id
+        with self._lock:
+            if owner != self.session_id:
+                return []
+            ready = sorted((j for j in self._jobs.values() if j.session_id == owner and j.notification is not None),
+                           key=lambda j: j.finished_at or 0)
+            events = []
+            for job in ready:
+                events.append(job.notification)
+                job.notification = None
+                job.notified = True
+            return events
+
+    def has_pending_notifying_jobs(self, session_id: Optional[str] = None) -> bool:
+        owner = self.session_id if session_id is None else session_id
+        with self._lock:
+            return any(j.session_id == owner and j.notify and not j.notified for j in self._jobs.values())
+
+    def wait_for_next_notification(self, timeout: float = 30.0, *, session_id: Optional[str] = None) -> list[dict[str, Any]]:
+        """Block reactively until at least one notifying background job finishes (cancel-aware)."""
+        owner = self.session_id if session_id is None else session_id
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        with self._lock:
+            while self.session_id == owner:
+                ready = self.drain_notifications(owner)
+                if ready or not self.has_pending_notifying_jobs(owner):
+                    return ready
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or (self.cancel_event is not None and self.cancel_event.is_set()):
+                    return []
+                self._lock.wait(min(remaining, 0.1))
+            return []
+
+    def run_command(
+        self,
+        command: str,
+        *,
+        workdir: Optional[str] = None,
+        timeout: int = 120,
+        background: bool = False,
+        notify: bool = True,
+    ) -> str:
+        with self._lock:
+            owner, cwd, store = self.session_id, self.cwd, self.archive_store
+        cmd = (command or "").strip()
+        if not cmd:
+            return json.dumps({"error": "command is required"})
+        allowed, block_reason = authorize_command(cmd, confirm_fn=self.confirm_destructive)
+        if not allowed:
+            return json.dumps({"error": block_reason, "blocked": True, "exit_code": 126})
+        run_cwd = str((Path(cwd) / workdir).resolve()) if workdir else cwd
+        if not os.path.isdir(run_cwd):
+            return json.dumps({"error": f"Working directory not found: {run_cwd}"})
+
+        argv, used_fast = build_exec_argv(cmd)
+        # On Windows, passing ["cmd", "/c", "..."] through list2cmdline escapes inner quotes as \",
+        # which breaks cmd.exe paths containing spaces. Pass a raw string when invoking cmd.exe.
+        popen_arg: Any = f"cmd.exe /d /c {argv[2]}" if (os.name == "nt" and len(argv) == 3 and argv[0].lower() == "cmd" and argv[1].lower() == "/c") else argv
+        env = self._build_env()
+
+        if background:
+            proc = subprocess.Popen(
+                popen_arg,
+                cwd=run_cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            jid = f"bg_{uuid.uuid4().hex[:8]}"
+            job = BackgroundJob(job_id=jid, command=cmd, cwd=run_cwd, proc=proc, started_at=time.time(),
+                                session_id=owner, notify=bool(notify))
+            with self._lock:
+                self._jobs[jid] = job
+            threading.Thread(target=self._watch_job, args=(job, store), daemon=True).start()
+            note = (
+                "Background job started with automatic reactive completion notification. "
+                "Do independent work or end your turn without polling — you will be woken automatically when it finishes."
+                if notify
+                else "Background job started."
+            )
+            return json.dumps({"job_id": jid, "pid": proc.pid, "status": "running", "notify": bool(notify), "note": note})
+
+        t0 = time.monotonic()
+        try:
+            if os.name == "nt":
+                from darkwing.tools.windows_foreground import start_foreground
+            else:
+                start_foreground = subprocess.Popen
+            proc = start_foreground(
+                popen_arg,
+                cwd=run_cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError as exc:
+            return json.dumps({"error": f"Failed to execute command: {exc}", "exit_code": 127})
+
+        out_buf: list[str] = []
+        max_fg_chars = 4 * 1024 * 1024  # 4 MiB foreground stdout cap to prevent host OOM
+        fg_chars = 0
+
+        def _drain_stdout() -> None:
+            nonlocal fg_chars
+            if proc.stdout is None:
+                return
+            try:
+                for chunk in iter(lambda: proc.stdout.read(4096), ""):
+                    if fg_chars < max_fg_chars:
+                        out_buf.append(chunk)
+                        fg_chars += len(chunk)
+            except Exception:
+                pass
+
+        reader = threading.Thread(target=_drain_stdout, daemon=True)
+        reader.start()
+
+        def _kill_tree(pid: int) -> None:
+            try:
+                import psutil
+                parent = psutil.Process(pid)
+                for ch in parent.children(recursive=True):
+                    try:
+                        ch.kill()
+                    except Exception:
+                        pass
+                parent.kill()
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+        deadline = t0 + max(1, int(timeout))
+        timed_out = False
+        cancelled = False
+        while proc.poll() is None:
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                cancelled = True
+                _kill_tree(proc.pid)
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                _kill_tree(proc.pid)
+                break
+            # Wake immediately on completion, while still checking Stop on a bounded cadence.
+            try:
+                proc.wait(timeout=min(0.05, remaining))
+            except subprocess.TimeoutExpired:
+                pass
+
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+        reader.join(timeout=1.5)
+        raw_out = "".join(out_buf)
+
+        if cancelled:
+            return json.dumps({
+                "output": raw_out[-1000:] + "\n[Command cancelled by user]",
+                "exit_code": 130,
+                "cancelled": True,
+            })
+        if timed_out:
+            return json.dumps({
+                "output": raw_out[-2000:] + f"\n[Command timed out after {timeout}s]",
+                "exit_code": 124,
+                "timed_out": True,
+            })
+        rc = int(proc.returncode or 0)
+
+        display_out, digest = distill_terminal_output(cmd, raw_out, rc, store=store)
+        import re as _re
+        if rc == 0 and not display_out.strip() and _re.match(r"^\s*(?:export\s+\w+=|set\s+\w+=|cd\s+)[^|&]+$", cmd, _re.IGNORECASE):
+            display_out = (
+                "[note: each terminal call runs in a fresh shell, so standalone export/cd does not persist "
+                "to the next call. Combine `export VAR=... && your_command` in one call or pass `workdir`.]"
+            )
+        payload: dict[str, Any] = {
+            "output": display_out,
+            "exit_code": rc,
+            "elapsed_s": round(time.monotonic() - t0, 2),
+        }
+        if rc == 0 and output_shows_test_failure(raw_out):
+            payload["reported_test_failure"] = True
+        if used_fast:
+            payload["fast_exec"] = True
+        if digest:
+            payload["archive_digest"] = digest[:12]
+        return json.dumps(payload, ensure_ascii=False)
+
+    def manage_process(self, action: str, job_id: Optional[str] = None) -> str:
+        act = (action or "list").strip().lower()
+        with self._lock:
+            if act == "list":
+                rows = [
+                    {
+                        "job_id": j.job_id,
+                        "command": j.command[:100],
+                        "done": j.done,
+                        "exit_code": j.exit_code,
+                        "elapsed_s": round((j.finished_at or time.time()) - j.started_at, 2),
+                    }
+                    for j in self._jobs.values() if j.session_id == self.session_id
+                ]
+                return json.dumps({"jobs": rows}, ensure_ascii=False)
+            job = self._jobs.get(str(job_id or ""))
+            if job is None or job.session_id != self.session_id:
+                return json.dumps({"error": f"Unknown job_id: {job_id}"})
+            if act in ("output", "poll", "status"):
+                raw = "".join(job.output_chunks)
+                return json.dumps({
+                    "job_id": job.job_id,
+                    "done": job.done,
+                    "exit_code": job.exit_code,
+                    "output": raw[-4000:],
+                }, ensure_ascii=False)
+            if act in ("kill", "stop"):
+                target_proc = job.proc
+                job.done = True
+                # Release lock before terminating process tree and waiting
+            else:
+                return json.dumps({"error": f"Unknown action: {action}"})
+        self._kill_proc_tree(target_proc)
+        return json.dumps({"job_id": job.job_id, "stopped": True})
+
+    @staticmethod
+    def _kill_proc_tree(proc: subprocess.Popen[str]) -> None:
+        try:
+            import psutil
+            parent = psutil.Process(proc.pid)
+            children = parent.children(recursive=True)
+            for ch in reversed(children):
+                try:
+                    ch.terminate()
+                except Exception:
+                    pass
+            parent.terminate()
+            _, alive = psutil.wait_procs([*children, parent], timeout=2.5)
+            for p in alive:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+        except Exception:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def cleanup(self) -> None:
+        with self._lock:
+            jobs = list(self._jobs.values())
+            self._jobs.clear()
+        for j in jobs:
+            if not j.done:
+                self._kill_proc_tree(j.proc)
+                j.done = True

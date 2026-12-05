@@ -1,0 +1,438 @@
+"""SQLite session and message persistence for standalone Darkwing."""
+
+from __future__ import annotations
+
+from contextlib import closing, contextmanager
+import json
+import os
+from pathlib import Path
+import sqlite3
+import time
+from typing import Any, Optional
+import uuid
+
+import psutil
+
+from darkwing.config import get_darkwing_home
+from darkwing.core.epoch_archive import EpochArchiveStore
+
+
+class SessionConflictError(RuntimeError):
+    """Raised when a stale session save cannot be cleanly merged with a newer stored revision."""
+
+    def __init__(self, session_id: str, expected_revision: int, actual_revision: int) -> None:
+        self.session_id = session_id
+        self.expected_revision = expected_revision
+        self.actual_revision = actual_revision
+        super().__init__(
+            f"Session {session_id} changed concurrently (expected revision {expected_revision}, stored revision {actual_revision}); "
+            "refused to overwrite newer transcript."
+        )
+
+
+def _is_compacted_transcript(msgs: list[dict[str, Any]]) -> bool:
+    for m in msgs:
+        if not isinstance(m, dict):
+            return False
+        if m.get("role") == "system":
+            continue
+        return str(m.get("content") or "").startswith("[Compacted session context]")
+    return False
+
+
+def _render_recovery_records(archive_path: Path | None, kind: str, source: str, turn_id: str,
+                             label: str, records: list[dict]) -> str:
+    detail = ""
+    if archive_path is not None:
+        try:
+            journal = {"source": source, "turn": turn_id, label: records}
+            digest = EpochArchiveStore(archive_path).put(kind, json.dumps(journal, ensure_ascii=False))
+            detail = (f" The same journal is available via read_archive digest {digest}. "
+                      f"Showing the most recent {min(3, len(records))} of {len(records)} {label}.")
+            records = records[-3:]
+        except (OSError, sqlite3.Error):
+            pass  # Keep every record inline if the archive is unavailable.
+    return detail + "\n" + json.dumps(records, ensure_ascii=False)
+
+
+class SessionStore:
+    """Lightweight SQLite store in ``~/.darkwing/sessions.sqlite3``."""
+
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        self.db_path = Path(db_path) if db_path is not None else (get_darkwing_home() / "sessions.sqlite3")
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    def _init_schema(self) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS sessions (
+                    session_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL DEFAULT '',
+                    cwd TEXT NOT NULL DEFAULT '',
+                    revision INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    FOREIGN KEY(session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_messages_sid_seq ON messages(session_id, seq);
+                CREATE TABLE IF NOT EXISTS session_checklists (
+                    session_id TEXT PRIMARY KEY, items TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS pending_turns (
+                    turn_id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                    owner_pid INTEGER NOT NULL, owner_started REAL NOT NULL,
+                    prompt TEXT NOT NULL, first_tool TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_pending_session ON pending_turns(session_id);
+                CREATE TABLE IF NOT EXISTS pending_patch_receipts (
+                    id INTEGER PRIMARY KEY, turn_id TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_patch_turn ON pending_patch_receipts(turn_id,id);
+                CREATE TRIGGER IF NOT EXISTS clear_pending_patch_receipts AFTER DELETE ON pending_turns
+                BEGIN DELETE FROM pending_patch_receipts WHERE turn_id=OLD.turn_id; END;
+                CREATE TABLE IF NOT EXISTS pending_in_place_writes (
+                    id INTEGER PRIMARY KEY, turn_id TEXT NOT NULL, evidence TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_prepared_turn ON pending_in_place_writes(turn_id,id);
+                CREATE TRIGGER IF NOT EXISTS clear_prepared_writes AFTER DELETE ON pending_turns
+                BEGIN DELETE FROM pending_in_place_writes WHERE turn_id=OLD.turn_id; END;
+                """
+            )
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+            if "revision" not in cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+
+    def create_session(self, *, session_id: Optional[str] = None, title: str = "", model: str = "", cwd: str = "") -> str:
+        sid = session_id or f"dw_{uuid.uuid4().hex[:12]}"
+        now = time.time()
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO sessions (session_id, title, model, cwd, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    title = COALESCE(NULLIF(excluded.title, ''), sessions.title),
+                    model = COALESCE(NULLIF(excluded.model, ''), sessions.model),
+                    cwd = COALESCE(NULLIF(excluded.cwd, ''), sessions.cwd),
+                    updated_at = excluded.updated_at
+                """,
+                (sid, title[:160], model, cwd, now, now),
+            )
+        return sid
+
+    def get_session(self, session_id: str) -> Optional[dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT session_id, title, model, cwd, revision, created_at, updated_at FROM sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    @contextmanager
+    def checklist_items(self, session_id: str, write: bool):
+        """Apply an entire checklist tool call atomically, independently of transcript compaction."""
+        with closing(self._connect()) as conn, conn:
+            if write:
+                conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT items FROM session_checklists WHERE session_id=?", (session_id,)).fetchone()
+            items = json.loads(row[0]) if row else []
+            yield items
+            if write:
+                conn.execute("INSERT OR REPLACE INTO session_checklists VALUES(?,?)", (session_id, json.dumps(items)))
+
+    def seed_checklist(self, session_id: str, items: list[dict]) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("INSERT OR IGNORE INTO session_checklists VALUES(?,?)", (session_id, json.dumps(items)))
+
+    def checkpoint_intent(self, session_id: str, prompt: str, first_tool: str, *, model: str, cwd: str) -> str:
+        """Record the request before dispatch; a tool's side effects cannot join this transaction."""
+        turn_id = uuid.uuid4().hex
+        owner = psutil.Process(os.getpid())
+        now = time.time()
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO sessions(session_id,title,model,cwd,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                (session_id, prompt[:120], model, cwd, now, now),
+            )
+            conn.execute("INSERT INTO pending_turns VALUES(?,?,?,?,?,?)",
+                         (turn_id, session_id, owner.pid, owner.create_time(), prompt, first_tool))
+        return turn_id
+
+    def record_patch_receipt(self, turn_id: str, path: str, sha256: str) -> bool:
+        """A successful file write and its journal record can be separated by a crash."""
+        try:
+            with closing(self._connect()) as conn, conn:
+                result = conn.execute(
+                    "INSERT INTO pending_patch_receipts(turn_id,path,sha256) "
+                    "SELECT turn_id,?,? FROM pending_turns WHERE turn_id=?", (path, sha256, turn_id),
+                )
+                return result.rowcount == 1
+        except (sqlite3.Error, UnicodeError):
+            # The bytes have already been written. The caller reports the journal failure separately.
+            return False
+
+    @contextmanager
+    def journal_prepared_write(self, turn_id: str, evidence: dict):
+        """Commit the recovery location before the first in-place write."""
+        try:
+            with closing(self._connect()) as conn, conn:
+                row = conn.execute(
+                    "INSERT INTO pending_in_place_writes(turn_id,evidence) "
+                    "SELECT turn_id,? FROM pending_turns WHERE turn_id=?", (json.dumps(evidence), turn_id),
+                )
+                if row.rowcount != 1:
+                    raise OSError("The turn ended before the in-place write could be journaled")
+                record_id = row.lastrowid
+        except sqlite3.Error as exc:
+            raise OSError("Could not journal the in-place write before publication") from exc
+        yield
+        try:
+            with closing(self._connect()) as conn, conn:
+                conn.execute("DELETE FROM pending_in_place_writes WHERE id=? AND turn_id=?", (record_id, turn_id))
+        except sqlite3.Error:
+            pass  # The fsynced edit succeeded. A leftover preparation makes no completion claim.
+
+    def recover_interrupted(self, session_id: str, *, archive_path: Optional[Path] = None) -> None:
+        """Materialize dead clients' pending requests once, even with concurrent reopeners."""
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute("SELECT * FROM pending_turns WHERE session_id=? ORDER BY rowid", (session_id,)).fetchall()
+            for row in rows:
+                try:
+                    if psutil.Process(row["owner_pid"]).create_time() == row["owner_started"]:
+                        continue
+                except psutil.NoSuchProcess:
+                    pass
+                except psutil.AccessDenied:
+                    continue  # A client whose identity is unknown might still finish normally.
+                seq = conn.execute("SELECT COALESCE(MAX(seq)+1,0) FROM messages WHERE session_id=?", (session_id,)).fetchone()[0]
+                note = (f"[Interrupted turn] Darkwing checkpointed this request before dispatching {row['first_tool']}. "
+                        "The turn ended without a saved outcome. Reconcile each requested effect against current state. "
+                        "If the effect is present, leave it in place and finish the remaining steps. Never replay a "
+                        "non-idempotent action just to obtain its missing return value. If its effect is uncertain, "
+                        "report the uncertainty before attempting it again.")
+                checklist = conn.execute(
+                    "SELECT 1 FROM session_checklists WHERE session_id=? AND items!='[]'", (session_id,)
+                ).fetchone()
+                if checklist:
+                    note += " This session has a saved checklist. Read it with todo(action='read') and verify which effects are already present."
+                receipts = conn.execute(
+                    "SELECT path,sha256 FROM pending_patch_receipts WHERE turn_id=? ORDER BY id",
+                    (row["turn_id"],),
+                ).fetchall()
+                if receipts:
+                    evidence = [dict(item) for item in receipts]
+                    note += ("\nSource: Darkwing patch writer. Each SHA-256 identifies the exact bytes that "
+                             "writer wrote. Later edits can change the current file. Missing receipts leave "
+                             "other operations unresolved.")
+                    note += _render_recovery_records(archive_path, "patch_write_receipts", "Darkwing patch writer",
+                                                     row["turn_id"], "writes", evidence)
+                prepared = conn.execute(
+                    "SELECT evidence FROM pending_in_place_writes WHERE turn_id=? ORDER BY id", (row["turn_id"],),
+                ).fetchall()
+                if prepared:
+                    note += ("\nDarkwing prepared these in-place edits. Each directory held original and new "
+                             "before writing began. The hashes identify those snapshots. Completion and the "
+                             "current target contents are unknown. Check the snapshots and current target "
+                             "before using them. Preserve independent edits.")
+                    note += _render_recovery_records(archive_path, "prepared_in_place_writes", "Darkwing pre-write journal",
+                                                     row["turn_id"], "preparations",
+                                                     [json.loads(item["evidence"]) for item in prepared])
+                conn.executemany("INSERT INTO messages(session_id,seq,payload) VALUES(?,?,?)", [
+                    (session_id, seq, json.dumps({"role": "user", "content": row["prompt"]})),
+                    (session_id, seq + 1, json.dumps({"role": "assistant", "content": note})),
+                ])
+                conn.execute("UPDATE sessions SET revision=revision+1, updated_at=? WHERE session_id=?", (time.time(), session_id))
+                conn.execute("DELETE FROM pending_turns WHERE turn_id=?", (row["turn_id"],))
+
+    def save_messages(
+        self,
+        session_id: str,
+        messages: list[dict[str, Any]],
+        *,
+        title: Optional[str] = None,
+        model: str = "",
+        cwd: str = "",
+        expected_revision: Optional[int] = None,
+        base_message_count: Optional[int] = None,
+        pending_turn_id: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        saved, _ = self.save_messages_with_revision(
+            session_id, messages, title=title, model=model, cwd=cwd, expected_revision=expected_revision,
+            base_message_count=base_message_count, pending_turn_id=pending_turn_id,
+        )
+        return saved
+
+    def save_messages_with_revision(
+        self,
+        session_id: str,
+        messages: list[dict[str, Any]],
+        *,
+        title: Optional[str] = None,
+        model: str = "",
+        cwd: str = "",
+        expected_revision: Optional[int] = None,
+        base_message_count: Optional[int] = None,
+        pending_turn_id: Optional[str] = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Return the transcript and revision from the same committed transaction."""
+        now = time.time()
+        conn = self._connect()
+        try:
+            conn.isolation_level = None
+            conn.execute("BEGIN IMMEDIATE")
+            if pending_turn_id is not None:
+                conn.execute("DELETE FROM pending_turns WHERE session_id=? AND turn_id=?", (session_id, pending_turn_id))
+            row = conn.execute(
+                "SELECT session_id, title, revision FROM sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            resolved_title = title if title is not None else (row["title"] if row else "")
+            db_rev = int(row["revision"]) if row is not None else 0
+            new_rev = db_rev + 1
+
+            # Merge concurrent turns atomically so two clients sharing one session (including post-compaction!)
+            # never erase each other's completed follow-up turns.
+            existing_rows = conn.execute(
+                "SELECT seq,payload FROM messages WHERE session_id = ? ORDER BY seq ASC",
+                (session_id,),
+            ).fetchall()
+            to_save = list(messages)
+            append_from = None
+            if existing_rows and len(existing_rows) <= len(to_save) and all(
+                row["seq"] == i and row["payload"] == json.dumps(to_save[i], ensure_ascii=False)
+                for i, row in enumerate(existing_rows)
+            ):
+                append_from = len(existing_rows)
+
+            db_msgs: list[dict[str, Any]] = []
+            if append_from is None:
+                for r in existing_rows:
+                    try:
+                        val = json.loads(r["payload"])
+                        if isinstance(val, dict):
+                            db_msgs.append(val)
+                    except Exception:
+                        continue
+            stale = expected_revision is not None and expected_revision < db_rev
+            if db_msgs and (stale or (expected_revision is None and to_save)):
+                if stale and _is_compacted_transcript(db_msgs) and _is_compacted_transcript(to_save):
+                    # Two incompatible compactions (even if sharing a leading system message) must conflict
+                    db_body = [m for m in db_msgs if m.get("role") != "system"]
+                    in_body = [m for m in to_save if m.get("role") != "system"]
+                    if db_body and in_body and db_body[0] != in_body[0]:
+                        raise SessionConflictError(
+                            session_id,
+                            expected_revision=int(expected_revision),
+                            actual_revision=db_rev,
+                        )
+                lcp = 0
+                limit = min(len(db_msgs), len(to_save))
+                while lcp < limit and db_msgs[lcp] == to_save[lcp]:
+                    lcp += 1
+                if 0 < lcp < len(db_msgs) and lcp < len(to_save):
+                    # Both clients started from the same prefix (works identically before AND after compaction!)
+                    to_save = [*db_msgs, *to_save[lcp:]]
+                elif lcp == len(to_save) and lcp < len(db_msgs):
+                    # Stale incoming transcript is an exact prefix of the longer stored transcript -> keep stored history intact!
+                    conn.execute("COMMIT")
+                    return db_msgs, db_rev
+                elif lcp == 0 and stale:
+                    if (
+                        _is_compacted_transcript(db_msgs)
+                        and not _is_compacted_transcript(to_save)
+                        and base_message_count is not None
+                        and 0 < base_message_count < len(to_save)
+                    ):
+                        # Another client compacted while this client only appended a follow-up -> keep compacted DB + append new turn!
+                        to_save = [*db_msgs, *to_save[base_message_count:]]
+                    elif (
+                        _is_compacted_transcript(to_save)
+                        and not _is_compacted_transcript(db_msgs)
+                        and base_message_count is not None
+                        and 0 < base_message_count < len(db_msgs)
+                    ):
+                        # This client compacted while another client appended newer turns -> preserve those unseen turns!
+                        to_save = [*to_save, *db_msgs[base_message_count:]]
+                    else:
+                        # Unmergeable stale revision -> fail safely without overwriting newer stored history!
+                        raise SessionConflictError(session_id, expected_revision, db_rev)
+
+            if row is None:
+                conn.execute(
+                    "INSERT INTO sessions (session_id, title, model, cwd, revision, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (session_id, resolved_title[:160], model, cwd, new_rev, now, now),
+                )
+            else:
+                conn.execute(
+                    "UPDATE sessions SET title = ?, model = COALESCE(NULLIF(?, ''), model), "
+                    "revision = ?, updated_at = ? WHERE session_id = ?",
+                    (resolved_title[:160], model, new_rev, now, session_id),
+                )
+
+            if append_from is None:
+                conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+                append_from = 0
+            conn.executemany(
+                "INSERT INTO messages (session_id, seq, payload) VALUES (?, ?, ?)",
+                [(session_id, i, json.dumps(m, ensure_ascii=False))
+                 for i, m in enumerate(to_save[append_from:], start=append_from)],
+            )
+            conn.execute("COMMIT")
+            return to_save, new_rev
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def load_messages_with_revision(self, session_id: str) -> tuple[list[dict[str, Any]], int]:
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN")
+            srow = conn.execute("SELECT revision FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+            rev = int(srow["revision"]) if srow is not None else 0
+            rows = conn.execute(
+                "SELECT payload FROM messages WHERE session_id = ? ORDER BY seq ASC",
+                (session_id,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                val = json.loads(r["payload"])
+                if isinstance(val, dict):
+                    out.append(val)
+            except Exception:
+                continue
+        return out, rev
+
+    def load_messages(self, session_id: str) -> list[dict[str, Any]]:
+        msgs, _ = self.load_messages_with_revision(session_id)
+        return msgs
+
+    def list_sessions(self, limit: int = 20) -> list[dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT session_id, title, model, cwd, revision, created_at, updated_at FROM sessions ORDER BY updated_at DESC LIMIT ?",
+                (max(1, min(int(limit), 100)),),
+            ).fetchall()
+        return [dict(r) for r in rows]
