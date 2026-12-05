@@ -363,9 +363,23 @@ def _format_message_text(content: Any) -> str:
     return str(content or "").strip()
 
 
+def _truncate_entry_to_budget(entry: str, budget: int) -> str:
+    if budget <= 0:
+        return ""
+    if len(entry) <= budget:
+        return entry
+    marker = "\n...[truncated]...\n"
+    if budget <= len(marker) + 16:
+        return entry[:budget]
+    avail = budget - len(marker)
+    head = (avail * 2) // 3
+    tail = avail - head
+    return entry[:head] + marker + entry[-tail:]
+
+
 def _format_prior_history_seed(messages: list[dict[str, Any]], *, max_chars: int = 48000) -> str:
-    """Serialize prior non-system turns into a bounded seed for a freshly started Codex thread."""
-    if not messages:
+    """Serialize prior non-system turns into a strictly bounded seed (<= max_chars) for a fresh Codex thread."""
+    if not messages or max_chars <= 0:
         return ""
     lines: list[str] = []
     for msg in messages:
@@ -394,20 +408,28 @@ def _format_prior_history_seed(messages: list[dict[str, Any]], *, max_chars: int
                 lines.append(f"Tool({tname}): {snippet}")
     if not lines:
         return ""
-    # Keep the most recent turns within max_chars so long resumed sessions stay bounded
-    kept: list[str] = []
-    total = 0
-    for entry in reversed(lines):
-        if total + len(entry) + 2 > max_chars and kept:
-            break
-        kept.append(entry)
-        total += len(entry) + 2
-    kept.reverse()
     header = (
         "[Resumed conversation history — continue seamlessly from this prior transcript "
         "inside the current workspace]"
     )
-    return header + "\n" + "\n\n".join(kept)
+    prefix = header + "\n"
+    if max_chars <= len(prefix):
+        return header[:max_chars]
+    body_budget = max_chars - len(prefix)
+    # Keep the most recent turns strictly within body_budget (even if a single entry is huge)
+    kept: list[str] = []
+    total = 0
+    for entry in reversed(lines):
+        sep = 2 if kept else 0
+        if total + sep + len(entry) <= body_budget:
+            kept.append(entry)
+            total += sep + len(entry)
+            continue
+        if not kept:
+            kept.append(_truncate_entry_to_budget(entry, body_budget))
+        break
+    kept.reverse()
+    return prefix + "\n\n".join(kept)
 
 
 def _openai_messages_to_codex_inputs(messages: list[dict[str, Any]]) -> tuple[str, str, list[dict[str, Any]]]:
@@ -493,6 +515,33 @@ def _extract_usage_from_codex(params: dict[str, Any]) -> Optional[SimpleNamespac
     )
 
 
+def _notification_scope_ids(params: dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
+    """Extract (thread_id, turn_id) carried anywhere in a Codex notification's params/turn/item."""
+    turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+    item = params.get("item") if isinstance(params.get("item"), dict) else {}
+    tid = (
+        params.get("threadId")
+        or params.get("thread_id")
+        or turn.get("threadId")
+        or turn.get("thread_id")
+        or item.get("threadId")
+        or item.get("thread_id")
+    )
+    turn_id = (
+        params.get("turnId")
+        or params.get("turn_id")
+        or turn.get("id")
+        or turn.get("turnId")
+        or turn.get("turn_id")
+        or item.get("turnId")
+        or item.get("turn_id")
+    )
+    return (
+        str(tid) if tid is not None else None,
+        str(turn_id) if turn_id is not None else None,
+    )
+
+
 class _CodexTurnStream:
     """Iterate ``codex app-server`` turn notifications as OpenAI-compatible stream chunks."""
 
@@ -557,7 +606,8 @@ class _CodexTurnStream:
             decision = self._decide_approval(method, params)
             self._client.respond(rid, {"decision": decision})
         elif method == "item/permissions/requestApproval":
-            self._client.respond(rid, {"decision": "decline"})
+            # Codex PermissionsRequestApprovalResponse requires a `permissions` object; empty grants nothing.
+            self._client.respond(rid, {"permissions": {}})
         else:
             self._client.respond_error(rid, -32601, f"Unsupported server request: {method}")
 
@@ -591,9 +641,11 @@ class _CodexTurnStream:
             if not isinstance(params, dict):
                 continue
 
-            # Scope check if notification carries explicit threadId
-            note_tid = params.get("threadId") or (params.get("turn") or {}).get("threadId")
-            if note_tid and str(note_tid) != str(self._thread_id):
+            # Scope check: ignore notifications belonging to a different thread or an earlier/foreign turn
+            note_tid, note_turn_id = _notification_scope_ids(params)
+            if note_tid is not None and note_tid != str(self._thread_id):
+                continue
+            if self._turn_id is not None and note_turn_id is not None and note_turn_id != str(self._turn_id):
                 continue
 
             if method in ("item/agentMessage/delta", "item/agentMessage/textDelta"):

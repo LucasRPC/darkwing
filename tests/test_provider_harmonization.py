@@ -37,6 +37,7 @@ from darkwing.providers import (
     test_provider_connection as check_provider_connection,
 )
 from darkwing.providers.adapters import _ThinkTagStreamNormalizer
+from darkwing.providers.codex_app_server import _format_prior_history_seed
 from darkwing.web.server import create_app
 
 
@@ -560,9 +561,9 @@ def test_codex_app_server_adapter_streaming_approvals_and_web_profile(tmp_path: 
         assert res["prompt_tokens"] == 300
         assert res["cached_tokens"] == 120
         assert res["completion_tokens"] == 40
-        # Default fail-closed: commandExecution, fileChange, and permissions are all declined without approval
+        # Default fail-closed: commandExecution/fileChange declined; permissions returns empty grants per Codex schema
         assert (91, {"decision": "decline"}) in server_replies
-        assert (92, {"decision": "decline"}) in server_replies
+        assert (92, {"permissions": {}}) in server_replies
         assert (93, {"decision": "decline"}) in server_replies
         turn_calls = [p for m, p in rpc_log if m == "turn/start"]
         assert turn_calls[0]["effort"] == "high"
@@ -583,7 +584,7 @@ def test_codex_app_server_adapter_streaming_approvals_and_web_profile(tmp_path: 
         res2 = agent.run("Second task")
         assert res2["final_response"] == "Done via Codex!"
         assert (91, {"decision": "accept"}) in server_replies
-        assert (92, {"decision": "decline"}) in server_replies
+        assert (92, {"permissions": {}}) in server_replies
         assert (93, {"decision": "decline"}) in server_replies
         assert len(seen_prompts) == 2
         thread_starts = [p for m, p in rpc_log if m == "thread/start"]
@@ -864,4 +865,98 @@ def test_codex_unfinished_turns_never_report_stop(tmp_path: Path) -> None:
         assert interrupt_calls[0]["turnId"] == "turn_1"
     finally:
         c_to.close()
+
+
+def test_codex_late_cancelled_turn_event_ignored_and_history_cap_enforced(tmp_path: Path) -> None:
+    """Release gate: cancel turn 1 -> start turn 2 -> replay stale turn 1 interrupted event; plus 100k history cap."""
+    interrupt_calls: list[dict[str, Any]] = []
+    turn_seq = {"n": 0}
+
+    class _StaleTurnCodex:
+        def __init__(self, **_kw: Any) -> None:
+            self.alive = True
+            self.notes: list[dict[str, Any]] = []
+
+        def initialize(self, *, timeout: float = 15.0) -> dict[str, Any]:
+            return {}
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+        def stderr_tail(self, n: int = 15) -> list[str]:
+            return []
+
+        def close(self) -> None:
+            self.alive = False
+
+        def request(self, method: str, params: dict[str, Any] | None = None, *, timeout: float = 30.0) -> dict[str, Any]:
+            p = dict(params or {})
+            if method == "thread/start":
+                return {"thread": {"id": "th_1"}}
+            if method == "turn/interrupt":
+                interrupt_calls.append(p)
+                return {}
+            if method == "turn/start":
+                turn_seq["n"] += 1
+                tid = f"turn_{turn_seq['n']}"
+                if tid == "turn_1":
+                    self.notes.append(
+                        {"method": "item/agentMessage/delta", "params": {"threadId": "th_1", "turnId": "turn_1", "delta": "part1"}}
+                    )
+                else:
+                    # Late stale delta + interrupted completion from turn_1 arrive while turn_2 is active!
+                    self.notes.extend([
+                        {"method": "item/agentMessage/delta", "params": {"threadId": "th_1", "turnId": "turn_1", "delta": "STALE_T1"}},
+                        {"method": "turn/completed", "params": {"threadId": "th_1", "turn": {"id": "turn_1", "status": "interrupted"}}},
+                        {"method": "item/agentMessage/delta", "params": {"threadId": "th_1", "turnId": "turn_2", "delta": "FRESH_T2"}},
+                        {"method": "turn/completed", "params": {"threadId": "th_1", "turn": {"id": "turn_2", "status": "completed"}}},
+                    ])
+                return {"turn": {"id": tid}}
+            return {}
+
+        def take_server_request(self, timeout: float = 0.0) -> None:
+            return None
+
+        def take_notification(self, timeout: float = 0.0) -> dict[str, Any] | None:
+            return self.notes.pop(0) if self.notes else None
+
+    cli = HarmonizedCodexAppServerClient(
+        spec=get_provider_spec("codex"),
+        model="gpt-5.4",
+        cwd=str(tmp_path),
+        client_factory=_StaleTurnCodex,
+    )
+    try:
+        # Start turn 1 and cancel it immediately after first chunk
+        s1 = cli.chat.completions.create(model="gpt-5.4", messages=[{"role": "user", "content": "first"}], stream=True)
+        first_chunk = next(iter(s1))
+        assert first_chunk.choices[0].delta.content == "part1"
+        s1.close()
+        assert len(interrupt_calls) == 1
+        assert interrupt_calls[0]["turnId"] == "turn_1"
+
+        # Immediately start turn 2 on the same thread; stale turn_1 interrupted completion must be ignored!
+        r2 = cli.chat.completions.create(model="gpt-5.4", messages=[{"role": "user", "content": "second"}], stream=False)
+        assert r2.choices[0].finish_reason == "stop"
+        assert r2.choices[0].message.content == "FRESH_T2"
+        assert "STALE_T1" not in r2.choices[0].message.content
+    finally:
+        cli.close()
+
+    # Oversized 100,000-character single prior message strictly respects the 48,000-character cap
+    huge_seed = _format_prior_history_seed(
+        [{"role": "user", "content": "BEGIN_LOG " + ("Z" * 100_000) + " END_LOG"}],
+        max_chars=48_000,
+    )
+    assert len(huge_seed) <= 48_000
+    assert "...[truncated]..." in huge_seed
+    assert "BEGIN_LOG" in huge_seed
+    assert "END_LOG" in huge_seed
+
+    # Tiny budget never overflows either
+    tiny_seed = _format_prior_history_seed(
+        [{"role": "user", "content": "A" * 500}],
+        max_chars=60,
+    )
+    assert len(tiny_seed) <= 60
 
