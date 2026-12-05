@@ -17,6 +17,7 @@ from darkwing.cli.setup_wizard import quick_connect, run_setup_wizard
 from darkwing.config import load_config
 from darkwing.core.agent import DarkwingAgent
 from darkwing.providers import (
+    CodexAppServerError,
     HarmonizedAnthropicClient,
     HarmonizedCodexAppServerClient,
     HarmonizedOpenAIClient,
@@ -497,6 +498,7 @@ def test_codex_app_server_adapter_streaming_approvals_and_web_profile(tmp_path: 
                 self.sreqs.extend([
                     {"id": 91, "method": "item/commandExecution/requestApproval", "params": {"command": "pytest"}},
                     {"id": 92, "method": "item/permissions/requestApproval", "params": {"reason": "escalate"}},
+                    {"id": 93, "method": "item/fileChange/requestApproval", "params": {"path": "app.py"}},
                 ])
                 self.notes.extend([
                     {"method": "item/reasoning/summaryTextDelta", "params": {"threadId": tid, "delta": "Planning fix..."}},
@@ -533,6 +535,7 @@ def test_codex_app_server_adapter_streaming_approvals_and_web_profile(tmp_path: 
         cwd=str(tmp_path),
         client_factory=_factory,
     )
+    assert codex_client.auto_approve is False
     streamed_tokens: list[str] = []
     streamed_reason: list[str] = []
     agent = DarkwingAgent(
@@ -557,23 +560,56 @@ def test_codex_app_server_adapter_streaming_approvals_and_web_profile(tmp_path: 
         assert res["prompt_tokens"] == 300
         assert res["cached_tokens"] == 120
         assert res["completion_tokens"] == 40
-        assert (91, {"decision": "accept"}) in server_replies
+        # Default fail-closed: commandExecution, fileChange, and permissions are all declined without approval
+        assert (91, {"decision": "decline"}) in server_replies
         assert (92, {"decision": "decline"}) in server_replies
+        assert (93, {"decision": "decline"}) in server_replies
         turn_calls = [p for m, p in rpc_log if m == "turn/start"]
         assert turn_calls[0]["effort"] == "high"
         assert turn_calls[0]["model"] == "gpt-5.4"
 
-        # reset_conversation resets the Codex thread so next turn calls thread/start again
+        # With an explicit approval_callback, user approval controls command/fileChange while permissions stay declined
+        seen_prompts: list[tuple[str, str]] = []
+
+        def _user_confirm(action: str, reason: str) -> bool:
+            seen_prompts.append((action, reason))
+            return "pytest" in action
+
+        codex_client.approval_callback = _user_confirm
+        server_replies.clear()
         agent.reset_conversation()
         agent.on_token = None
         agent.on_reasoning = None
         res2 = agent.run("Second task")
         assert res2["final_response"] == "Done via Codex!"
+        assert (91, {"decision": "accept"}) in server_replies
+        assert (92, {"decision": "decline"}) in server_replies
+        assert (93, {"decision": "decline"}) in server_replies
+        assert len(seen_prompts) == 2
         thread_starts = [p for m, p in rpc_log if m == "thread/start"]
         assert len(thread_starts) == 2
     finally:
         agent.close()
     assert fake_cli_instances[0].closed is True
+
+    # Provider factory exposes approval_callback and defaults auto_approve=False
+    built_default = build_harmonized_client(provider="codex", model="gpt-5.4", cwd=str(tmp_path))
+    assert isinstance(built_default, HarmonizedCodexAppServerClient)
+    assert built_default.auto_approve is False
+    assert built_default.approval_callback is None
+
+    def _cb(_a: str, _r: str) -> bool:
+        return True
+
+    built_cb = build_harmonized_client(
+        provider="codex",
+        model="gpt-5.4",
+        cwd=str(tmp_path),
+        approval_callback=_cb,
+        codex_auto_approve=True,
+    )
+    assert built_cb.approval_callback is _cb
+    assert built_cb.auto_approve is True
 
     # Web API can save & activate a Codex profile with zero API key
     home = tmp_path / "web_codex_home"
@@ -589,5 +625,243 @@ def test_codex_app_server_adapter_streaming_approvals_and_web_profile(tmp_path: 
     assert app.state.agent.settings.provider == "codex"
     assert app.state.agent.settings.protocol == "codex-app-server"
     assert isinstance(app.state.agent._client, HarmonizedCodexAppServerClient)
+    assert app.state.agent._client.auto_approve is False
     app.state.agent.close()
+
+
+def test_codex_resume_session_binds_workspace_and_history_same_process_and_restart(tmp_path: Path) -> None:
+    """Release test: open A, resume B, edit a file -> ONLY B changes (same process AND after restart)."""
+    home = tmp_path / "dw_home"
+    proj_a = tmp_path / "project_a"
+    proj_b = tmp_path / "project_b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+    (proj_a / "note.txt").write_text("A_ORIGINAL", encoding="utf-8")
+    (proj_b / "note.txt").write_text("B_ORIGINAL", encoding="utf-8")
+
+    thread_starts: list[dict[str, Any]] = []
+    turn_starts: list[dict[str, Any]] = []
+
+    class _WorkspaceRecordingCodex:
+        def __init__(self, **_kw: Any) -> None:
+            self.alive = True
+            self.thread_cwds: dict[str, str] = {}
+            self.notes: list[dict[str, Any]] = []
+            self.seq = 0
+
+        def initialize(self, *, timeout: float = 15.0) -> dict[str, Any]:
+            return {"serverInfo": {"name": "mock-codex"}}
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+        def stderr_tail(self, n: int = 15) -> list[str]:
+            return []
+
+        def close(self) -> None:
+            self.alive = False
+
+        def request(self, method: str, params: dict[str, Any] | None = None, *, timeout: float = 30.0) -> dict[str, Any]:
+            p = dict(params or {})
+            if method == "thread/start":
+                self.seq += 1
+                tid = f"th_{self.seq}"
+                self.thread_cwds[tid] = str(p.get("cwd") or "")
+                thread_starts.append({"thread_id": tid, **p})
+                return {"thread": {"id": tid}}
+            if method == "turn/start":
+                tid = str(p["threadId"])
+                turn_starts.append(p)
+                cwd = Path(self.thread_cwds[tid])
+                text = " ".join(str(x.get("text") or "") for x in (p.get("input") or []) if isinstance(x, dict))
+                if "EDIT_NOTE:" in text:
+                    tag = text.split("EDIT_NOTE:", 1)[1].strip().split()[0]
+                    (cwd / "note.txt").write_text(f"EDITED:{tag}", encoding="utf-8")
+                self.notes.extend([
+                    {"method": "item/agentMessage/delta", "params": {"threadId": tid, "delta": f"ok:{cwd.name}"}},
+                    {"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": f"t_{self.seq}", "status": "completed"}}},
+                ])
+                return {"turn": {"id": f"t_{self.seq}"}}
+            return {}
+
+        def take_server_request(self, timeout: float = 0.0) -> None:
+            return None
+
+        def take_notification(self, timeout: float = 0.0) -> dict[str, Any] | None:
+            return self.notes.pop(0) if self.notes else None
+
+    def _make_agent(start_cwd: Path) -> DarkwingAgent:
+        cli = HarmonizedCodexAppServerClient(
+            spec=get_provider_spec("codex"),
+            model="gpt-5.4",
+            cwd=str(start_cwd),
+            client_factory=_WorkspaceRecordingCodex,
+        )
+        return DarkwingAgent(
+            home=home,
+            cwd=str(start_cwd),
+            provider="codex",
+            protocol="codex-app-server",
+            model="gpt-5.4",
+            base_url="codex://app-server",
+            enable_sessions=True,
+            enable_memory=False,
+            client=cli,
+        )
+
+    # 1) Create & persist a saved session in project B
+    ag_b = _make_agent(proj_b)
+    try:
+        r_b = ag_b.run("Remember secret marker BETA_42 for project B")
+        assert r_b["final_response"] == "ok:project_b"
+        session_b_id = ag_b.settings.session_id
+    finally:
+        ag_b.close()
+
+    # 2) Same-process test: open project A, run a turn in A, resume B, ask for file edit -> ONLY B changes!
+    thread_starts.clear()
+    turn_starts.clear()
+    ag_a = _make_agent(proj_a)
+    try:
+        r_a = ag_a.run("Inspect project A")
+        assert r_a["final_response"] == "ok:project_a"
+        assert thread_starts[-1]["cwd"] == str(proj_a.resolve())
+        tid_a = thread_starts[-1]["thread_id"]
+
+        assert ag_a.load_session(session_b_id) is True
+        r_resumed = ag_a.run("Continue and EDIT_NOTE:SAME_PROC")
+        assert r_resumed["final_response"] == "ok:project_b"
+        assert len(thread_starts) == 2
+        assert thread_starts[-1]["thread_id"] != tid_a
+        assert thread_starts[-1]["cwd"] == str(proj_b.resolve())
+        assert "BETA_42" in str(thread_starts[-1].get("developerInstructions") or "")
+        assert (proj_b / "note.txt").read_text(encoding="utf-8") == "EDITED:SAME_PROC"
+        assert (proj_a / "note.txt").read_text(encoding="utf-8") == "A_ORIGINAL"
+    finally:
+        ag_a.close()
+
+    # 3) After-restart test: fresh DarkwingAgent opened in project A, resume B, edit -> ONLY B changes!
+    thread_starts.clear()
+    turn_starts.clear()
+    ag_restarted = _make_agent(proj_a)
+    try:
+        assert ag_restarted.load_session(session_b_id) is True
+        r_after = ag_restarted.run("Continue and EDIT_NOTE:AFTER_RESTART")
+        assert r_after["final_response"] == "ok:project_b"
+        assert len(thread_starts) == 1
+        assert thread_starts[0]["cwd"] == str(proj_b.resolve())
+        assert "BETA_42" in str(thread_starts[0].get("developerInstructions") or "")
+        assert (proj_b / "note.txt").read_text(encoding="utf-8") == "EDITED:AFTER_RESTART"
+        assert (proj_a / "note.txt").read_text(encoding="utf-8") == "A_ORIGINAL"
+    finally:
+        ag_restarted.close()
+
+
+def test_codex_unfinished_turns_never_report_stop(tmp_path: Path) -> None:
+    """Interrupted turns, failed turns with no error payload, and expired deadlines must never return finish_reason='stop'."""
+    interrupt_calls: list[dict[str, Any]] = []
+
+    def _make_client(mode: str, *, timeout: float = 5.0) -> HarmonizedCodexAppServerClient:
+        class _OutcomeCodex:
+            def __init__(self, **_kw: Any) -> None:
+                self.alive = True
+                self.notes: list[dict[str, Any]] = []
+
+            def initialize(self, *, timeout: float = 15.0) -> dict[str, Any]:
+                return {}
+
+            def is_alive(self) -> bool:
+                return self.alive
+
+            def stderr_tail(self, n: int = 15) -> list[str]:
+                return []
+
+            def close(self) -> None:
+                self.alive = False
+
+            def request(self, method: str, params: dict[str, Any] | None = None, *, timeout: float = 30.0) -> dict[str, Any]:
+                p = dict(params or {})
+                if method == "thread/start":
+                    return {"thread": {"id": "th_1"}}
+                if method == "turn/interrupt":
+                    interrupt_calls.append(p)
+                    return {}
+                if method == "turn/start":
+                    if mode == "interrupted":
+                        self.notes.extend([
+                            {"method": "item/agentMessage/delta", "params": {"threadId": "th_1", "delta": "partial"}},
+                            {"method": "turn/completed", "params": {"threadId": "th_1", "turn": {"id": "turn_1", "status": "interrupted"}}},
+                        ])
+                    elif mode == "failed_no_error":
+                        self.notes.append(
+                            {"method": "turn/completed", "params": {"threadId": "th_1", "turn": {"id": "turn_1", "status": "failed"}}}
+                        )
+                    elif mode == "timeout":
+                        pass  # never emits turn/completed
+                    return {"turn": {"id": "turn_1"}}
+                return {}
+
+            def take_server_request(self, timeout: float = 0.0) -> None:
+                return None
+
+            def take_notification(self, timeout: float = 0.0) -> dict[str, Any] | None:
+                if self.notes:
+                    return self.notes.pop(0)
+                if timeout > 0:
+                    import time as _t
+                    _t.sleep(min(timeout, 0.03))
+                return None
+
+        return HarmonizedCodexAppServerClient(
+            spec=get_provider_spec("codex"),
+            model="gpt-5.4",
+            cwd=str(tmp_path),
+            timeout=timeout,
+            client_factory=_OutcomeCodex,
+        )
+
+    # 1) Interrupted turn -> finish_reason == "interrupted" (not "stop"), and DarkwingAgent marks cancelled=True
+    c_int = _make_client("interrupted")
+    try:
+        resp = c_int.chat.completions.create(model="gpt-5.4", messages=[{"role": "user", "content": "hi"}], stream=False)
+        assert resp.choices[0].finish_reason == "interrupted"
+        assert resp.choices[0].finish_reason != "stop"
+    finally:
+        c_int.close()
+
+    ag_int = DarkwingAgent(
+        home=tmp_path / "int_home",
+        cwd=str(tmp_path),
+        provider="codex",
+        protocol="codex-app-server",
+        model="gpt-5.4",
+        base_url="codex://app-server",
+        enable_sessions=False,
+        enable_memory=False,
+        client=_make_client("interrupted"),
+    )
+    try:
+        r_int = ag_int.run("hi")
+        assert r_int.get("cancelled") is True
+    finally:
+        ag_int.close()
+
+    # 2) Failed turn with NO error payload -> raises CodexAppServerError (never finish_reason="stop")
+    c_fail = _make_client("failed_no_error")
+    try:
+        with pytest.raises(CodexAppServerError, match="status=failed"):
+            c_fail.chat.completions.create(model="gpt-5.4", messages=[{"role": "user", "content": "hi"}], stream=False)
+    finally:
+        c_fail.close()
+
+    # 3) Expired stream deadline -> issues turn/interrupt and raises TimeoutError (never finish_reason="stop")
+    interrupt_calls.clear()
+    c_to = _make_client("timeout", timeout=0.08)
+    try:
+        with pytest.raises(TimeoutError, match="timed out"):
+            c_to.chat.completions.create(model="gpt-5.4", messages=[{"role": "user", "content": "hi"}], stream=False)
+        assert len(interrupt_calls) == 1
+        assert interrupt_calls[0]["turnId"] == "turn_1"
+    finally:
+        c_to.close()
 

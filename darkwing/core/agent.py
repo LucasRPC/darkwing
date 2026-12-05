@@ -215,6 +215,7 @@ class DarkwingAgent:
         self.on_tool_result = on_tool_result
         self.on_usage = on_usage
         self.extra_instructions = extra_instructions
+        self._confirm_destructive = confirm_destructive
 
         self._client = client or build_harmonized_client(
             provider=self.settings.provider,
@@ -225,6 +226,7 @@ class DarkwingAgent:
             model=self.settings.model,
             protocol=self.settings.protocol,
             cwd=self.cwd,
+            approval_callback=self._confirm_destructive,
             timeout=180.0,
             openai_cls=OpenAI,
         )
@@ -409,6 +411,7 @@ class DarkwingAgent:
             model=self.settings.model,
             protocol=self.settings.protocol,
             cwd=self.cwd,
+            approval_callback=self._confirm_destructive,
             timeout=180.0,
             openai_cls=OpenAI,
         )
@@ -498,7 +501,7 @@ class DarkwingAgent:
         return cli
 
     def _bind_workspace_cwd(self, new_cwd: str) -> None:
-        """Rebind agent & all workspace-scoped tools to `new_cwd` (e.g., when resuming a session from another repo)."""
+        """Rebind agent & all workspace-scoped tools/clients to `new_cwd` (e.g., when resuming a session from another repo)."""
         resolved = str(Path(new_cwd).resolve())
         self.cwd = resolved
         self.settings.cwd = resolved
@@ -506,6 +509,9 @@ class DarkwingAgent:
         self.registry.code_kernel.cwd = resolved
         if self.delegation_mgr is not None:
             self.delegation_mgr.cwd = resolved
+        rebind_fn = getattr(self._client, "rebind_workspace", None)
+        if callable(rebind_fn):
+            rebind_fn(resolved)
         self.project_context = ensure_project_darkwing_md(self.cwd, auto_create=False)
         self.system_prompt = self._build_system_prompt()
 
@@ -577,6 +583,9 @@ class DarkwingAgent:
             if not Path(saved_cwd).is_dir():
                 return False
         self.cancel()
+        reset_thread_fn = getattr(self._client, "reset_thread", None)
+        if callable(reset_thread_fn):
+            reset_thread_fn()
         self._session_epoch += 1
         self.settings.session_id = session_id
         self._luna_batches.clear()
@@ -859,7 +868,10 @@ class DarkwingAgent:
         try:
             if not stream_mode:
                 resp = active_client.chat.completions.create(**api_kwargs)
-                choice = resp.choices[0].message
+                choice_wrap = resp.choices[0]
+                if getattr(choice_wrap, "finish_reason", None) == "interrupted":
+                    self._cancel_event.set()
+                choice = choice_wrap.message
                 msg_dict: dict[str, Any] = {"role": "assistant", "content": choice.content or ""}
                 r_txt = getattr(choice, "reasoning_content", None) or getattr(choice, "reasoning", None)
                 if r_txt:
@@ -901,6 +913,8 @@ class DarkwingAgent:
                         usage_obj = chunk.usage
                     if not getattr(chunk, "choices", None):
                         continue
+                    if getattr(chunk.choices[0], "finish_reason", None) == "interrupted":
+                        self._cancel_event.set()
                     delta = chunk.choices[0].delta
                     rtok = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
                     if rtok:

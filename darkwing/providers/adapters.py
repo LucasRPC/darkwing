@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import re
 from types import SimpleNamespace
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import httpx
 from openai import BadRequestError, OpenAI
@@ -664,6 +664,8 @@ def build_harmonized_client(
     model: str = "",
     protocol: str = "",
     cwd: str | None = None,
+    approval_callback: Callable[[str, str], bool] | None = None,
+    codex_auto_approve: bool | None = None,
     timeout: float = 180.0,
     extra_headers: dict[str, str] | None = None,
     openai_cls: Any = OpenAI,
@@ -677,6 +679,8 @@ def build_harmonized_client(
             spec=spec,
             model=model or (spec.suggested_models[0] if spec.suggested_models else "gpt-5.4"),
             cwd=cwd,
+            auto_approve=codex_auto_approve,
+            approval_callback=approval_callback,
             timeout=max(timeout, 300.0),
         )
     secret, _ = resolve_api_key(

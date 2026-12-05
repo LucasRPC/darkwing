@@ -27,6 +27,7 @@ from typing import Any, Callable, Iterator, Optional
 import psutil
 
 from darkwing import __version__
+from darkwing.config import env_flag
 
 MIN_CODEX_VERSION: tuple[int, int, int] = (0, 125, 0)
 _TRANSPORT_LOST_CODE = -32000
@@ -345,11 +346,75 @@ def _extract_thread_id(res: dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _openai_messages_to_codex_inputs(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
-    """Extract system developer instructions and latest user turn input (text + vision images)."""
+def _format_message_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for p in content:
+            if isinstance(p, dict):
+                if p.get("type") in ("text", "input_text") and p.get("text"):
+                    parts.append(str(p["text"]).strip())
+                elif p.get("type") in ("image_url", "image", "input_image"):
+                    parts.append("[image]")
+            elif isinstance(p, str) and p.strip():
+                parts.append(p.strip())
+        return "\n".join(x for x in parts if x)
+    return str(content or "").strip()
+
+
+def _format_prior_history_seed(messages: list[dict[str, Any]], *, max_chars: int = 48000) -> str:
+    """Serialize prior non-system turns into a bounded seed for a freshly started Codex thread."""
+    if not messages:
+        return ""
+    lines: list[str] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "").strip().lower()
+        if role == "system":
+            continue
+        text = _format_message_text(msg.get("content"))
+        if role == "user":
+            if text:
+                lines.append(f"User: {text}")
+        elif role == "assistant":
+            tc_names = [
+                str((tc.get("function") or {}).get("name") or "")
+                for tc in (msg.get("tool_calls") or [])
+                if isinstance(tc, dict)
+            ]
+            tc_note = f" [tools: {', '.join(n for n in tc_names if n)}]" if any(tc_names) else ""
+            if text or tc_note:
+                lines.append(f"Assistant{tc_note}: {text}".strip())
+        elif role == "tool":
+            tname = str(msg.get("name") or "tool")
+            snippet = text[:1200] + ("..." if len(text) > 1200 else "")
+            if snippet:
+                lines.append(f"Tool({tname}): {snippet}")
+    if not lines:
+        return ""
+    # Keep the most recent turns within max_chars so long resumed sessions stay bounded
+    kept: list[str] = []
+    total = 0
+    for entry in reversed(lines):
+        if total + len(entry) + 2 > max_chars and kept:
+            break
+        kept.append(entry)
+        total += len(entry) + 2
+    kept.reverse()
+    header = (
+        "[Resumed conversation history — continue seamlessly from this prior transcript "
+        "inside the current workspace]"
+    )
+    return header + "\n" + "\n\n".join(kept)
+
+
+def _openai_messages_to_codex_inputs(messages: list[dict[str, Any]]) -> tuple[str, str, list[dict[str, Any]]]:
+    """Extract system instructions, prior conversation history seed, and latest user turn input."""
     system_parts: list[str] = []
-    last_user_content: Any = ""
-    for msg in messages or []:
+    last_user_idx = -1
+    for idx, msg in enumerate(messages or []):
         if not isinstance(msg, dict):
             continue
         role = str(msg.get("role") or "")
@@ -358,7 +423,11 @@ def _openai_messages_to_codex_inputs(messages: list[dict[str, Any]]) -> tuple[st
             if isinstance(c, str) and c.strip():
                 system_parts.append(c)
         elif role == "user":
-            last_user_content = msg.get("content")
+            last_user_idx = idx
+
+    prior_msgs = list(messages[:last_user_idx]) if last_user_idx > 0 else []
+    prior_history = _format_prior_history_seed(prior_msgs)
+    last_user_content: Any = messages[last_user_idx].get("content") if last_user_idx >= 0 else ""
 
     inputs: list[dict[str, Any]] = []
     if isinstance(last_user_content, str):
@@ -391,7 +460,7 @@ def _openai_messages_to_codex_inputs(messages: list[dict[str, Any]]) -> tuple[st
     else:
         inputs.append({"type": "text", "text": str(last_user_content or "")})
 
-    return "\n\n".join(system_parts), inputs
+    return "\n\n".join(system_parts), prior_history, inputs
 
 
 def _map_codex_effort(effort: str) -> Optional[str]:
@@ -442,11 +511,11 @@ class _CodexTurnStream:
         self._turn_id = turn_id
         self._timeout = timeout
         self._closed = False
+        self._completed = False
+        self.terminal_status: Optional[str] = None
+        self.finish_reason: Optional[str] = None
 
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+    def _interrupt_active_turn(self) -> None:
         if self._turn_id and self._client.is_alive():
             with contextlib.suppress(Exception):
                 self._client.request(
@@ -455,11 +524,37 @@ class _CodexTurnStream:
                     timeout=5.0,
                 )
 
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if not self._completed:
+            self.terminal_status = self.terminal_status or "interrupted"
+            self.finish_reason = self.finish_reason or "interrupted"
+            self._interrupt_active_turn()
+
+    def _decide_approval(self, method: str, params: dict[str, Any]) -> str:
+        """Fail-closed approval routing: ask user callback if present, else explicit opt-in only."""
+        cb = self._owner.approval_callback
+        if cb is not None:
+            if method == "item/commandExecution/requestApproval":
+                action = str(params.get("command") or "codex command execution")
+                reason = str(params.get("reason") or f"Codex command execution in {params.get('cwd') or self._owner.cwd}")
+            else:
+                action = str(params.get("path") or params.get("grantRoot") or "codex file change")
+                reason = str(params.get("reason") or f"Codex file modification in {self._owner.cwd}")
+            try:
+                return "accept" if bool(cb(action, reason)) else "decline"
+            except Exception:
+                return "decline"
+        return "accept" if self._owner.auto_approve else "decline"
+
     def _handle_server_request(self, req: dict[str, Any]) -> None:
         method = str(req.get("method") or "")
         rid = req.get("id")
+        params = req.get("params") if isinstance(req.get("params"), dict) else {}
         if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
-            decision = "accept" if self._owner.auto_approve else "decline"
+            decision = self._decide_approval(method, params)
             self._client.respond(rid, {"decision": decision})
         elif method == "item/permissions/requestApproval":
             self._client.respond(rid, {"decision": "decline"})
@@ -474,14 +569,20 @@ class _CodexTurnStream:
         while time.monotonic() < deadline and not self._closed:
             if not self._client.is_alive():
                 tail = "\n".join(self._client.stderr_tail(8))
-                raise RuntimeError(f"codex app-server exited unexpectedly. {tail}".strip())
+                self.terminal_status = "transport_lost"
+                self.finish_reason = "error"
+                raise CodexAppServerTransportError(
+                    _TRANSPORT_LOST_CODE,
+                    f"codex app-server exited unexpectedly. {tail}".strip(),
+                )
 
             sreq = self._client.take_server_request(timeout=0.0)
             if sreq is not None:
                 self._handle_server_request(sreq)
                 continue
 
-            note = self._client.take_notification(timeout=0.15)
+            remaining = max(0.0, deadline - time.monotonic())
+            note = self._client.take_notification(timeout=min(0.15, remaining))
             if note is None:
                 continue
 
@@ -500,7 +601,7 @@ class _CodexTurnStream:
                 if delta_txt:
                     saw_text_delta = True
                     yield SimpleNamespace(
-                        choices=[SimpleNamespace(delta=SimpleNamespace(content=delta_txt, reasoning_content=None, tool_calls=None))],
+                        choices=[SimpleNamespace(delta=SimpleNamespace(content=delta_txt, reasoning_content=None, tool_calls=None), finish_reason=None)],
                         usage=None,
                         timings=None,
                     )
@@ -509,7 +610,7 @@ class _CodexTurnStream:
                 if r_txt:
                     saw_reason_delta = True
                     yield SimpleNamespace(
-                        choices=[SimpleNamespace(delta=SimpleNamespace(content=None, reasoning_content=r_txt, tool_calls=None))],
+                        choices=[SimpleNamespace(delta=SimpleNamespace(content=None, reasoning_content=r_txt, tool_calls=None), finish_reason=None)],
                         usage=None,
                         timings=None,
                     )
@@ -520,7 +621,7 @@ class _CodexTurnStream:
                     full_txt = str(item.get("text") or "")
                     if full_txt:
                         yield SimpleNamespace(
-                            choices=[SimpleNamespace(delta=SimpleNamespace(content=full_txt, reasoning_content=None, tool_calls=None))],
+                            choices=[SimpleNamespace(delta=SimpleNamespace(content=full_txt, reasoning_content=None, tool_calls=None), finish_reason=None)],
                             usage=None,
                             timings=None,
                         )
@@ -529,7 +630,7 @@ class _CodexTurnStream:
                     full_r = "\n".join(str(x) for x in parts if x)
                     if full_r:
                         yield SimpleNamespace(
-                            choices=[SimpleNamespace(delta=SimpleNamespace(content=None, reasoning_content=full_r, tool_calls=None))],
+                            choices=[SimpleNamespace(delta=SimpleNamespace(content=None, reasoning_content=full_r, tool_calls=None), finish_reason=None)],
                             usage=None,
                             timings=None,
                         )
@@ -538,16 +639,41 @@ class _CodexTurnStream:
                 if usage_obj is not None:
                     yield SimpleNamespace(choices=[], usage=usage_obj, timings=None)
             elif method == "turn/completed":
+                self._completed = True
                 turn_obj = params.get("turn") or {}
                 usage_obj = _extract_usage_from_codex(params) or _extract_usage_from_codex(turn_obj)
-                if usage_obj is not None:
-                    yield SimpleNamespace(choices=[], usage=usage_obj, timings=None)
-                status = str(turn_obj.get("status") or "completed")
+                status = str(turn_obj.get("status") or "").strip().lower()
                 err = turn_obj.get("error")
-                if status not in ("completed", "interrupted") and err:
-                    msg = err.get("message") if isinstance(err, dict) else str(err)
-                    raise RuntimeError(f"codex turn {status}: {msg}")
-                return
+                if status == "completed" and not err:
+                    self.terminal_status = "completed"
+                    self.finish_reason = "stop"
+                    if usage_obj is not None:
+                        yield SimpleNamespace(choices=[], usage=usage_obj, timings=None)
+                    return
+                if status == "interrupted":
+                    self.terminal_status = "interrupted"
+                    self.finish_reason = "interrupted"
+                    yield SimpleNamespace(
+                        choices=[SimpleNamespace(delta=SimpleNamespace(content=None, reasoning_content=None, tool_calls=None), finish_reason="interrupted")],
+                        usage=usage_obj,
+                        timings=None,
+                    )
+                    return
+                self.terminal_status = status or "failed"
+                self.finish_reason = "error"
+                msg = (err.get("message") if isinstance(err, dict) else str(err)) if err else "no error payload"
+                raise CodexAppServerError(-32001, f"codex turn ended with status={self.terminal_status}: {msg}")
+
+        if self._closed:
+            self.terminal_status = self.terminal_status or "interrupted"
+            self.finish_reason = self.finish_reason or "interrupted"
+            return
+
+        # Deadline expired without turn/completed: interrupt and fail loudly!
+        self._interrupt_active_turn()
+        self.terminal_status = "timeout"
+        self.finish_reason = "timeout"
+        raise TimeoutError(f"codex app-server turn timed out after {self._timeout}s")
 
 
 class _HarmonizedCodexCompletions:
@@ -558,9 +684,13 @@ class _HarmonizedCodexCompletions:
         messages = kwargs.get("messages") or []
         model = str(kwargs.get("model") or self._owner.default_model or "gpt-5.4")
         effort = _map_codex_effort(str(kwargs.get("_thinking_effort") or ""))
-        system_text, user_inputs = _openai_messages_to_codex_inputs(messages)
+        system_text, prior_history, user_inputs = _openai_messages_to_codex_inputs(messages)
 
-        client, thread_id = self._owner._ensure_thread(model=model, developer_instructions=system_text)
+        client, thread_id = self._owner._ensure_thread(
+            model=model,
+            developer_instructions=system_text,
+            prior_history=prior_history,
+        )
         turn_params: dict[str, Any] = {
             "threadId": thread_id,
             "input": user_inputs,
@@ -590,6 +720,12 @@ class _HarmonizedCodexCompletions:
                     content_parts.append(d.content)
                 if getattr(d, "reasoning_content", None):
                     reason_parts.append(d.reasoning_content)
+        finish_reason = stream.finish_reason
+        if finish_reason not in ("stop", "interrupted"):
+            raise CodexAppServerError(
+                -32002,
+                f"codex app-server turn ended without completion (status={stream.terminal_status or 'unknown'})",
+            )
         msg = SimpleNamespace(
             role="assistant",
             content="".join(content_parts),
@@ -597,7 +733,7 @@ class _HarmonizedCodexCompletions:
             tool_calls=None,
         )
         return SimpleNamespace(
-            choices=[SimpleNamespace(message=msg, finish_reason="stop")],
+            choices=[SimpleNamespace(message=msg, finish_reason=finish_reason)],
             usage=usage_obj,
             timings=None,
         )
@@ -614,7 +750,8 @@ class HarmonizedCodexAppServerClient:
         cwd: Optional[str] = None,
         codex_bin: str = "codex",
         codex_home: Optional[str] = None,
-        auto_approve: bool = True,
+        auto_approve: Optional[bool] = None,
+        approval_callback: Optional[Callable[[str, str], bool]] = None,
         timeout: float = 300.0,
         client_factory: Callable[..., CodexAppServerClient] = CodexAppServerClient,
     ) -> None:
@@ -624,43 +761,74 @@ class HarmonizedCodexAppServerClient:
         self.cwd = str(Path(cwd or os.getcwd()).resolve())
         self.codex_bin = codex_bin
         self.codex_home = codex_home
-        self.auto_approve = auto_approve
+        self.auto_approve = (
+            env_flag("DARKWING_CODEX_AUTO_APPROVE", False)
+            if auto_approve is None
+            else bool(auto_approve)
+        )
+        self.approval_callback = approval_callback
         self.timeout = timeout
         self._client_factory = client_factory
         self._client: Optional[CodexAppServerClient] = None
         self._thread_id: Optional[str] = None
+        self._thread_cwd: Optional[str] = None
         self._lock = threading.Lock()
         self.chat = SimpleNamespace(completions=_HarmonizedCodexCompletions(self))
 
-    def _ensure_thread(self, *, model: str, developer_instructions: str = "") -> tuple[CodexAppServerClient, str]:
+    def _ensure_thread(
+        self,
+        *,
+        model: str,
+        developer_instructions: str = "",
+        prior_history: str = "",
+    ) -> tuple[CodexAppServerClient, str]:
         with self._lock:
             if self._client is None or not self._client.is_alive():
                 self._thread_id = None
+                self._thread_cwd = None
                 self._client = self._client_factory(codex_bin=self.codex_bin, codex_home=self.codex_home)
                 self._client.initialize(timeout=15.0)
+            if self._thread_id is not None and self._thread_cwd != self.cwd:
+                # Workspace changed: never reuse a thread bound to a different directory!
+                self._thread_id = None
+                self._thread_cwd = None
             if self._thread_id is None:
                 params: dict[str, Any] = {
                     "cwd": self.cwd,
                     "personality": "none",
                     "model": model,
                 }
-                if developer_instructions.strip():
-                    params["developerInstructions"] = developer_instructions
+                combined_dev = "\n\n".join(
+                    part for part in (developer_instructions.strip(), prior_history.strip()) if part
+                )
+                if combined_dev:
+                    params["developerInstructions"] = combined_dev
                 res = self._client.request("thread/start", params, timeout=20.0)
                 tid = _extract_thread_id(res)
                 if not tid:
                     raise CodexAppServerError(-32603, f"codex thread/start returned no thread id: {sorted(res.keys())}")
                 self._thread_id = tid
+                self._thread_cwd = self.cwd
             return self._client, self._thread_id
 
+    def rebind_workspace(self, new_cwd: str) -> None:
+        """Bind to ``new_cwd`` and retire any prior Codex thread so edits can never land in an old workspace."""
+        resolved = str(Path(new_cwd).resolve())
+        with self._lock:
+            self.cwd = resolved
+            self._thread_id = None
+            self._thread_cwd = None
+
     def reset_thread(self) -> None:
-        """Start a fresh Codex thread on the next turn (called on ``/new``)."""
+        """Start a fresh Codex thread on the next turn (called on ``/new`` or ``/resume``)."""
         with self._lock:
             self._thread_id = None
+            self._thread_cwd = None
 
     def close(self) -> None:
         with self._lock:
             self._thread_id = None
+            self._thread_cwd = None
             if self._client is not None:
                 with contextlib.suppress(Exception):
                     self._client.close()
