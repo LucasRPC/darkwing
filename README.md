@@ -72,6 +72,45 @@ Run `darkwing setup`, `/models`, or click **Models & Providers → Scan Local Se
 
 ---
 
+## Benchmarks & Multi-GPU Validation
+
+Darkwing has been stress-tested across **two consumer GPU tiers** (**RTX 4060 Ti 16 GB** `sm_89` and **RTX 3090 24 GB** `sm_86`), multiple local inference backends (**Strata**, **llama.cpp / llamAmpere**, **LM Studio**), **7+ local open-weight models/quants**, and **OpenAI Codex App-Server** (`codex-cli 0.174.0`).
+
+### 1. Darkwing Agent Gym (End-to-End Harness Benchmark — RTX 3090 24 GB)
+15-task local development Gym (`benchmarks/gym/`) testing multi-file bugfixes, 220-test noisy output distillation, lossless archive recall, reactive background job wakeup, native vision, memory/undo rollback, and fail-fast error handling—all running end-to-end inside Darkwing:
+
+| Model & Quant | Local Runtime | Darkwing Gym (15 tasks) | Avg Task Time | KV Cache Hit Rate | Reasoning (45 tasks) | LiveCodeBench (30 tasks) | Decode Speed | Peak VRAM |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **Qwen4-35B-A3B** (`UD-IQ4_XS`, 256K `int8` KV) | Strata `sm_86` + MTP | **15/15 (100%)** | **6.5 s** (73 calls) | **72.3%** | **96.1%** | 18/30 (60%) | **250.4 tok/s** | 24.15 GB |
+| **Qwen3.8-27B** (`UD-IQ4_XS`, 131K `turbo4` KV) | llamAmpere `sm_86` | **15/15 (100%)** | 10.7 s (66 calls) | **76.3%** | 73.9% | 18/30 (60%) | 71.7 tok/s | 18.54 GB |
+| **Qwen3.8-Flash-Next 125B** (`IQ3_XXS`, 64K `k8v4` KV) | Strata `sm_86` + MTP | 14/15 (93.3%) | 26.5 s (93 calls) | **78.4%** | 91.9% | **24/30 (80%, 7/10 hard)** | 91.6 tok/s | 23.32 GB |
+
+> Darkwing's frozen system-prompt snapshots, epoch archiving, and SQLite MMU paging sustain **72–78% KV cache reuse** across multi-step agent turns, cutting local prefill latency dramatically.
+
+### 2. 16 GB Consumer GPU Testing (RTX 4060 Ti 16 GB `sm_89`)
+Verified on a mid-range 16 GB card across **llamAmpere**, **Strata**, and **LM Studio** (32K–96K context):
+
+| Model & Quant | Runtime | HumanEval (64-task subset) | Agent Repairs | Decode Speed | Notes |
+|---|---|---:|---:|---:|---|
+| **Qwen3.8-27B** (`UD-IQ4_XS`, 32K MTP4) | llamAmpere `sm_89` | **63/64** | **2/2** | **59.1 tok/s** | 7/7 custom coding tasks; also tested up to 96K ctx (`sjkvarn3` KV) |
+| **Qwen3.8-Flash-Next 125B** (`IQ3_XXS`, 32K) | Strata `sm_89` | **63/64** | **2/2** | 43–47.7 tok/s | 15K prompt prefill in 11.3 s |
+| **OrcaSAQ-2 27B** | llamAmpere `sm_89` | 62/64 | 1/2 | 56.0 tok/s | — |
+| **ATX-Swift-1.5 27B** (`2.3bpw` MTP) | llamAmpere `sm_89` | 59/64 | — | **~80 tok/s** | Fastest 16 GB decode, lower coding accuracy |
+
+### 3. Local Qwen4 Quant & Runtime Shootout (22-Task Blind Suite — RTX 3090 24 GB)
+Direct endpoint comparison on 22 blind tasks (10 hard reasoning, 10 hard coding, 2 long-context 30K–38K retrieval):
+
+| Configuration | Total Score | Reasoning / Coding / Long-Ctx | Median / Peak Decode | 35K Prefill | Peak VRAM |
+|---|---:|---|---:|---:|---:|
+| **Unsloth `UD-IQ4_XS` (Strata v0.2.26, 256K `int8`)** | **19/22 (86.4%)** | **10/10 · 7/10 · 2/2** | **254.6 / 294.7 tok/s** | **2,583 tok/s** | 24.15 GB |
+| Unsloth `UD-IQ4_NL` (Strata v0.2.26, 128K) | 18/22 (81.8%) | 10/10 · 6/10 · 2/2 | 249.8 / 298.6 tok/s | 2,567 tok/s | 23.73 GB |
+| `Balanced.strata` + MTP (v0.2.26) | 17/22 (77.3%) | 9/10 · 6/10 · 2/2 | 119.1 / 138.9 tok/s | 1,090 tok/s | 23.59 GB |
+| `Cyber-Frost-35B Q4_K_M` | 16/22 (72.7%) | 10/10 · 4/10 · 2/2 | 236.2 / 276.2 tok/s | 2,517 tok/s | 23.37 GB |
+
+*Note: Local Gym, HumanEval subset, and blind shootout metrics are reproducible development benchmarks rather than full SWE-bench leaderboard claims. Automated verification (`pytest`) covers **247 tests** across provider harmonization, native Anthropic SSE streaming, Codex App-Server JSON-RPC, local server auto-discovery, SQLite MMU, savepoint rollback, and Web UI SSE.*
+
+---
+
 ## Essential Commands
 
 ```text
