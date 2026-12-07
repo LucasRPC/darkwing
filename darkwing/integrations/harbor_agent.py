@@ -275,7 +275,7 @@ class DarkwingHarborAgent(BaseInstalledAgent):
         return command, env
 
     async def install(self, environment: BaseEnvironment) -> None:
-        await self.ensure_system_dependencies(environment, ("curl", "git", "ca-certificates"))
+        await self.ensure_system_dependencies(environment, ("curl", "git"))
         await self.exec_as_agent(environment, command=self.build_install_command())
 
     @with_prompt_template
