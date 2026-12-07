@@ -108,14 +108,14 @@ def test_install_command_and_async_lifecycle():
     )
     install_cmd = agent.build_install_command()
     assert "@49aa26b" in install_cmd
-    assert "/opt/darkwing-venv" in install_cmd
+    assert "$HOME/.darkwing-venv" in install_cmd
 
     fake_env = _FakeEnv()
     asyncio.run(agent.install(fake_env))
     asyncio.run(agent.run("Test prompt", fake_env, None))
 
     assert len(calls) == 2
-    assert "/opt/darkwing-venv" in calls[0]["command"]
+    assert "$HOME/.darkwing-venv" in calls[0]["command"]
     assert "--trajectory-out /logs/agent/darkwing-trajectory.json" in calls[1]["command"]
     assert calls[1]["env"][DARKWING_KEY_ENV] == "k"
 

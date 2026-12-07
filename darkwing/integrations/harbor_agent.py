@@ -19,7 +19,7 @@ import shlex
 from typing import Any
 
 DARKWING_REPO_URL = os.environ.get("DARKWING_REPO_URL", "git+https://github.com/LucasRPC/darkwing.git")
-DARKWING_VENV_DIR = "/opt/darkwing-venv"
+DARKWING_VENV_DIR = "$HOME/.darkwing-venv"
 DARKWING_HOME_DIR = "/tmp/darkwing-home"
 DARKWING_KEY_ENV = "OPENENV_DARKWING_API_KEY"
 DARKWING_TRAJECTORY_FILE = "darkwing-trajectory.json"
@@ -221,7 +221,7 @@ class DarkwingHarborAgent(BaseInstalledAgent):
             spec = f"{spec}@{self._version}"
         q_spec = shlex.quote(spec)
         return (
-            "set -euo pipefail; "
+            "set -eu; "
             f'if [ -x "{DARKWING_VENV_DIR}/bin/darkwing" ] || command -v darkwing >/dev/null 2>&1; then '
             'echo "darkwing: already installed"; exit 0; fi; '
             'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"; '
