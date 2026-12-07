@@ -6,19 +6,49 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import socket
+import subprocess
 import tempfile
 import time
 from typing import Any
 
+import darkwing
 from darkwing.config import ROOT_DIR
 from darkwing.core.agent import DarkwingAgent
+from darkwing.providers.profiles import get_profile
 from darkwing.runtime.local_qwen import QwenControl
 from benchmarks.gym.tasks import GymTask, get_tasks
 
+GRADER_REVISION = "gym-frozen-checks-v1"
 
-def _run_task(task: GymTask, *, base_url: str, model: str) -> dict[str, Any]:
+
+def _detect_harness_git_sha() -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short=12", "HEAD"],
+            cwd=str(ROOT_DIR),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _run_task(
+    task: GymTask,
+    *,
+    base_url: str,
+    model: str,
+    profile: str | None = None,
+    code_mode: str = "auto",
+) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix=f"dw_gym_{task.task_id}_") as td:
         root = Path(td)
         project = root / "project"
@@ -33,29 +63,45 @@ def _run_task(task: GymTask, *, base_url: str, model: str) -> dict[str, Any]:
             ctx["eval_tests"] = {f.relative_to(test_root).as_posix(): f.read_text(encoding="utf-8")
                                  for f in test_root.rglob("*.py")}
 
-        agent = DarkwingAgent(
-            home=home,
-            cwd=str(project),
-            model=model,
-            base_url=base_url,
-            max_iterations=task.max_iterations,
-            enable_memory=False,
-            enable_sessions=False,
-        )
-        turns: list[dict[str, Any]] = []
-        t0 = time.monotonic()
+        prev_cm = os.environ.get("DARKWING_CODE_MODE")
+        if code_mode == "on":
+            os.environ["DARKWING_CODE_MODE"] = "1"
+        elif code_mode == "off":
+            os.environ["DARKWING_CODE_MODE"] = "0"
+
         try:
-            for idx, prompt in enumerate(prompts):
-                if task.before_turn_fn is not None:
-                    task.before_turn_fn(idx, ctx)
-                try:
-                    res = agent.run(prompt, max_iterations=task.max_iterations)
-                    turns.append(res)
-                finally:
-                    if task.after_turn_fn is not None:
-                        task.after_turn_fn(idx, ctx)
+            agent_kw: dict[str, Any] = {
+                "home": home,
+                "cwd": str(project),
+                "model": model,
+                "base_url": base_url,
+                "max_iterations": task.max_iterations,
+                "enable_memory": False,
+                "enable_sessions": False,
+            }
+            if profile:
+                agent_kw["profile"] = profile
+            agent = DarkwingAgent(**agent_kw)
+            turns: list[dict[str, Any]] = []
+            t0 = time.monotonic()
+            try:
+                for idx, prompt in enumerate(prompts):
+                    if task.before_turn_fn is not None:
+                        task.before_turn_fn(idx, ctx)
+                    try:
+                        res = agent.run(prompt, max_iterations=task.max_iterations)
+                        turns.append(res)
+                    finally:
+                        if task.after_turn_fn is not None:
+                            task.after_turn_fn(idx, ctx)
+            finally:
+                agent.close()
         finally:
-            agent.close()
+            if code_mode in ("on", "off"):
+                if prev_cm is None:
+                    os.environ.pop("DARKWING_CODE_MODE", None)
+                else:
+                    os.environ["DARKWING_CODE_MODE"] = prev_cm
         wall_s = round(time.monotonic() - t0, 2)
 
         grade = task.grade_fn(project, turns, ctx)
@@ -68,7 +114,7 @@ def _run_task(task: GymTask, *, base_url: str, model: str) -> dict[str, Any]:
         return {
             "task_id": task.task_id,
             "dataset": "development",
-            "grader_revision": "gym-frozen-checks-v1",
+            "grader_revision": GRADER_REVISION,
             "prompt_digest_encoding": "utf8-exact-v1",
             "turn_prompt_sha256": [hashlib.sha256(prompt.encode("utf-8")).hexdigest() for prompt in prompts],
             "category": task.category,
@@ -78,6 +124,7 @@ def _run_task(task: GymTask, *, base_url: str, model: str) -> dict[str, Any]:
             "details": grade.details,
             "wall_s": wall_s,
             "api_calls": api_calls,
+            "tool_calls": len(tools_used),
             "prompt_tokens": prompt_tokens,
             "cached_tokens": cached_tokens,
             "fresh_input_tokens": fresh_tokens,
@@ -199,37 +246,67 @@ def _run_extra_live_checks(*, base_url: str, model: str) -> dict[str, Any]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run standalone Darkwing Gym on live local Qwen")
+    parser = argparse.ArgumentParser(description="Run reproducible Darkwing Gym benchmark")
     parser.add_argument("--suite", choices=["smoke", "full"], default="full")
     parser.add_argument("--tasks", nargs="*", default=None)
+    parser.add_argument("--profile", default=None, help="Saved Darkwing provider profile name (e.g. from /setup)")
+    parser.add_argument("--base-url", default=None, help="Explicit OpenAI-compatible base URL (skips local Qwen auto-start)")
+    parser.add_argument("--model", default=None, help="Explicit model ID to evaluate")
+    parser.add_argument("--code-mode", choices=["auto", "on", "off"], default="auto", help="Code Mode toggle for A/B sweeps")
+    parser.add_argument("--repeats", type=int, default=1, help="Number of repeated runs per task (default 1)")
     parser.add_argument("--skip-extra", action="store_true", help="Skip vision/memory/undo/fail-fast checks")
     args = parser.parse_args()
 
-    qwen = QwenControl()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = ROOT_DIR / "results" / f"gym-{args.suite}-{stamp}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    print("Starting local Qwen 3.8-27B (80k + turbo4 + native vision)...", flush=True)
-    status = qwen.ensure_running(start_if_stopped=True)
-    base_url = status["base_url"]
-    model = "huihui"
-    print(f"Qwen ready at {base_url} | status={status}", flush=True)
+    qwen: QwenControl | None = None
+    status: dict[str, Any] = {}
+    resolved_profile = args.profile
+    if args.profile:
+        prof = get_profile(args.profile)
+        if prof is None:
+            raise SystemExit(f"Unknown Darkwing profile: {args.profile!r}")
+        base_url = args.base_url or prof.base_url
+        model = args.model or prof.model
+        print(f"Using saved profile {prof.name!r}: model={model} base_url={base_url}", flush=True)
+    elif args.base_url:
+        base_url = args.base_url
+        model = args.model or "default"
+        print(f"Using explicit endpoint: model={model} base_url={base_url}", flush=True)
+    else:
+        qwen = QwenControl()
+        print("Starting local Qwen 3.8-27B (80k + turbo4 + native vision)...", flush=True)
+        status = qwen.ensure_running(start_if_stopped=True)
+        base_url = status["base_url"]
+        model = args.model or "huihui"
+        print(f"Qwen ready at {base_url} | status={status}", flush=True)
 
     results: list[dict[str, Any]] = []
     extra: dict[str, Any] = {}
+    repeats = max(1, int(args.repeats or 1))
     try:
         tasks = get_tasks(suite=args.suite, task_ids=args.tasks)
-        for i, task in enumerate(tasks, 1):
-            print(f"[{i:02d}/{len(tasks):02d}] {task.task_id} ...", end=" ", flush=True)
-            row = _run_task(task, base_url=base_url, model=model)
-            results.append(row)
-            verdict = "PASS" if row["passed"] else "FAIL"
-            print(
-                f"{verdict} ({row['wall_s']}s, calls={row['api_calls']}, "
-                f"prompt={row['prompt_tokens']}, cached={row['cached_tokens']}) -> {row['details']}",
-                flush=True,
-            )
+        for rep in range(1, repeats + 1):
+            for i, task in enumerate(tasks, 1):
+                rep_tag = f" [rep {rep}/{repeats}]" if repeats > 1 else ""
+                print(f"[{i:02d}/{len(tasks):02d}]{rep_tag} {task.task_id} ...", end=" ", flush=True)
+                row = _run_task(
+                    task,
+                    base_url=base_url,
+                    model=model,
+                    profile=resolved_profile,
+                    code_mode=args.code_mode,
+                )
+                row["repeat"] = rep
+                results.append(row)
+                verdict = "PASS" if row["passed"] else "FAIL"
+                print(
+                    f"{verdict} ({row['wall_s']}s, calls={row['api_calls']}, "
+                    f"prompt={row['prompt_tokens']}, cached={row['cached_tokens']}) -> {row['details']}",
+                    flush=True,
+                )
 
         if not args.skip_extra:
             print("\nRunning live Vision + Memory/Undo + Fail-Fast checks...", flush=True)
@@ -237,19 +314,43 @@ def main() -> int:
             for k, v in extra.items():
                 print(f"  [{k}] {'PASS' if v.get('passed') else 'FAIL'} -> {v}", flush=True)
     finally:
-        qwen.stop_if_started(status)
+        if qwen is not None:
+            qwen.stop_if_started(status)
 
-    passed_n = sum(1 for r in results if r["passed"])
+    passed_rows = [r for r in results if r["passed"]]
+    passed_n = len(passed_rows)
     total_wall = round(sum(r["wall_s"] for r in results), 2)
     total_calls = sum(r["api_calls"] for r in results)
     total_prompt = sum(r["prompt_tokens"] for r in results)
     total_cached = sum(r["cached_tokens"] for r in results)
 
+    provenance = {
+        "harness_version": getattr(darkwing, "__version__", "unknown"),
+        "harness_git_sha": _detect_harness_git_sha(),
+        "grader_revision": GRADER_REVISION,
+        "profile": resolved_profile,
+        "model": model,
+        "base_url": base_url,
+        "settings": {
+            "suite": args.suite,
+            "code_mode": args.code_mode,
+            "repeats": repeats,
+        },
+    }
+    passing_stats = {
+        "avg_tool_calls": round(sum(r["tool_calls"] for r in passed_rows) / passed_n, 2) if passed_n else 0.0,
+        "avg_api_calls": round(sum(r["api_calls"] for r in passed_rows) / passed_n, 2) if passed_n else 0.0,
+        "avg_prompt_tokens": round(sum(r["prompt_tokens"] for r in passed_rows) / passed_n, 1) if passed_n else 0.0,
+        "avg_wall_s": round(sum(r["wall_s"] for r in passed_rows) / passed_n, 2) if passed_n else 0.0,
+    }
+
     summary = {
+        "provenance": provenance,
         "suite": args.suite,
         "passed": passed_n,
         "total": len(results),
         "pass_rate": round((passed_n / len(results)) * 100.0, 1) if results else 0.0,
+        "passing_task_averages": passing_stats,
         "total_wall_s": total_wall,
         "total_api_calls": total_calls,
         "total_prompt_tokens": total_prompt,

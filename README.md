@@ -66,7 +66,7 @@ Run `darkwing setup`, `/models`, or click **Models & Providers → Scan Local Se
 - **Saved Model Profiles** — Save unlimited local & cloud profiles in `~/.darkwing/config.yaml` and hot-switch mid-session with `/use <profile>`, `darkwing --profile <name>`, or the Web UI **Models & Providers** modal.
 - **Engineered for Long Local-LLM Coding Sessions:**
   - **Exact Local Token Admission** & **SQLite MMU Context Paging** + **Epoch Archive** keep KV caches hot and prevent silent context overflow.
-  - **0 ms ACID Savepoint Rollback** + **Turn Undo (`/undo`)** let you revert any turn's file edits instantly.
+  - **0 ms ACID Savepoint Rollback** + **Conflict-Safe Turn Undo (`/undo`)** revert Darkwing's edits or report a conflict without ever silently overwriting your later changes.
   - **Atomic Multi-Patch** & **Post-Edit Diagnostics** catch syntax errors before they compound.
   - **Fresh-Context Verifier (`/verify`)** audits on-disk diffs against test evidence in a clean context window.
   - **2-Model, 5-Lens Cross-Model PR Reviewer (`darkwing review`)** runs 5 parallel specialist lenses (`correctness`, `security`, `tests`, `dry`, `docs`) on Model A and verifies every candidate finding with an independent Model B Skeptic to kill false positives — both locally before pushing and automatically on GitHub PRs via `.github/workflows/darkwing-review.yml`.

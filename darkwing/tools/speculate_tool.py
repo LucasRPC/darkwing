@@ -225,9 +225,13 @@ def speculate_patch_tool(
                 if src_f.is_file():
                     dst_f.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src_f, dst_f)
+                    if undo_mgr is not None:
+                        undo_mgr.record_after_write(dst_f)
                     promoted_files.append(rel)
                 elif dst_f.is_file():
                     dst_f.unlink()
+                    if undo_mgr is not None:
+                        undo_mgr.record_after_write(dst_f)
                     promoted_files.append(f"deleted:{rel}")
 
         out_tail = "\n".join((verify_run["output"] or "").splitlines()[-10:])

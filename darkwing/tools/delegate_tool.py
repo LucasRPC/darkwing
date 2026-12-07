@@ -167,6 +167,7 @@ class DelegationManager:
             res = apply_worktree_branch_to_parent(
                 repo_root, branch, base_commit=base_commit,
                 before_write=self.undo_mgr.record_before_write if self.undo_mgr else None,
+                after_write=self.undo_mgr.record_after_write if self.undo_mgr else None,
             )
             if res.get("success") and res.get("applied"):
                 with self._lock:

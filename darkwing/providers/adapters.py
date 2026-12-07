@@ -264,7 +264,7 @@ class HarmonizedOpenAIClient:
         spec: ProviderSpec,
         base_url: str,
         api_key: str,
-        timeout: float = 180.0,
+        timeout: float | tuple[float, ...] | httpx.Timeout = 180.0,
         extra_headers: dict[str, str] | None = None,
         openai_cls: Any = OpenAI,
     ) -> None:
@@ -637,7 +637,7 @@ class HarmonizedAnthropicClient:
         spec: ProviderSpec,
         base_url: str,
         api_key: str,
-        timeout: float = 180.0,
+        timeout: float | tuple[float, ...] | httpx.Timeout = 180.0,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
         self.spec = spec
@@ -681,13 +681,19 @@ def build_harmonized_client(
     effective_url = (base_url or spec.default_base_url).strip()
     effective_proto = (protocol or spec.protocol or "openai").strip().lower()
     if effective_proto == "codex-app-server":
+        if isinstance(timeout, httpx.Timeout):
+            numeric_timeout = float(timeout.read or 90.0)
+        elif isinstance(timeout, tuple):
+            numeric_timeout = float(timeout[1] if len(timeout) > 1 else timeout[0])
+        else:
+            numeric_timeout = float(timeout)
         return HarmonizedCodexAppServerClient(
             spec=spec,
             model=model or (spec.suggested_models[0] if spec.suggested_models else "gpt-5.4"),
             cwd=cwd,
             auto_approve=codex_auto_approve,
             approval_callback=approval_callback,
-            timeout=max(timeout, 300.0),
+            timeout=max(numeric_timeout, 300.0),
         )
     secret, _ = resolve_api_key(
         provider=spec.id,

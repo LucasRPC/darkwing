@@ -50,9 +50,11 @@ def _parse_skill(path: Path) -> Optional[SkillInfo]:
 
 
 def discover_skills(home: Optional[Path] = None) -> list[SkillInfo]:
-    """Load skills from bundled ``Darkwing-Clean/skills``, ``~/.agents/skills``, and ``~/.darkwing/skills``."""
+    """Load skills from wheel-packaged ``darkwing/bundled_skills``, repo ``skills/``, ``~/.agents/skills``, and ``~/.darkwing/skills``."""
     found: dict[str, SkillInfo] = {}
+    packaged_skills = Path(__file__).resolve().parent.parent / "bundled_skills"
     search_dirs = [
+        packaged_skills,
         ROOT_DIR / "skills",
         Path.home() / ".agents" / "skills",
         (home or get_darkwing_home()) / "skills",

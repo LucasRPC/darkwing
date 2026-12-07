@@ -162,8 +162,14 @@ def finalize_subagent_worktree(info: dict[str, str], *, prune: bool = True) -> d
     return payload
 
 
-def apply_worktree_branch_to_parent(repo_root: str, branch: str, *, base_commit: str = "",
-                                    before_write: Optional[Callable[[Path], object]] = None) -> dict[str, Any]:
+def apply_worktree_branch_to_parent(
+    repo_root: str,
+    branch: str,
+    *,
+    base_commit: str = "",
+    before_write: Optional[Callable[[Path], object]] = None,
+    after_write: Optional[Callable[[Path], object]] = None,
+) -> dict[str, Any]:
     if not repo_root or not branch or branch.startswith("-") or not branch.startswith(_BRANCH_PREFIX):
         return {"success": False, "error": f"Branch must start with '{_BRANCH_PREFIX}'"}
     if _run_git(["check-ref-format", f"refs/heads/{branch}"], repo_root).returncode:
@@ -198,16 +204,23 @@ def apply_worktree_branch_to_parent(repo_root: str, branch: str, *, base_commit:
         chk = _run_git(["apply", "--check", "--whitespace=nowarn", "-"], repo_root, stdin=patch)
         if chk.returncode:
             return {"success": False, "error": chk.stderr.strip() or "git apply --check failed"}
-        if before_write is not None:
+        touched_paths: list[Path] = []
+        if before_write is not None or after_write is not None:
             paths = _run_git(["diff", "--no-renames", "--name-only", "-z", diff_range, "--"], repo_root, binary=True)
             if paths.returncode:
                 return {"success": False, "error": "Could not identify files to snapshot before apply"}
             for rel in paths.stdout.split(b"\0"):
                 if rel:
-                    before_write(Path(repo_root) / os.fsdecode(rel))
+                    p_abs = Path(repo_root) / os.fsdecode(rel)
+                    touched_paths.append(p_abs)
+                    if before_write is not None:
+                        before_write(p_abs)
         patch.seek(0)
         ap = _run_git(["apply", "--whitespace=nowarn", "-"], repo_root, stdin=patch)
         if ap.returncode:
             return {"success": False, "error": ap.stderr.strip() or "git apply failed"}
+        if after_write is not None:
+            for p_abs in touched_paths:
+                after_write(p_abs)
     stat = _run_git(["diff", "--stat", diff_range], cwd=repo_root)
     return {"success": True, "applied": True, "branch": branch, "diff_stat": stat.stdout.strip()}

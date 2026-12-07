@@ -29,6 +29,9 @@ darkwing = "darkwing.cli.main:main"
 [tool.setuptools.packages.find]
 include = ["darkwing*"]
 
+[tool.setuptools.package-data]
+darkwing = ["bundled_skills/*/SKILL.md"]
+
 [tool.ruff]
 exclude = ["results", ".worktrees", ".venv"]
 

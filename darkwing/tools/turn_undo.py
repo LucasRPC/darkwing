@@ -27,6 +27,9 @@ class FileSnapshot:
     existed: bool
     content: Optional[bytes] = None
     truncated: bool = False
+    after_tracked: bool = False
+    expected_after_existed: Optional[bool] = None
+    expected_after_sha256: Optional[str] = None
 
 
 @dataclass
@@ -136,6 +139,40 @@ class TurnUndoManager:
             rec.files[key] = snap
             return True
 
+    def record_after_write(self, path: str | Path, *, written: bytes | None = None) -> bool:
+        """Record the exact bytes Darkwing left on disk so `/undo` never clobbers later user edits."""
+        if not self.enabled:
+            return False
+        try:
+            abs_path = str(Path(path).resolve())
+        except OSError:
+            abs_path = os.path.abspath(str(path))
+        key = os.path.normcase(abs_path)
+        if written is not None:
+            after_existed = True
+            after_sha = hashlib.sha256(written).hexdigest()
+        else:
+            p = Path(abs_path)
+            if p.is_file():
+                try:
+                    after_existed = True
+                    after_sha = hashlib.sha256(p.read_bytes()).hexdigest()
+                except OSError:
+                    return False
+            else:
+                after_existed = False
+                after_sha = None
+        with self._lock:
+            if not self._turns:
+                return False
+            snap = self._turns[-1].files.get(key)
+            if snap is None:
+                return False
+            snap.after_tracked = True
+            snap.expected_after_existed = after_existed
+            snap.expected_after_sha256 = after_sha
+            return True
+
     def reset(self) -> None:
         """Clear all recorded turns and savepoints (called on /new and session switches)."""
         with self._lock:
@@ -208,48 +245,125 @@ class TurnUndoManager:
                 return {"rolled_back": False, "strikes": strikes, "path": abs_path, "error": str(exc)}
             self._broken_strikes.pop(key, None)
             self._broken_digest.pop(key, None)
+            if self._turns and key in self._turns[-1].files:
+                snap = self._turns[-1].files[key]
+                snap.after_tracked = True
+                snap.expected_after_existed = True
+                snap.expected_after_sha256 = hashlib.sha256(sp).hexdigest()
             return {"rolled_back": True, "strikes": strikes, "path": abs_path}
 
-    def undo_turns(self, n: int = 1) -> dict[str, Any]:
+    @staticmethod
+    def _check_undo_conflict(p: Path, snap: FileSnapshot) -> Optional[str]:
+        """Return a conflict message if the file on disk no longer matches what Darkwing wrote."""
+        if not snap.after_tracked:
+            return None
+        try:
+            exists_now = p.is_file()
+            if snap.expected_after_existed:
+                if not exists_now:
+                    return f"{snap.path}: file was removed or replaced after Darkwing's edit"
+                cur_sha = hashlib.sha256(p.read_bytes()).hexdigest()
+                if snap.expected_after_sha256 and cur_sha != snap.expected_after_sha256:
+                    return (
+                        f"{snap.path}: modified on disk after Darkwing's edit — refused to overwrite your changes"
+                    )
+            else:
+                if exists_now:
+                    return f"{snap.path}: recreated on disk after Darkwing's delete — refused to overwrite your changes"
+        except OSError as exc:
+            return f"{snap.path}: could not verify current contents before undo ({exc})"
+        return None
+
+    def undo_turns(self, n: int = 1, *, force: bool = False) -> dict[str, Any]:
+        """Conflict-safe turn undo: reverts Darkwing's edits or reports conflicts without losing history."""
         count = max(1, int(n))
+        restored: list[str] = []
+        removed: list[str] = []
+        skipped: list[str] = []
+        conflicts: list[str] = []
+        errors: list[str] = []
+        turns_reverted = 0
+
         with self._lock:
             if not self._turns:
-                return {"success": True, "turns_reverted": 0, "restored_files": [], "removed_files": [], "errors": []}
-            popped = [self._turns.pop() for _ in range(min(count, len(self._turns)))]
-            self._active_turn_id = self._turns[-1].turn_id if self._turns else None
-            popped_keys: set[str] = set()
-            for rec in popped:
-                popped_keys.update(rec.files.keys())
-            self._prune_stale_file_state_locked(popped_keys)
+                return {
+                    "success": True,
+                    "partial": False,
+                    "turns_reverted": 0,
+                    "restored_files": [],
+                    "removed_files": [],
+                    "conflicts": [],
+                    "errors": [],
+                }
+            # Inspect the newest `count` turns WITHOUT popping them first so failed/conflicted turns stay retryable.
+            target_indices = list(range(len(self._turns) - 1, max(-1, len(self._turns) - 1 - count), -1))
+            pruned_keys: set[str] = set()
+            completed_indices: list[int] = []
 
-        restored, removed, skipped, errors = [], [], [], []
-        for rec in popped:
-            for snap in rec.files.values():
-                p = Path(snap.path)
-                try:
-                    if snap.existed:
-                        if snap.truncated or snap.content is None:
-                            skipped.append(snap.path)
-                            errors.append(
-                                f"{snap.path}: snapshot exceeded max_file_bytes ({self.max_file_bytes}) and could not be restored"
-                            )
+            for idx in target_indices:
+                rec = self._turns[idx]
+                reverted_keys: list[str] = []
+                turn_had_failure = False
+
+                for key, snap in list(rec.files.items()):
+                    p = Path(snap.path)
+                    if not force:
+                        conflict_msg = self._check_undo_conflict(p, snap)
+                        if conflict_msg is not None:
+                            conflicts.append(conflict_msg)
+                            errors.append(conflict_msg)
+                            turn_had_failure = True
                             continue
-                        p.parent.mkdir(parents=True, exist_ok=True)
-                        p.write_bytes(snap.content)
-                        if snap.path not in restored:
-                            restored.append(snap.path)
-                    else:
-                        if p.exists() and p.is_file():
-                            p.unlink()
-                            if snap.path not in removed:
-                                removed.append(snap.path)
-                except OSError as exc:
-                    errors.append(f"{snap.path}: {exc}")
+                    try:
+                        if snap.existed:
+                            if snap.truncated or snap.content is None:
+                                skipped.append(snap.path)
+                                errors.append(
+                                    f"{snap.path}: snapshot exceeded max_file_bytes ({self.max_file_bytes}) and could not be restored"
+                                )
+                                turn_had_failure = True
+                                continue
+                            p.parent.mkdir(parents=True, exist_ok=True)
+                            if p.is_file():
+                                publish_patch(p, snap.content, p.stat())
+                            else:
+                                p.write_bytes(snap.content)
+                            if snap.path not in restored:
+                                restored.append(snap.path)
+                            reverted_keys.append(key)
+                        else:
+                            if p.exists() and p.is_file():
+                                p.unlink()
+                                if snap.path not in removed:
+                                    removed.append(snap.path)
+                            reverted_keys.append(key)
+                    except OSError as exc:
+                        errors.append(f"{snap.path}: {exc}")
+                        turn_had_failure = True
+
+                for key in reverted_keys:
+                    rec.files.pop(key, None)
+                    pruned_keys.add(key)
+                if not turn_had_failure and not rec.files:
+                    completed_indices.append(idx)
+                    turns_reverted += 1
+                elif turn_had_failure:
+                    # Stop unwinding older turns if a newer turn has unresolved conflicts/errors.
+                    break
+
+            for idx in sorted(completed_indices, reverse=True):
+                del self._turns[idx]
+            self._active_turn_id = self._turns[-1].turn_id if self._turns else None
+            self._prune_stale_file_state_locked(pruned_keys)
+
+        partial = bool((restored or removed) and (errors or conflicts))
         out: dict[str, Any] = {
-            "success": not errors,
-            "turns_reverted": len(popped) if (restored or removed or not errors) else 0,
+            "success": not errors and not conflicts,
+            "partial": partial,
+            "turns_reverted": turns_reverted,
             "restored_files": restored,
             "removed_files": removed,
+            "conflicts": conflicts,
             "errors": errors,
         }
         if skipped:

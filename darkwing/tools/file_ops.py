@@ -268,6 +268,8 @@ def write_file_tool(
             publication = publish_patch(resolved, data, initial)
     except OSError as exc:
         return json.dumps({"error": f"Failed to write {path}: {exc}"})
+    if undo_mgr is not None:
+        undo_mgr.record_after_write(resolved, written=data)
 
     res: dict[str, Any] = {
         "success": True,
@@ -534,6 +536,8 @@ def _apply_v4a_patch(patch_text: str, cwd: str, undo_mgr: Optional[TurnUndoManag
             if undo_mgr is not None:
                 undo_mgr.record_before_write(resolved)
             _publish_v4a_bytes(resolved, originals[resolved], desired)
+            if undo_mgr is not None:
+                undo_mgr.record_after_write(resolved, written=desired)
             published.append(resolved)
             if desired is not None:
                 d = compute_post_edit_delta(resolved, before_issues=before_issues.get(resolved, []), after_text=final_text[resolved])
@@ -639,6 +643,8 @@ def patch_tool(
         publication = publish_patch(resolved, written, initial)
     except OSError as exc:
         return json.dumps({"error": f"Could not publish patch for {path}: {exc}"})
+    if undo_mgr is not None:
+        undo_mgr.record_after_write(resolved, written=written)
     sink = patch_receipt_sink.get()
     receipt = None
     if sink is not None:

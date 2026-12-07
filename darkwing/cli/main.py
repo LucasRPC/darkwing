@@ -687,16 +687,38 @@ def _run_repl(
 
             if low.startswith("/undo"):
                 arg = line[5:].strip()
-                n = int(arg) if arg.isdigit() else 1
-                res = agent.undo_mgr.undo_turns(n)
-                ui.success(
-                    f"Reverted {res['turns_reverted']} turn(s): "
-                    f"restored={len(res['restored_files'])}, removed={len(res['removed_files'])}"
-                )
-                for p in res["restored_files"]:
+                parts = arg.split()
+                force = "--force" in parts
+                num_parts = [p for p in parts if p.isdigit()]
+                n = int(num_parts[0]) if num_parts else 1
+                res = agent.undo_mgr.undo_turns(n, force=force)
+                restored = res.get("restored_files") or []
+                removed = res.get("removed_files") or []
+                conflicts = res.get("conflicts") or []
+                errors = res.get("errors") or []
+                if res.get("success"):
+                    ui.success(
+                        f"Reverted {res['turns_reverted']} turn(s): "
+                        f"restored={len(restored)}, removed={len(removed)}"
+                    )
+                elif res.get("partial"):
+                    ui.warn(
+                        f"Partial undo: reverted {res['turns_reverted']} full turn(s), "
+                        f"restored={len(restored)}, removed={len(removed)}, "
+                        f"conflicts={len(conflicts)}, errors={len(errors)}. "
+                        "Unreverted entries were kept in undo history."
+                    )
+                else:
+                    ui.error(
+                        f"Undo blocked (0 files reverted): conflicts={len(conflicts)}, errors={len(errors)}. "
+                        "Your edits were preserved and the turn remains in undo history."
+                    )
+                for p in restored:
                     ui.info(f"  restored: {p}", "dim #94a3b8")
-                for p in res["removed_files"]:
+                for p in removed:
                     ui.info(f"  removed:  {p}", "dim #94a3b8")
+                for err in errors:
+                    ui.error(f"  {err}")
                 continue
 
             if low.startswith("/diff"):
@@ -867,7 +889,14 @@ def _run_repl(
                         from rich.panel import Panel
                         ui.console.print(Panel(Markdown(blk), title="Persistent Memory", border_style="#1e3a5f"))
                     else:
-                        ui.info("Memory is currently empty.", "dim #64748b")
+                        archived = agent.memory_store.archived_count()
+                        if archived > 0:
+                            ui.info(
+                                f"No active memories ({archived} archived note(s) remain on disk in MEMORY_ARCHIVE.md / USER_ARCHIVE.md).",
+                                "dim #64748b",
+                            )
+                        else:
+                            ui.info("No active memories.", "dim #64748b")
                 continue
 
             if low.startswith("/model"):
@@ -1395,6 +1424,8 @@ def _run_cli_session(
                     ),
                     encoding="utf-8",
                 )
+            if res.get("error"):
+                print(f"Error: {res['error']}", file=sys.stderr, flush=True)
             print(res.get("final_response") or "")
             return 1 if (res.get("error") or res.get("cancelled") or res.get("max_iterations_reached")) else 0
         finally:

@@ -163,6 +163,28 @@ def reactive_wakeup_enabled() -> bool:
     return env_flag("DARKWING_REACTIVE_WAKEUP", default=True)
 
 
+def _compute_parallel_jobs() -> int:
+    """Return a RAM-capped build concurrency count (never OOMing C++/OCaml linkers)."""
+    cpus = max(1, int(os.cpu_count() or 2))
+    cap = min(cpus, 16)
+    try:
+        import psutil
+
+        avail_gb = max(1, int(psutil.virtual_memory().available // (1024**3)))
+        cap = min(cap, max(1, avail_gb // 2))
+    except Exception:
+        cap = min(cap, 8)
+    return max(1, cap)
+
+
+def _default_elastic_detach_s() -> float:
+    raw = os.environ.get("DARKWING_ELASTIC_DETACH_S", "25")
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return 25.0
+
+
 @dataclass
 class BackgroundJob:
     job_id: str
@@ -218,11 +240,26 @@ class TerminalManager:
             if os.path.isdir(git_usr_bin) and git_usr_bin.lower() not in path_val.lower():
                 path_val = path_val + os.pathsep + git_usr_bin
         env["PATH"] = path_val
+        if env_flag("DARKWING_AUTO_PARALLEL_BUILD", default=True):
+            jobs = _compute_parallel_jobs()
+            env.setdefault("MAKEFLAGS", f"-j{jobs}")
+            env.setdefault("CMAKE_BUILD_PARALLEL_LEVEL", str(jobs))
+            env.setdefault("OPAMJOBS", str(jobs))
+            env.setdefault("OPENBLAS_NUM_THREADS", str(min(jobs, 8)))
+            env.setdefault("OMP_NUM_THREADS", str(min(jobs, 8)))
         return env
 
-    def _watch_job(self, job: BackgroundJob, store: Optional[EpochArchiveStore]) -> None:
+    def _watch_job(
+        self,
+        job: BackgroundJob,
+        store: Optional[EpochArchiveStore],
+        *,
+        existing_reader: Optional[threading.Thread] = None,
+    ) -> None:
         try:
-            reader, _ = _start_nonblocking_pipe_reader(job.proc, job.output_chunks)
+            reader = existing_reader
+            if reader is None:
+                reader, _ = _start_nonblocking_pipe_reader(job.proc, job.output_chunks)
             job.proc.wait()
             reader.join(timeout=_POST_EXIT_MAX_DRAIN_S + 0.5)
             job.exit_code = int(job.proc.returncode or 0)
@@ -293,6 +330,7 @@ class TerminalManager:
         timeout: int = 120,
         background: bool = False,
         notify: bool = True,
+        elastic_detach_s: Optional[float] = None,
     ) -> str:
         with self._lock:
             owner, cwd, store = self.session_id, self.cwd, self.archive_store
@@ -376,23 +414,67 @@ class TerminalManager:
                     pass
 
         deadline = t0 + max(1, int(timeout))
+        detach_after = _default_elastic_detach_s() if elastic_detach_s is None else max(0.0, float(elastic_detach_s))
+        can_elastic_detach = detach_after > 0.0 and float(timeout) > detach_after
+        detach_at = (t0 + detach_after) if can_elastic_detach else None
         timed_out = False
         cancelled = False
+        elastic_detached = False
         while proc.poll() is None:
             if self.cancel_event is not None and self.cancel_event.is_set():
                 cancelled = True
                 _kill_tree(proc.pid)
                 break
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
                 timed_out = True
                 _kill_tree(proc.pid)
+                break
+            if detach_at is not None and now >= detach_at:
+                elastic_detached = True
                 break
             # Wake immediately on completion, while still checking Stop on a bounded cadence.
             try:
                 proc.wait(timeout=min(0.05, remaining))
             except subprocess.TimeoutExpired:
                 pass
+
+        if elastic_detached and proc.poll() is None:
+            jid = f"bg_{uuid.uuid4().hex[:8]}"
+            elapsed_now = round(time.monotonic() - t0, 2)
+            job = BackgroundJob(
+                job_id=jid,
+                command=cmd,
+                cwd=run_cwd,
+                proc=proc,
+                started_at=time.time() - elapsed_now,
+                session_id=owner,
+                notify=True,
+                output_chunks=out_buf,
+            )
+            with self._lock:
+                self._jobs[jid] = job
+            threading.Thread(
+                target=self._watch_job,
+                args=(job, store),
+                kwargs={"existing_reader": reader},
+                daemon=True,
+            ).start()
+            tail_so_far = "".join(out_buf)[-2000:]
+            return json.dumps({
+                "status": "running",
+                "elastic_detached": True,
+                "job_id": jid,
+                "pid": proc.pid,
+                "elapsed_s": elapsed_now,
+                "output": tail_so_far,
+                "note": (
+                    f"Command still running after {elapsed_now:.1f}s — auto-detached to background job `{jid}` "
+                    f"(pid={proc.pid}). Check live progress/rate via process_manage(action='status', job_id='{jid}'), "
+                    "kill & retune if it is making slow progress, or end your turn to wait reactively for completion."
+                ),
+            }, ensure_ascii=False)
 
         try:
             proc.wait(timeout=2)

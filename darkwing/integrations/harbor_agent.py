@@ -220,18 +220,36 @@ class DarkwingHarborAgent(BaseInstalledAgent):
         if self._version and spec.startswith("git+") and "@" not in spec.rsplit("/", 1)[-1]:
             spec = f"{spec}@{self._version}"
         q_spec = shlex.quote(spec)
+        marker = f"{DARKWING_VENV_DIR}/.darkwing-install-spec"
+        has_pinned_rev = bool(self._version) or ("@" in spec.rsplit("/", 1)[-1])
+        if has_pinned_rev:
+            # Never silently reuse a different installed Darkwing revision when a specific ref/version was requested!
+            reuse_check = (
+                f'if [ -x "{DARKWING_VENV_DIR}/bin/darkwing" ] && [ -f "{marker}" ] && '
+                f'[ "$(cat "{marker}")" = {q_spec} ]; then '
+                'echo "darkwing: already installed (matching spec)"; exit 0; fi; '
+            )
+        else:
+            reuse_check = (
+                f'if [ -x "{DARKWING_VENV_DIR}/bin/darkwing" ] && [ -f "{marker}" ] && '
+                f'[ "$(cat "{marker}")" = {q_spec} ]; then '
+                'echo "darkwing: already installed (matching spec)"; exit 0; fi; '
+                f'if [ ! -f "{marker}" ] && command -v darkwing >/dev/null 2>&1; then '
+                'echo "darkwing: already installed"; exit 0; fi; '
+            )
         return (
             "set -eu; "
-            f'if [ -x "{DARKWING_VENV_DIR}/bin/darkwing" ] || command -v darkwing >/dev/null 2>&1; then '
-            'echo "darkwing: already installed"; exit 0; fi; '
-            'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"; '
-            "if ! command -v uv >/dev/null 2>&1; then "
-            "curl -LsSf https://astral.sh/uv/install.sh | sh; "
-            'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; '
-            "fi; "
-            f'uv venv --python 3.12 "{DARKWING_VENV_DIR}"; '
-            f'uv pip install --python "{DARKWING_VENV_DIR}/bin/python" --no-cache {q_spec}; '
-            f'"{DARKWING_VENV_DIR}/bin/darkwing" --help >/dev/null'
+            + reuse_check
+            + 'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"; '
+            + "if ! command -v uv >/dev/null 2>&1; then "
+            + "curl -LsSf https://astral.sh/uv/install.sh | sh; "
+            + 'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; '
+            + "fi; "
+            + f'if [ ! -x "{DARKWING_VENV_DIR}/bin/python" ]; then '
+            + f'uv venv --python 3.12 "{DARKWING_VENV_DIR}"; fi; '
+            + f'uv pip install --python "{DARKWING_VENV_DIR}/bin/python" --no-cache --reinstall {q_spec}; '
+            + f'printf %s {q_spec} > "{marker}"; '
+            + f'"{DARKWING_VENV_DIR}/bin/darkwing" --help >/dev/null'
         )
 
     def build_run_command(self, instruction: str, logs_dir: str = "/logs/agent") -> tuple[str, dict[str, str]]:
@@ -260,6 +278,7 @@ class DarkwingHarborAgent(BaseInstalledAgent):
             "DARKWING_HOME": DARKWING_HOME_DIR,
             "DARKWING_WEB_FETCH": "1" if route["web_fetch"] else "0",
             "DARKWING_NO_AT_EXPAND": "1",
+            "DARKWING_AUTO_APPROVE": "1",
         }
         resolve_bin = (
             f'DW_BIN="{DARKWING_VENV_DIR}/bin/darkwing"; '

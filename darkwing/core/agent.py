@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import functools
 import json
 import mimetypes
@@ -248,7 +249,7 @@ class DarkwingAgent:
             protocol=self.settings.protocol,
             cwd=self.cwd,
             approval_callback=self._confirm_destructive,
-            timeout=180.0,
+            timeout=_build_http_timeout(),
             openai_cls=OpenAI,
         )
         self._force_local_only: bool = bool(force_local_only)
@@ -433,9 +434,11 @@ class DarkwingAgent:
             protocol=self.settings.protocol,
             cwd=self.cwd,
             approval_callback=self._confirm_destructive,
-            timeout=180.0,
+            timeout=_build_http_timeout(),
             openai_cls=OpenAI,
         )
+        if getattr(self, "registry", None) is not None:
+            self.registry.supports_vision = bool(self.settings.supports_vision)
         if self.delegation_mgr is not None:
             self.delegation_mgr.primary_model = self.settings.model
             self.delegation_mgr.primary_base_url = self.settings.base_url
@@ -517,7 +520,7 @@ class DarkwingAgent:
         key = (base_url, api_key)
         cli = self._luna_clients.get(key)
         if cli is None:
-            cli = OpenAI(base_url=base_url, api_key=api_key, timeout=180.0, max_retries=0)
+            cli = OpenAI(base_url=base_url, api_key=api_key, timeout=_build_http_timeout(), max_retries=0)
             self._luna_clients[key] = cli
         return cli
 
@@ -1078,6 +1081,7 @@ class DarkwingAgent:
         turn_local_only = self._requires_local(turn_msgs, user_message)
         self.registry.active_user_prompt = user_message
         self.registry.force_local_only = turn_local_only
+        self.registry.supports_vision = bool(self.settings.supports_vision)
         self._turn_counter += 1
         self.undo_mgr.begin_turn(f"turn-{self._turn_counter}", label=user_message[:100])
 
@@ -1192,14 +1196,27 @@ class DarkwingAgent:
                         if effort_sink:
                             turn_pinned_effort = effort_sink[-1]
                         break
-                    except _ReasoningLoopAbort:
-                        stats["reasoning_loop_aborts"] += 1
-                        if (
-                            not reasoning_loop_retried
-                            and parse_retry < 2
-                            and not self._cancel_event.is_set()
-                            and self._session_epoch == turn_epoch
-                        ):
+                    except Exception as exc:
+                        if isinstance(exc, _ReasoningLoopAbort):
+                            stats["reasoning_loop_aborts"] += 1
+                        exc_str = str(exc)
+                        cur_cap = int(clamped_max_tokens or self.settings.max_output_tokens or 4096)
+                        decision = decide_turn_recovery(
+                            exc,
+                            cancelled=self._cancel_event.is_set(),
+                            session_switched=self._session_epoch != turn_epoch,
+                            parse_retry=parse_retry,
+                            max_parse_retries=2,
+                            reasoning_loop_retried=reasoning_loop_retried,
+                            transient_attempt=transient_attempt,
+                            transient_waits=transient_waits,
+                            has_image_parts=_messages_have_image_parts(turn_msgs),
+                            avail_reply_tokens=extract_available_reply_tokens(exc_str) if is_context_overflow_error(exc_str) else None,
+                            current_max_tokens=cur_cap,
+                        )
+                        if decision.action == "stop_cancelled":
+                            break
+                        if decision.action == "retry_reasoning_loop":
                             reasoning_loop_retried = True
                             parse_retry += 1
                             cur_eff = call_recovery_effort or turn_pinned_effort or self.settings.thinking_effort
@@ -1208,7 +1225,6 @@ class DarkwingAgent:
                                 strike=1,
                                 qwen4=is_qwen4_model(self.settings.model),
                             )
-                            cur_cap = int(clamped_max_tokens or self.settings.max_output_tokens or 4096)
                             clamped_max_tokens = min(cur_cap, 4096)
                             turn_msgs.append({
                                 "role": "user",
@@ -1220,22 +1236,13 @@ class DarkwingAgent:
                             })
                             full_messages = [{"role": "system", "content": self.system_prompt}, *turn_msgs]
                             continue
-                        raise
-                    except Exception as exc:
-                        exc_str = str(exc)
-                        if (
-                            parse_retry < 2
-                            and not self._cancel_event.is_set()
-                            and self._session_epoch == turn_epoch
-                            and is_context_overflow_error(exc_str)
-                        ):
+                        if decision.action == "clamp_max_tokens" and decision.clamped_max_tokens is not None:
                             parse_retry += 1
-                            cur_cap = int(clamped_max_tokens or self.settings.max_output_tokens or 4096)
-                            avail_reply = extract_available_reply_tokens(exc_str)
-                            if avail_reply is not None and avail_reply >= 1024 and avail_reply < cur_cap:
-                                clamped_max_tokens = avail_reply
-                                stats["context_clamps"] += 1
-                                continue
+                            clamped_max_tokens = decision.clamped_max_tokens
+                            stats["context_clamps"] += 1
+                            continue
+                        if decision.action == "compact_and_retry":
+                            parse_retry += 1
                             mmu_snap = self.mmu.compile_world_state(self._last_user_prompt) if self.mmu is not None else ""
                             cres = compact_conversation(
                                 turn_msgs,
@@ -1260,13 +1267,16 @@ class DarkwingAgent:
                                 stats["compactions"] += 1
                                 full_messages = [{"role": "system", "content": self.system_prompt}, *turn_msgs]
                                 continue
-                        if _is_vision_unsupported_error(exc) and parse_retry < 2 and not self._cancel_event.is_set() and self._session_epoch == turn_epoch:
+                            raise
+                        if decision.action == "strip_vision_and_retry":
                             if _strip_image_parts(turn_msgs):
                                 parse_retry += 1
                                 self.settings.supports_vision = False
+                                self.registry.supports_vision = False
                                 full_messages = [{"role": "system", "content": self.system_prompt}, *turn_msgs]
                                 continue
-                        if _is_tool_json_parse_error(exc) and parse_retry < 2 and not self._cancel_event.is_set() and self._session_epoch == turn_epoch:
+                            raise
+                        if decision.action == "retry_tool_json":
                             parse_retry += 1
                             recovery_note = (
                                 "[System recovery: your previous tool call JSON was malformed or truncated due to repetition. "
@@ -1276,13 +1286,8 @@ class DarkwingAgent:
                             turn_msgs.append({"role": "user", "content": recovery_note})
                             full_messages = [{"role": "system", "content": self.system_prompt}, *turn_msgs]
                             continue
-                        if (
-                            transient_attempt < len(transient_waits)
-                            and not self._cancel_event.is_set()
-                            and self._session_epoch == turn_epoch
-                            and _is_transient_api_error(exc)
-                        ):
-                            base_wait = transient_waits[transient_attempt]
+                        if decision.action == "retry_transient":
+                            base_wait = decision.wait_s
                             transient_attempt += 1
                             stats["transient_retries"] += 1
                             jittered = max(0.05, base_wait * random.uniform(0.85, 1.15))
@@ -1378,11 +1383,42 @@ class DarkwingAgent:
                         })
                         continue
                     next_recovery_effort = None
-                    # Reactive wakeup: if a notifying background job is still running, wait for it!
+                    # Reactive wakeup: if a notifying background job is still running, wait for it
+                    # (never silently exit mid-job just because a 60s window had no finish event!).
                     if reactive_wakeup_enabled() and self.terminal_mgr.has_pending_notifying_jobs(turn_session_id):
-                        events = self.terminal_mgr.wait_for_next_notification(timeout=60.0, session_id=turn_session_id)
+                        wait_start = time.monotonic()
+                        events: list[dict[str, Any]] = []
+                        while (
+                            not events
+                            and self.terminal_mgr.has_pending_notifying_jobs(turn_session_id)
+                            and not self._cancel_event.is_set()
+                            and self._session_epoch == turn_epoch
+                        ):
+                            events = self.terminal_mgr.wait_for_next_notification(timeout=60.0, session_id=turn_session_id)
+                            if events:
+                                break
+                            # After 120s without completion, wake the model with a live status snapshot so it can
+                            # inspect progress, tune parallelism, or kill a hung job instead of spinning blind.
+                            if time.monotonic() - wait_start >= 120.0:
+                                jobs_snap = self.terminal_mgr.manage_process("list")
+                                turn_msgs.append({
+                                    "role": "user",
+                                    "content": (
+                                        "[Background Job Progress Heartbeat — still running after 120s]\n"
+                                        f"{jobs_snap}\n"
+                                        "Inspect live output via process_manage(action='status', job_id=...), "
+                                        "kill & retune if progress is stalled, or wait again."
+                                    ),
+                                })
+                                events = [{"_heartbeat": True}]
+                                break
+                        if self._cancel_event.is_set() or self._session_epoch != turn_epoch:
+                            stats["cancelled"] = True
+                            final_response = "[Cancelled by user]"
+                            break
                         if events:
-                            turn_msgs.append({"role": "user", "content": _format_bg_notifications(events)})
+                            if not events[0].get("_heartbeat"):
+                                turn_msgs.append({"role": "user", "content": _format_bg_notifications(events)})
                             continue
                     # Pre-finish verification gate (fires at most ONCE per turn if edits are unverified/broken)
                     if limit_iters <= 0 or iteration < limit_iters:
@@ -1810,8 +1846,99 @@ _TRANSIENT_RETRY_WAITS: tuple[float, ...] = (2.0, 5.0, 12.0, 25.0, 45.0)
 _TRANSIENT_HTTP_CODES = frozenset({408, 409, 429, 500, 502, 503, 504})
 
 
+def _build_http_timeout() -> tuple[float, float, float, float]:
+    """Split (connect, read, write, pool) timeout accepted natively by both httpx and openai's httpx2."""
+    raw = os.environ.get("DARKWING_HTTP_READ_TIMEOUT_S", "90")
+    try:
+        read_s = max(10.0, float(raw))
+    except (TypeError, ValueError):
+        read_s = 90.0
+    return (15.0, read_s, 30.0, 15.0)
+
+
+@dataclass(frozen=True)
+class RecoveryDecision:
+    """Pure, side-effect-free decision for handling an LLM call failure inside a turn."""
+
+    action: str  # stop_cancelled | retry_reasoning_loop | clamp_max_tokens | compact_and_retry | strip_vision_and_retry | retry_tool_json | retry_transient | surface_error
+    wait_s: float = 0.0
+    clamped_max_tokens: Optional[int] = None
+    reason: str = ""
+
+
+def _messages_have_image_parts(messages: list[dict[str, Any]]) -> bool:
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") == "image_url" for p in c):
+            return True
+    return False
+
+
+def decide_turn_recovery(
+    exc: Exception,
+    *,
+    cancelled: bool = False,
+    session_switched: bool = False,
+    parse_retry: int = 0,
+    max_parse_retries: int = 2,
+    reasoning_loop_retried: bool = False,
+    transient_attempt: int = 0,
+    transient_waits: tuple[float, ...] = _TRANSIENT_RETRY_WAITS,
+    has_image_parts: bool = False,
+    avail_reply_tokens: Optional[int] = None,
+    current_max_tokens: int = 4096,
+) -> RecoveryDecision:
+    """Decide how a failed `_call_model` attempt should recover.
+
+    Explicit precedence:
+    1. Cancellation or session switch ALWAYS wins (`stop_cancelled`).
+    2. `_ReasoningLoopAbort` retries once with stepped-down effort within `max_parse_retries`.
+    3. Context overflow clamps `max_tokens` when enough reply headroom remains, else compacts.
+    4. Vision-unsupported errors strip image parts when present.
+    5. Tool-call JSON parse errors inject a recovery hint within `max_parse_retries`.
+    6. Transient HTTP / mid-stream transport errors back off within `transient_waits`.
+    7. Everything else surfaces cleanly to the caller (never replaying completed writes).
+    """
+    if cancelled or session_switched:
+        return RecoveryDecision(action="stop_cancelled", reason="cancelled_or_session_switched")
+
+    if isinstance(exc, _ReasoningLoopAbort):
+        if not reasoning_loop_retried and parse_retry < max_parse_retries:
+            return RecoveryDecision(action="retry_reasoning_loop", reason="reasoning_loop_abort")
+        return RecoveryDecision(action="surface_error", reason="reasoning_loop_retry_exhausted")
+
+    exc_str = str(exc)
+    if parse_retry < max_parse_retries and is_context_overflow_error(exc_str):
+        if (
+            avail_reply_tokens is not None
+            and avail_reply_tokens >= 1024
+            and avail_reply_tokens < current_max_tokens
+        ):
+            return RecoveryDecision(
+                action="clamp_max_tokens",
+                clamped_max_tokens=avail_reply_tokens,
+                reason="context_overflow_clamp",
+            )
+        return RecoveryDecision(action="compact_and_retry", reason="context_overflow_compact")
+
+    if parse_retry < max_parse_retries and has_image_parts and _is_vision_unsupported_error(exc):
+        return RecoveryDecision(action="strip_vision_and_retry", reason="vision_unsupported")
+
+    if parse_retry < max_parse_retries and _is_tool_json_parse_error(exc):
+        return RecoveryDecision(action="retry_tool_json", reason="tool_json_parse_error")
+
+    if transient_attempt < len(transient_waits) and _is_transient_api_error(exc):
+        return RecoveryDecision(
+            action="retry_transient",
+            wait_s=float(transient_waits[transient_attempt]),
+            reason="transient_api_or_stream_error",
+        )
+
+    return RecoveryDecision(action="surface_error", reason="unrecoverable_or_retries_exhausted")
+
+
 def _is_transient_api_error(exc: Exception) -> bool:
-    """True for transient rate-limit / server / timeout errors that benefit from jittered backoff.
+    """True for transient rate-limit / server / timeout / mid-stream transport drops that benefit from backoff.
 
     Never retries ValueError or local connection-refused errors raised by `_call_model` so
     dead local servers still fail fast with actionable setup guidance.
@@ -1825,7 +1952,23 @@ def _is_transient_api_error(exc: Exception) -> bool:
     if isinstance(status, int):
         return status in _TRANSIENT_HTTP_CODES or status == 529
     name = type(exc).__name__.lower()
-    if any(k in name for k in ("ratelimit", "timeout", "apiconnection", "internalserver", "serviceunavailable")):
+    if any(
+        k in name
+        for k in (
+            "ratelimit",
+            "timeout",
+            "apiconnection",
+            "internalserver",
+            "serviceunavailable",
+            "remoteprotocol",
+            "readerror",
+            "connecterror",
+            "protocolerror",
+            "streamerror",
+            "networkerror",
+            "closedresource",
+        )
+    ):
         return True
     return any(
         tok in msg
@@ -1848,6 +1991,16 @@ def _is_transient_api_error(exc: Exception) -> bool:
             "504 gateway",
             "overloaded",
             "temporarily unavailable",
+            "peer closed",
+            "incomplete chunked read",
+            "connection reset",
+            "unexpected eof",
+            "eof occurred",
+            "broken pipe",
+            "stream closed",
+            "remoteprotocolerror",
+            "server disconnected",
+            "read timed out",
         )
     )
 

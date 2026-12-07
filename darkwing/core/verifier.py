@@ -378,9 +378,28 @@ def classify_command(cmd: str) -> dict[str, Any]:
     return {"verification": verification, "deliverables": sorted(labels)}
 
 
+_TRIVIAL_SMOKE_RE = re.compile(
+    r"^\s*(?:"
+    r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?\s+(?:-[A-Za-z]+\s+)*-m\s+py_compile\b"
+    r"|python(?:\d+(?:\.\d+)*)?(?:\.exe)?\s+-c\s+[\"']\s*import\s+[\w.,\s]+[\"']\s*$"
+    r"|(?:ls|dir|cat|type|head|tail|pwd|echo|stat|wc|file|which|where)\b"
+    r"|git\s+(?:status|diff|log|show)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_trivial_smoke_command(cmd: str) -> bool:
+    """True for syntax-only / import-only / file-listing commands that do not prove runtime behavior."""
+    s = (cmd or "").strip()
+    if not s:
+        return True
+    return bool(_TRIVIAL_SMOKE_RE.match(s))
+
+
 @dataclass
 class TurnEvidenceTracker:
-    """Tracks objective ground-truth edits, diagnostics, test runs, and failure loops in a turn."""
+    """Tracks objective ground-truth edits, diagnostics, test runs, browser inspections, and failure loops."""
 
     cwd: str
     user_prompt: str
@@ -391,8 +410,11 @@ class TurnEvidenceTracker:
     unresolved_diagnostics: dict[str, list[str]] = field(default_factory=dict)
     verified_after_last_edit: bool = True
     test_suite_verified_after_last_edit: bool = False
+    behavioral_verified_after_last_edit: bool = False
     last_failed_cmd: str = ""
     terminal_runs: list[dict[str, Any]] = field(default_factory=list)
+    browser_observations: list[dict[str, Any]] = field(default_factory=list)
+    write_receipts: list[dict[str, Any]] = field(default_factory=list)
     prompt_file_deliverables: list[str] = field(default_factory=list)
     prompt_cmd_deliverables: list[str] = field(default_factory=list)
     completed_cmd_deliverables: set[str] = field(default_factory=set)
@@ -410,10 +432,23 @@ class TurnEvidenceTracker:
         self.prompt_file_deliverables = files
         self.prompt_cmd_deliverables = cmds
 
+    def evidence_summary(self) -> str:
+        """Truthful one-line summary distinguishing browser inspections from executed test/shell commands."""
+        has_browser = bool(self.browser_observations)
+        has_cmds = bool(self.terminal_runs)
+        if has_browser and not has_cmds:
+            return "browser inspected; no test command ran"
+        if has_browser and has_cmds:
+            return f"browser inspected; {len(self.terminal_runs)} command(s) ran"
+        if has_cmds:
+            return f"{len(self.terminal_runs)} command(s) ran"
+        return "no verification command or browser inspection ran"
+
     def _record_command(
         self, cmd: str, rc: int, tail: str, *, current: bool = True, checks: Optional[dict[str, Any]] = None,
+        kind: str = "shell",
     ) -> None:
-        self.terminal_runs.append({"command": cmd[:120], "exit_code": rc, "tail": tail})
+        self.terminal_runs.append({"kind": kind, "command": cmd[:120], "exit_code": rc, "tail": tail})
         self.last_failed_cmd = f"`{cmd[:60]}` (exit={rc})" if rc else ""
         if not current:
             return
@@ -429,6 +464,14 @@ class TurnEvidenceTracker:
             self.verified_after_last_edit = rc == 0
             if _TEST_SUITE_CMD_RE.search(cmd):
                 self.test_suite_verified_after_last_edit = rc == 0
+                if rc == 0:
+                    self.behavioral_verified_after_last_edit = True
+            elif rc == 0 and not _is_trivial_smoke_command(cmd):
+                self.behavioral_verified_after_last_edit = True
+        elif rc == 0 and not _is_trivial_smoke_command(cmd):
+            # Custom runtime binaries / test harnesses (e.g. `./run_check`, `make test`) in testless repos
+            if any(tok in cmd.lower() for tok in ("assert", "test", "verify", "check", "bench", "pytest", "unittest")):
+                self.behavioral_verified_after_last_edit = True
 
     def record_tool_result(self, tool_name: str, args: dict[str, Any], result_str: str) -> Optional[str]:
         """Update evidence state and return an optional semantic loop-breaker warning."""
@@ -471,7 +514,15 @@ class TurnEvidenceTracker:
                         self.edited_code_files.append(rel)
                     self.verified_after_last_edit = False
                     self.test_suite_verified_after_last_edit = False
+                    self.behavioral_verified_after_last_edit = False
                     self.completed_cmd_deliverables.clear()
+
+            if isinstance(data.get("write_receipt"), dict):
+                self.write_receipts.append({
+                    "kind": "write_receipt",
+                    "path": _rel_display(str(data.get("path") or ""), self.cwd),
+                    **data["write_receipt"],
+                })
 
                 diags = data.get("diagnostics")
                 if isinstance(diags, list) and diags:
@@ -554,18 +605,31 @@ class TurnEvidenceTracker:
                 if _is_code_path(rel_s) and not _is_test_path(rel_s) and rel_s not in self.edited_code_files:
                     self.edited_code_files.append(rel_s)
                 self.unresolved_diagnostics.pop(rel_s, None)
+            verify_cmd = str(args.get("verify_command") or "").strip()
             self.verified_after_last_edit = True
-            self.test_suite_verified_after_last_edit = bool(
-                _TEST_SUITE_CMD_RE.search(str(args.get("verify_command") or ""))
-            )
-        elif tool_name == "web_inspect" and data.get("ok") is True:
-            if not data.get("console_errors") and not data.get("failed_requests"):
-                self.verified_after_last_edit = True
+            self.behavioral_verified_after_last_edit = True
+            self.test_suite_verified_after_last_edit = bool(_TEST_SUITE_CMD_RE.search(verify_cmd))
             self.last_failed_cmd = ""
-            self.terminal_runs.append({
-                "command": f"speculate({args.get('verify_command', '')})",
-                "exit_code": 0,
-                "tail": str(data.get("verify_tail") or "")[-300:],
+            if verify_cmd:
+                self.terminal_runs.append({
+                    "kind": "speculate_verify",
+                    "command": verify_cmd[:120],
+                    "exit_code": 0,
+                    "tail": str(data.get("verify_tail") or "")[-300:],
+                })
+        elif tool_name == "web_inspect" and data.get("ok") is True:
+            console_errs = list(data.get("console_errors") or [])
+            failed_reqs = list(data.get("failed_requests") or [])
+            clean = not console_errs and not failed_reqs
+            if clean:
+                self.verified_after_last_edit = True
+            self.browser_observations.append({
+                "kind": "browser_inspection",
+                "target": str(args.get("target") or data.get("url") or ""),
+                "console_errors": len(console_errs),
+                "failed_requests": len(failed_reqs),
+                "clean": clean,
+                "screenshots": len(data.get("screenshots") or []),
             })
 
         elif tool_name == "terminal":
@@ -674,10 +738,10 @@ def check_pre_finish_gate(tracker: TurnEvidenceTracker) -> Optional[str]:
         files_s = ", ".join(tracker.unresolved_diagnostics.keys())
         reasons.append(f"Unresolved static diagnostics remain in: {files_s}. Fix them before finishing.")
 
-    if tracker.edited_code_files and not tracker.verified_after_last_edit:
+    if tracker.edited_code_files:
         related_tests = find_tests_for_modified_files(tracker.cwd, tracker.edited_code_files)
         has_tests_dir = (Path(tracker.cwd) / "tests").is_dir() or bool(related_tests)
-        if has_tests_dir:
+        if has_tests_dir and not tracker.verified_after_last_edit:
             if related_tests:
                 reasons.append(
                     f"You edited {', '.join(tracker.edited_code_files)} after your last test run. "
@@ -688,6 +752,17 @@ def check_pre_finish_gate(tracker: TurnEvidenceTracker) -> Optional[str]:
                     f"You edited {', '.join(tracker.edited_code_files)} after your last test run. "
                     "Run the relevant verification command (`pytest -q`) before claiming done."
                 )
+        elif (
+            not has_tests_dir
+            and not tracker.behavioral_verified_after_last_edit
+            and not tracker.browser_observations
+        ):
+            reasons.append(
+                f"You edited {', '.join(tracker.edited_code_files)} in a workspace with no visible test suite "
+                "and have not run a behavioral verification probe after your latest edit (syntax/import smoke checks "
+                "do not prove correctness). Run a targeted multi-assertion runtime test exercising the exact "
+                "requirements and edge cases from the prompt before finishing."
+            )
 
     if tracker.modified_test_files and not _TEST_INTENT_RE.search(tracker.user_prompt):
         reasons.append(
@@ -949,12 +1024,27 @@ def run_fresh_verifier(
             evidence_lines.append(f"## Test Files Modified\n{', '.join(tracker.modified_test_files)}")
         if tracker.unresolved_diagnostics:
             evidence_lines.append(f"## Unresolved Static Diagnostics\n{json.dumps(tracker.unresolved_diagnostics)}")
+        if tracker.write_receipts:
+            wr_txt = "\n".join(
+                f"- `{w['path']}` sha256={str(w.get('sha256') or '')[:12]} saved={w.get('saved')}"
+                for w in tracker.write_receipts[-5:]
+            )
+            evidence_lines.append(f"## Observed Write Receipts\n{wr_txt}")
+        if tracker.browser_observations:
+            bo_txt = "\n".join(
+                f"- target=`{b['target']}` clean={b['clean']} console_errors={b['console_errors']} "
+                f"failed_requests={b['failed_requests']} screenshots={b['screenshots']}"
+                for b in tracker.browser_observations[-5:]
+            )
+            evidence_lines.append(f"## Observed Browser Inspections\n{bo_txt}")
         if tracker.terminal_runs:
             runs_txt = "\n".join(
-                f"- `{r['command']}` -> exit={r['exit_code']}\n  {r['tail']}"
+                f"- [{r.get('kind', 'shell')}] `{r['command']}` -> exit={r['exit_code']}\n  {r['tail']}"
                 for r in tracker.terminal_runs[-5:]
             )
             evidence_lines.append(f"## Observed Verification Commands\n{runs_txt}")
+        elif tracker.browser_observations:
+            evidence_lines.append("## Observed Verification Commands\n(none — browser inspected; no test command ran)")
         else:
             evidence_lines.append("## Observed Verification Commands\n(none executed)")
 
@@ -1002,11 +1092,20 @@ def run_fresh_verifier(
     # Severity safeguard: if the model mistakenly said FAIL with ONLY [NIT] findings and zero [CRITICAL]/[BUG], downgrade to PASS!
     if verdict == "FAIL" and "[NIT]" in raw.upper() and "[CRITICAL]" not in raw.upper() and "[BUG]" not in raw.upper():
         verdict = "PASS"
+    evidence_summary = tracker.evidence_summary() if tracker is not None else "no tracker attached"
+    if (
+        tracker is not None
+        and tracker.browser_observations
+        and not tracker.terminal_runs
+        and "browser inspected; no test command ran" not in raw.lower()
+    ):
+        raw = f"{raw}\n\nEVIDENCE: browser inspected; no test command ran".strip()
     return {
         "verdict": verdict,
         "passed": verdict == "PASS",
         "rubric_source": rubric_source,
         "matched_checks": [c.id for c in matched_checks],
+        "evidence_summary": evidence_summary,
         "elapsed_s": round(time.monotonic() - t0, 2),
         "report": raw,
     }

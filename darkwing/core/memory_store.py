@@ -225,6 +225,13 @@ class MemoryStore:
             return {"user": list(self._user_entries)}
         return {"memory": list(self._memory_entries), "user": list(self._user_entries)}
 
+    def archived_count(self) -> int:
+        """Count archived entries persisted on disk in MEMORY_ARCHIVE.md / USER_ARCHIVE.md."""
+        total = 0
+        for name in ("MEMORY_ARCHIVE.md", "USER_ARCHIVE.md"):
+            total += len(self._read_entries(self.dir / name))
+        return total
+
     def format_current_block(self) -> str:
         sections: list[str] = []
         if self._user_entries:

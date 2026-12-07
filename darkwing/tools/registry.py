@@ -285,11 +285,23 @@ ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     ),
     "view_image": _tool_def(
         "view_image",
-        "Visually inspect a local image (.png, .jpg, .webp, .gif, .bmp) or rendered page of a local PDF (.pdf) in the workspace.",
+        "Inspect a local image (.png, .jpg, .webp, .gif, .bmp), rendered PDF page, or video (.mp4, .mkv, .avi, .mov, .webm). "
+        "Attaches visually when vision is enabled; on text-only models automatically runs Code-as-Eyes OCR, grid detection, "
+        "Unicode Braille plates, ROI crop=[x,y,w,h], or video L1 keyframe extraction.",
         {
-            "path": {"type": "string", "description": "Path to a local image or PDF file (relative to cwd or absolute)."},
-            "page": {"type": "integer", "description": "1-indexed PDF page number to render (default 1; ignored for images)."},
+            "path": {"type": "string", "description": "Path to a local image, PDF, or video file (relative to cwd or absolute)."},
+            "page": {"type": "integer", "description": "1-indexed PDF page number to render (default 1; ignored for images/videos)."},
             "dpi": {"type": "integer", "description": "Render DPI for PDF pages (default 150, range 72-220)."},
+            "crop": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "Optional pixel ROI [x, y, width, height] to zoom into a specific image region.",
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["auto", "ocr", "braille", "video"],
+                "description": "Optional explicit inspection mode (default 'auto').",
+            },
         },
         required=["path"],
     ),
@@ -359,6 +371,7 @@ class ToolRegistry:
         self.deferred_names = set(DEFAULT_DEFERRED if deferred_names is None else deferred_names)
         self.active_user_prompt: str = ""
         self.force_local_only: bool = False
+        self.supports_vision: bool = True
         self.todo_tracker = TodoTracker()
         self.code_kernel = CodeModeKernel(
             cwd=cwd,
@@ -659,6 +672,9 @@ class ToolRegistry:
                 cwd=self.cwd,
                 page=self._safe_int(args.get("page"), 1, minimum=1),
                 dpi=self._safe_int(args.get("dpi"), 150, minimum=72),
+                supports_vision=self.supports_vision,
+                crop=args.get("crop"),
+                mode=str(args.get("mode") or "auto"),
             )
 
         if name == "save_skill":

@@ -711,8 +711,13 @@ async function modelAction(backend, act) {
   refreshStatus();
 }
 async function undoTurn() {
-  const r = await (await fetch('/api/undo', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({turns:1}) })).json();
-  appendMsg('assistant', `Undo: reverted ${r.turns_reverted} turn(s), restored=${r.restored_files.length}, removed=${r.removed_files.length}`);
+  const resp = await fetch('/api/undo', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({turns:1}) });
+  const r = await resp.json();
+  const errs = r.errors || [];
+  const conflicts = r.conflicts || [];
+  const prefix = r.success ? 'Undo' : (r.partial ? 'Undo (partial)' : 'Undo blocked');
+  const detail = errs.length ? `\n${errs.join('\n')}` : '';
+  appendMsg('assistant', `${prefix}: reverted ${r.turns_reverted} turn(s), restored=${(r.restored_files || []).length}, removed=${(r.removed_files || []).length}, conflicts=${conflicts.length}${detail}`);
 }
 async function compressCtx() {
   const r = await (await fetch('/api/compress', { method:'POST' })).json();
@@ -740,13 +745,23 @@ async function newSession() {
 }
 async function resumeSession(sid) {
   setMenu(false);
-  const r = await (await fetch('/api/resume', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({session_id:sid}) })).json();
-  document.getElementById('chat').innerHTML = '';
-  for (const m of (r.messages || [])) {
-    if (m.role === 'user' || m.role === 'assistant') {
-      const t = typeof m.content === 'string' ? m.content : (m.content || []).map(x => x.text || '[image]').join(' ');
-      if (t) appendMsg(m.role, t);
+  try {
+    const resp = await fetch('/api/resume', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({session_id:sid}) });
+    const r = await resp.json();
+    if (!resp.ok || r.error) {
+      appendMsg('assistant', `Resume failed: ${r.detail || r.error || ('HTTP ' + resp.status)}`);
+      return;
     }
+    document.getElementById('chat').innerHTML = '';
+    for (const m of (r.messages || [])) {
+      if (m.role === 'user' || m.role === 'assistant') {
+        const t = typeof m.content === 'string' ? m.content : (m.content || []).map(x => x.text || '[image]').join(' ');
+        if (t) appendMsg(m.role, t);
+      }
+    }
+    refreshStatus();
+  } catch (err) {
+    appendMsg('assistant', `Resume failed: ${err && err.message ? err.message : String(err)}`);
   }
 }
 async function refreshStatus() {
