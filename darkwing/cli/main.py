@@ -1118,14 +1118,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _run_review_cli(raw_argv[1:])
 
     parser = argparse.ArgumentParser(prog="darkwing", description="Darkwing: Universal Local-First & Cloud-Harmonized AI Coding Agent Harness")
-    parser.add_argument("-q", "--query", help="Run a single prompt non-interactively and exit")
+    parser.add_argument("-q", "--query", "-p", "--prompt", dest="query", help="Run a single prompt non-interactively and exit (pass '-' to read from stdin)")
     parser.add_argument("--image", action="append", default=[], help="Attach local image path(s) for native vision")
     parser.add_argument("--cwd", default=os.getcwd(), help="Working directory")
     parser.add_argument("--profile", default=None, help="Use a saved model profile from ~/.darkwing/config.yaml")
-    parser.add_argument("--provider", default=None, help="Provider ID (ollama, lmstudio, llamacpp, strata, anthropic, openai, openrouter, deepseek, groq, xai, gemini)")
-    parser.add_argument("--model", default=None, help="Override model name")
-    parser.add_argument("--base-url", default=None, help="Override OpenAI/Anthropic-compatible base URL")
-    parser.add_argument("--api-key", default=None, help="Override API key (prefer env vars like ANTHROPIC_API_KEY / OPENAI_API_KEY)")
+    parser.add_argument("--provider", default=None, help="Provider ID (ollama, lmstudio, llamacpp, strata, anthropic, openai, openrouter, deepseek, groq, xai, gemini, custom-openai)")
+    parser.add_argument("--model", default=None, help="Override model name (fallback: DARKWING_MODEL)")
+    parser.add_argument("--base-url", default=None, help="Override OpenAI/Anthropic-compatible base URL (fallback: DARKWING_BASE_URL / OPENAI_BASE_URL)")
+    parser.add_argument("--api-key", default=None, help="Override API key (fallback: DARKWING_API_KEY / OPENAI_API_KEY)")
+    parser.add_argument("--reasoning-effort", default=None, help="Override reasoning effort: auto | off | low | medium | high | xhigh | max")
+    parser.add_argument("--context-window", type=int, default=None, help="Override model context window in tokens")
+    parser.add_argument("--max-output-tokens", type=int, default=None, help="Override max output tokens per call (0 = omit max_tokens for strict-window servers)")
+    parser.add_argument("--supports-vision", default=None, choices=["true", "false", "1", "0"], help="Explicitly declare whether the target model accepts image inputs")
+    parser.add_argument("--trajectory-out", default=None, help="Optional JSON file path to save the full headless session transcript and stats")
     parser.add_argument("--setup", action="store_true", help="Launch interactive model discovery & provider setup wizard")
     parser.add_argument("--engine", default=None, help="Auto-start local RTX 3090 engine: qwen4 | qwen | flash")
     parser.add_argument("--max-iterations", type=int, default=None, help="Max tool iterations per turn (0 = unlimited, default)")
@@ -1204,6 +1209,41 @@ def main(argv: Optional[list[str]] = None) -> int:
             args.base_url = spec.default_base_url
         if not args.model and spec.suggested_models:
             args.model = spec.suggested_models[0]
+
+    # Headless / Harbor metering-proxy env fallbacks (when explicit flags/engine/profile were not passed)
+    if not args.base_url and not requested_engine and not args.profile:
+        env_url = (os.environ.get("DARKWING_BASE_URL") or (os.environ.get("OPENAI_BASE_URL") if args.query else "") or "").strip()
+        if env_url:
+            args.base_url = env_url
+    if not args.api_key and not requested_engine and not args.profile:
+        env_key = (os.environ.get("DARKWING_API_KEY") or (os.environ.get("OPENAI_API_KEY") if args.query else "") or "").strip()
+        if env_key:
+            args.api_key = env_key
+    if not args.model and not requested_engine and not args.profile:
+        env_model = (os.environ.get("DARKWING_MODEL") or "").strip()
+        if env_model:
+            args.model = env_model
+
+    # Explicit model-limit & reasoning overrides (Harness Leaderboard / Harbor metering parity)
+    if (
+        args.reasoning_effort is not None
+        or args.context_window is not None
+        or args.max_output_tokens is not None
+        or args.supports_vision is not None
+    ):
+        cfg = dict(cfg)
+        m_cfg = dict(cfg.get("model") or {})
+        if args.reasoning_effort is not None:
+            norm_eff = normalize_thinking_effort(args.reasoning_effort)
+            m_cfg["thinking_effort"] = norm_eff
+            m_cfg["enable_thinking"] = norm_eff in ("low", "medium", "high", "xhigh")
+        if args.context_window is not None and args.context_window > 0:
+            m_cfg["context_length"] = int(args.context_window)
+        if args.max_output_tokens is not None and args.max_output_tokens >= 0:
+            m_cfg["max_output_tokens"] = int(args.max_output_tokens)
+        if args.supports_vision is not None:
+            m_cfg["supports_vision"] = args.supports_vision in ("true", "1")
+        cfg["model"] = m_cfg
     qwen = QwenControl()
     qwen4 = Qwen4Control()
     strata = StrataControl()
@@ -1261,12 +1301,43 @@ def _run_cli_session(
             agent_kw["api_key"] = args.api_key
         agent = DarkwingAgent(**agent_kw)
         try:
-            prompt = args.query
+            prompt = sys.stdin.read() if args.query == "-" else args.query
             if "@" in prompt:
                 prompt, _ = expand_at_mentions(prompt, agent.cwd)
             if args.sharpen:
                 prompt = sharpen_prompt(prompt, cwd=agent.cwd, force=True)
             res = agent.run(prompt, image_paths=args.image or None)
+            traj_out = getattr(args, "trajectory_out", None)
+            if traj_out:
+                import json as _json
+                tp = Path(traj_out).expanduser()
+                tp.parent.mkdir(parents=True, exist_ok=True)
+                tp.write_text(
+                    _json.dumps(
+                        {
+                            "session_id": res.get("session_id"),
+                            "model": agent.settings.model,
+                            "provider": agent.settings.provider,
+                            "thinking_effort": agent.settings.thinking_effort,
+                            "context_length": agent.settings.context_length,
+                            "max_output_tokens": agent.settings.max_output_tokens,
+                            "supports_vision": agent.settings.supports_vision,
+                            "elapsed_s": res.get("elapsed_s"),
+                            "api_calls": res.get("api_calls"),
+                            "prompt_tokens": res.get("prompt_tokens"),
+                            "completion_tokens": res.get("completion_tokens"),
+                            "cached_tokens": res.get("cached_tokens"),
+                            "tools_used": res.get("tools_used"),
+                            "effort_route": res.get("effort_route"),
+                            "error": res.get("error"),
+                            "final_response": res.get("final_response"),
+                            "messages": res.get("messages"),
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
             print(res.get("final_response") or "")
             return 1 if (res.get("error") or res.get("cancelled") or res.get("max_iterations_reached")) else 0
         finally:

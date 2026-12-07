@@ -199,12 +199,12 @@ def harmonize_openai_kwargs(kwargs: dict[str, Any], spec: ProviderSpec) -> dict[
             elif thinking_enabled is False:
                 out["reasoning_effort"] = "low"
 
-    # Gemini OpenAI-compat reasoning_effort support
-    if spec.id == "gemini" and spec.supports_reasoning_effort and "reasoning_effort" not in out:
+    # Gemini & Custom OpenAI-compat (Harbor / vLLM / SGLang / proxy) reasoning_effort support
+    if spec.id in ("gemini", "custom-openai") and spec.supports_reasoning_effort and "reasoning_effort" not in out:
         if thinking_effort in ("low", "medium", "high"):
             out["reasoning_effort"] = thinking_effort
         elif thinking_effort == "xhigh":
-            out["reasoning_effort"] = "high"
+            out["reasoning_effort"] = "max" if spec.id == "custom-openai" else "high"
 
     # Remove empty tools list on providers that reject `tools=[]`
     if not out.get("tools"):
@@ -224,9 +224,13 @@ class _HarmonizedOpenAICompletions:
         try:
             resp = self._sdk.chat.completions.create(**clean)
         except BadRequestError as exc:
-            # Graceful retry if a strict OpenAI-compat server rejects `stream_options`
-            if "stream_options" in clean and "stream_options" in str(exc).lower():
+            err_l = str(exc).lower()
+            # Graceful retry if a strict OpenAI-compat server rejects `stream_options` or `reasoning_effort`
+            if "stream_options" in clean and "stream_options" in err_l:
                 clean.pop("stream_options", None)
+                resp = self._sdk.chat.completions.create(**clean)
+            elif "reasoning_effort" in clean and "reasoning_effort" in err_l:
+                clean.pop("reasoning_effort", None)
                 resp = self._sdk.chat.completions.create(**clean)
             else:
                 raise

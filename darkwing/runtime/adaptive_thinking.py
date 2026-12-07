@@ -176,6 +176,8 @@ def normalize_thinking_effort(raw: str | None, *, base_enabled: bool = False) ->
         return "off"
     if val in ("max",):
         return "xhigh"
+    if val == "medium":
+        return "medium"
     if val in THINKING_EFFORT_LEVELS:
         if val == "auto" and base_enabled:
             return "high"
@@ -240,6 +242,8 @@ def decide_thinking(
         return ThinkingDecision(False, "explicit_off", thinking_budget=None, reasoning_effort="off")
     if mode == "low":
         return ThinkingDecision(True, "explicit_low", thinking_budget=None if qwen4 else 1024, reasoning_effort="low")
+    if mode == "medium":
+        return ThinkingDecision(True, "explicit_medium", thinking_budget=None if qwen4 else 1536, reasoning_effort="low" if qwen4 else "medium")
     if mode == "high":
         return ThinkingDecision(True, "explicit_high", thinking_budget=None if qwen4 else 2048, reasoning_effort="high")
     if mode == "xhigh":

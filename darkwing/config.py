@@ -205,7 +205,7 @@ class AgentSettings:
             api_key_env=str(m.get("api_key_env") or ""),
             profile=str(m.get("profile") or c.get("active_profile") or ""),
             context_length=int(m.get("context_length") or 131072),
-            max_output_tokens=int(m.get("max_output_tokens") or 12288),
+            max_output_tokens=int(m["max_output_tokens"]) if m.get("max_output_tokens") is not None else 12288,
             supports_vision=bool(m.get("supports_vision", True)),
             enable_thinking=bool(m.get("enable_thinking", False)),
             thinking_effort=str(m.get("thinking_effort") or ("high" if m.get("enable_thinking") else "auto")),

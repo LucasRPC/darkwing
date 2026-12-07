@@ -257,3 +257,79 @@ def test_terminal_detached_child_pipe_cutoff_fast_and_preserves_stdout(tmp_path:
                 psutil.Process(pid).kill()
             except Exception:
                 pass
+
+
+def test_headless_cli_harbor_metering_proxy_contract(tmp_path: Path, monkeypatch) -> None:
+    """Verify Darkwing CLI matches Harness Leaderboard / Harbor metering-proxy requirements end-to-end."""
+    import http.server
+    import threading
+
+    from darkwing.cli.main import main as cli_main
+
+    captured_bodies: list[dict] = []
+
+    class _MockMeterHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
+            captured_bodies.append(body)
+            reply = {
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "HARBOR_OK"},
+                }],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 10},
+            }
+            raw = json.dumps(reply).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockMeterHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    traj_file = tmp_path / "traj.json"
+    monkeypatch.setenv("DARKWING_HOME", str(tmp_path / "dw_home"))
+    try:
+        rc = cli_main([
+            "-p", "Say ok",
+            "--cwd", str(tmp_path),
+            "--provider", "custom-openai",
+            "--base-url", f"http://127.0.0.1:{port}/v1",
+            "--api-key", "hlb-sandbox-test",
+            "--model", "deepseek-ai/DeepSeek-V4.1-Flash",
+            "--reasoning-effort", "high",
+            "--context-window", "262144",
+            "--max-output-tokens", "0",
+            "--supports-vision", "false",
+            "--max-iterations", "0",
+            "--no-stream",
+            "--trajectory-out", str(traj_file),
+        ])
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert rc == 0
+    assert len(captured_bodies) == 1
+    sent = captured_bodies[0]
+    assert sent["model"] == "deepseek-ai/DeepSeek-V4.1-Flash"
+    assert sent.get("reasoning_effort") == "high"
+    assert "max_tokens" not in sent
+    assert "chat_template_kwargs" not in sent
+    assert "dry_multiplier" not in sent
+
+    traj = json.loads(traj_file.read_text(encoding="utf-8"))
+    assert traj["final_response"] == "HARBOR_OK"
+    assert traj["context_length"] == 262144
+    assert traj["max_output_tokens"] == 0
+    assert traj["supports_vision"] is False

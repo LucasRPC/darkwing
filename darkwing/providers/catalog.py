@@ -340,7 +340,8 @@ PROVIDER_CATALOG: dict[str, ProviderSpec] = {
         supports_vision=True,
         supports_presence_penalty=True,
         supports_stream_options=True,
-        note="Connect to any local, LAN, or hosted OpenAI-compatible /v1 endpoint.",
+        supports_reasoning_effort=True,
+        note="Connect to any local, LAN, Harbor metering proxy, or hosted OpenAI-compatible /v1 endpoint.",
     ),
     "custom-anthropic": ProviderSpec(
         id="custom-anthropic",

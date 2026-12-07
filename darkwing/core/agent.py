@@ -790,23 +790,31 @@ class DarkwingAgent:
         effort_sink: Optional[list[str]] = None,
         recovery_effort_override: Optional[str] = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
+        _non_llama_providers = frozenset({
+            "custom", "custom-openai", "custom-anthropic",
+            "openai", "anthropic", "openrouter", "deepseek", "gemini", "xai", "groq", "codex",
+        })
+        prov_id = str(self.settings.provider or "").strip().lower()
         is_local_llama = (
-            parse_loopback_base(self.settings.base_url) is not None
+            prov_id not in _non_llama_providers
+            and parse_loopback_base(self.settings.base_url) is not None
             and is_llamacpp_model(self.settings.model)
         )
         is_qwen4 = is_qwen4_model(self.settings.model)
-        effective_max_tokens = (
+        raw_max_out = self.settings.max_output_tokens
+        effective_max_tokens: Optional[int] = (
             int(max_tokens_override)
             if (max_tokens_override is not None and int(max_tokens_override) > 0)
-            else int(self.settings.max_output_tokens or 4096)
+            else (int(raw_max_out) if (raw_max_out is not None and int(raw_max_out) > 0) else None)
         )
         api_kwargs: dict[str, Any] = {
             "model": self.settings.model,
             "messages": full_messages,
             "tools": canonicalize_tools(tools),
             "tool_choice": "auto",
-            "max_tokens": effective_max_tokens,
         }
+        if effective_max_tokens is not None:
+            api_kwargs["max_tokens"] = effective_max_tokens
         if is_local_llama and not is_qwen4:
             # Balanced Qwen 3.8 anti-repetition sampling (llama.cpp); Qwen4 uses official model-card settings below.
             api_kwargs["temperature"] = 0.6
@@ -824,7 +832,7 @@ class DarkwingAgent:
         thinking_decision = apply_adaptive_thinking_kwargs(
             api_kwargs,
             full_messages,
-            base_url=self.settings.base_url,
+            base_url=self.settings.base_url if is_local_llama else "https://openai-compat.proxy/v1",
             iteration=iteration,
             base_enabled=self.settings.enable_thinking,
             effort_mode=self.settings.thinking_effort,
@@ -897,7 +905,8 @@ class DarkwingAgent:
                     "Run `/setup` or `/models` to select a running local server (Ollama, LM Studio, llama.cpp, Strata, or `/qwen load`) "
                     "or connect Claude / GPT / Codex, and retry."
                 )
-            wait_for_slot_idle(active_base_url, api_key=self.settings.api_key, timeout=8.0)
+            if is_local_llama:
+                wait_for_slot_idle(active_base_url, api_key=self.settings.api_key, timeout=8.0)
 
         stream_mode = self.on_token is not None or self.on_reasoning is not None
         if stream_mode:
