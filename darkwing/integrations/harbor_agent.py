@@ -247,7 +247,7 @@ class DarkwingHarborAgent(BaseInstalledAgent):
             + "fi; "
             + f'if [ ! -x "{DARKWING_VENV_DIR}/bin/python" ]; then '
             + f'uv venv --python 3.12 "{DARKWING_VENV_DIR}"; fi; '
-            + f'uv pip install --python "{DARKWING_VENV_DIR}/bin/python" --no-cache --reinstall {q_spec}; '
+            + f'uv pip install --python "{DARKWING_VENV_DIR}/bin/python" --no-cache --reinstall pillow {q_spec}; '
             + f'printf %s {q_spec} > "{marker}"; '
             + f'"{DARKWING_VENV_DIR}/bin/darkwing" --help >/dev/null'
         )

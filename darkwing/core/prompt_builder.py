@@ -94,7 +94,19 @@ def build_ambient_repo_map(cwd: str, *, max_files: int = 40, max_scan: int = 120
         body = "\n".join(shown)
         if extra > 0:
             body += f"\n... (+{extra} more files)"
-        return f"\n\n<workspace_files count=\"{len(files)}\">\n{body}\n</workspace_files>"
+        media = [
+            f for f in files
+            if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".mp4", ".mkv", ".avi", ".mov", ".webm"))
+        ]
+        media_hint = ""
+        if media:
+            media_hint = (
+                "\n[media_files_detected: "
+                + ", ".join(media[:6])
+                + " — call tool_call('view_image', {'path': ...}) for deterministic OCR, grid detection, "
+                "Unicode Braille plates, crop=[x,y,w,h], or video L1 keyframe extraction.]"
+            )
+        return f"\n\n<workspace_files count=\"{len(files)}\">\n{body}\n</workspace_files>{media_hint}"
     except OSError:
         return ""
 
