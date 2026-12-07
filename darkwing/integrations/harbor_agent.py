@@ -224,16 +224,14 @@ class DarkwingHarborAgent(BaseInstalledAgent):
             "set -euo pipefail; "
             f'if [ -x "{DARKWING_VENV_DIR}/bin/darkwing" ] || command -v darkwing >/dev/null 2>&1; then '
             'echo "darkwing: already installed"; exit 0; fi; '
-            "if command -v uv >/dev/null 2>&1; then "
-            f'uv venv --python 3.12 "{DARKWING_VENV_DIR}" || uv venv "{DARKWING_VENV_DIR}"; '
+            'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"; '
+            "if ! command -v uv >/dev/null 2>&1; then "
+            "curl -LsSf https://astral.sh/uv/install.sh | sh; "
+            'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; '
+            "fi; "
+            f'uv venv --python 3.12 "{DARKWING_VENV_DIR}"; '
             f'uv pip install --python "{DARKWING_VENV_DIR}/bin/python" --no-cache {q_spec}; '
-            f'elif python3 -m venv "{DARKWING_VENV_DIR}" 2>/dev/null; then '
-            f'"{DARKWING_VENV_DIR}/bin/pip" install --no-cache-dir --quiet {q_spec}; '
-            "else "
-            f'rm -rf "{DARKWING_VENV_DIR}"; '
-            f'python3 -m pip install --no-cache-dir --quiet --break-system-packages {q_spec} '
-            f'|| python3 -m pip install --no-cache-dir --quiet {q_spec}; '
-            "fi"
+            f'"{DARKWING_VENV_DIR}/bin/darkwing" --help >/dev/null'
         )
 
     def build_run_command(self, instruction: str, logs_dir: str = "/logs/agent") -> tuple[str, dict[str, str]]:
@@ -278,7 +276,7 @@ class DarkwingHarborAgent(BaseInstalledAgent):
         return command, env
 
     async def install(self, environment: BaseEnvironment) -> None:
-        await self.ensure_system_dependencies(environment, ("git",))
+        await self.ensure_system_dependencies(environment, ("curl", "git", "ca-certificates"))
         await self.exec_as_agent(environment, command=self.build_install_command())
 
     @with_prompt_template
