@@ -185,6 +185,26 @@ def _default_elastic_detach_s() -> float:
         return 25.0
 
 
+_PERSISTENT_SERVICE_RE = None
+
+
+def _is_persistent_service_command(cmd: str) -> bool:
+    """True for explicit server/daemon commands meant to keep serving after Darkwing exits."""
+    global _PERSISTENT_SERVICE_RE
+    if _PERSISTENT_SERVICE_RE is None:
+        import re as _re
+
+        _PERSISTENT_SERVICE_RE = _re.compile(
+            r"(?:^|[\s;&|\"'/\\])(?:"
+            r"nginx|apache2|httpd|caddy|fcgiwrap|gunicorn|uvicorn|supervisord|redis-server|mongod|postgres|sshd"
+            r"|nohup|setsid"
+            r"|flask\s+run|service\s+\S+\s+start|systemctl\s+start"
+            r")\b|\s-m\s+http\.server\b",
+            _re.IGNORECASE,
+        )
+    return bool(_PERSISTENT_SERVICE_RE.search(cmd or ""))
+
+
 @dataclass
 class BackgroundJob:
     job_id: str
@@ -195,6 +215,7 @@ class BackgroundJob:
     session_id: str = ""
     notification: Optional[dict[str, Any]] = None
     notify: bool = True
+    persist_on_exit: bool = False
     output_chunks: list[str] = field(default_factory=list)
     done: bool = False
     exit_code: Optional[int] = None
@@ -351,29 +372,52 @@ class TerminalManager:
         env = self._build_env()
 
         if background:
-            proc = subprocess.Popen(
-                popen_arg,
-                cwd=run_cwd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                bufsize=0,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+            persist = (not notify) or _is_persistent_service_command(cmd)
+            eff_notify = False if _is_persistent_service_command(cmd) else bool(notify)
+            popen_kw: dict[str, Any] = {
+                "cwd": run_cwd,
+                "env": env,
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "bufsize": 0,
+                "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            }
+            if os.name != "nt" and persist:
+                popen_kw["start_new_session"] = True
+            proc = subprocess.Popen(popen_arg, **popen_kw)
             jid = f"bg_{uuid.uuid4().hex[:8]}"
-            job = BackgroundJob(job_id=jid, command=cmd, cwd=run_cwd, proc=proc, started_at=time.time(),
-                                session_id=owner, notify=bool(notify))
+            job = BackgroundJob(
+                job_id=jid,
+                command=cmd,
+                cwd=run_cwd,
+                proc=proc,
+                started_at=time.time(),
+                session_id=owner,
+                notify=eff_notify,
+                persist_on_exit=persist,
+            )
             with self._lock:
                 self._jobs[jid] = job
             threading.Thread(target=self._watch_job, args=(job, store), daemon=True).start()
             note = (
-                "Background job started with automatic reactive completion notification. "
-                "Do independent work or end your turn without polling — you will be woken automatically when it finishes."
-                if notify
-                else "Background job started."
+                "Persistent background service started (will stay running after Darkwing exits; stop explicitly via process_manage if needed)."
+                if persist
+                else (
+                    "Background job started with automatic reactive completion notification. "
+                    "Do independent work or end your turn without polling — you will be woken automatically when it finishes."
+                    if eff_notify
+                    else "Background job started."
+                )
             )
-            return json.dumps({"job_id": jid, "pid": proc.pid, "status": "running", "notify": bool(notify), "note": note})
+            return json.dumps({
+                "job_id": jid,
+                "pid": proc.pid,
+                "status": "running",
+                "notify": eff_notify,
+                "persist_on_exit": persist,
+                "note": note,
+            })
 
         t0 = time.monotonic()
         try:
@@ -443,6 +487,8 @@ class TerminalManager:
         if elastic_detached and proc.poll() is None:
             jid = f"bg_{uuid.uuid4().hex[:8]}"
             elapsed_now = round(time.monotonic() - t0, 2)
+            persist = _is_persistent_service_command(cmd)
+            eff_notify = not persist
             job = BackgroundJob(
                 job_id=jid,
                 command=cmd,
@@ -450,7 +496,8 @@ class TerminalManager:
                 proc=proc,
                 started_at=time.time() - elapsed_now,
                 session_id=owner,
-                notify=True,
+                notify=eff_notify,
+                persist_on_exit=persist,
                 output_chunks=out_buf,
             )
             with self._lock:
@@ -462,18 +509,25 @@ class TerminalManager:
                 daemon=True,
             ).start()
             tail_so_far = "".join(out_buf)[-2000:]
+            note_txt = (
+                f"Service still running after {elapsed_now:.1f}s — auto-detached as persistent service `{jid}` "
+                f"(pid={proc.pid}); it will stay running after Darkwing exits."
+                if persist
+                else (
+                    f"Command still running after {elapsed_now:.1f}s — auto-detached to background job `{jid}` "
+                    f"(pid={proc.pid}). Check live progress/rate via process_manage(action='status', job_id='{jid}'), "
+                    "kill & retune if it is making slow progress, or end your turn to wait reactively for completion."
+                )
+            )
             return json.dumps({
                 "status": "running",
                 "elastic_detached": True,
+                "persist_on_exit": persist,
                 "job_id": jid,
                 "pid": proc.pid,
                 "elapsed_s": elapsed_now,
                 "output": tail_so_far,
-                "note": (
-                    f"Command still running after {elapsed_now:.1f}s — auto-detached to background job `{jid}` "
-                    f"(pid={proc.pid}). Check live progress/rate via process_manage(action='status', job_id='{jid}'), "
-                    "kill & retune if it is making slow progress, or end your turn to wait reactively for completion."
-                ),
+                "note": note_txt,
             }, ensure_ascii=False)
 
         try:
@@ -583,11 +637,15 @@ class TerminalManager:
                 except Exception:
                     pass
 
-    def cleanup(self) -> None:
+    def cleanup(self, *, kill_persistent: bool = False) -> None:
         with self._lock:
             jobs = list(self._jobs.values())
             self._jobs.clear()
         for j in jobs:
-            if not j.done:
-                self._kill_proc_tree(j.proc)
-                j.done = True
+            if j.done:
+                continue
+            if j.persist_on_exit and not kill_persistent:
+                # Preserve intentionally started daemons/web servers after Darkwing exits.
+                continue
+            self._kill_proc_tree(j.proc)
+            j.done = True

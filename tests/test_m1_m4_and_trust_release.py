@@ -475,3 +475,28 @@ def test_code_mode_env_controls_hot_and_disabled_states(tmp_path, monkeypatch):
     assert "code_mode" not in reg_off.deferred_summary()
     err = json.loads(reg_off.dispatch("code_mode", {"code": "print(1)"}))
     assert "disabled" in err["error"]
+
+
+def test_cleanup_preserves_persistent_web_server_daemons(tmp_path):
+    import psutil
+
+    mgr = TerminalManager(tmp_path, session_id="srv1")
+    cmd = f'"{sys.executable}" -m http.server 0 --bind 127.0.0.1'
+    res = json.loads(mgr.run_command(cmd, timeout=10, elastic_detach_s=0.25))
+    pid = res["pid"]
+    try:
+        assert res["elastic_detached"] is True
+        assert res["persist_on_exit"] is True
+        # Persistent service must NOT block turn-end reactive wakeup
+        assert mgr.has_pending_notifying_jobs("srv1") is False
+        # Normal cleanup() on agent exit preserves the live server!
+        mgr.cleanup()
+        assert psutil.pid_exists(pid) is True
+    finally:
+        try:
+            proc = psutil.Process(pid)
+            for ch in proc.children(recursive=True):
+                ch.kill()
+            proc.kill()
+        except Exception:
+            pass
