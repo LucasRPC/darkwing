@@ -656,7 +656,7 @@ def test_impact_analyzer_and_speculate_sandbox(tmp_path: Path) -> None:
     assert "return x * 10" in (tmp_path / "src" / "calc.py").read_text(encoding="utf-8")
 
 
-def test_verifier_hud_loop_guard_prefinish_gate_and_immutable_rubric(tmp_path: Path) -> None:
+def test_verifier_hud_loop_guard_prefinish_gate_and_immutable_rubric(tmp_path: Path, monkeypatch) -> None:
     from darkwing.core.verifier import (
         TurnEvidenceTracker,
         check_pre_finish_gate,
@@ -688,6 +688,9 @@ def test_verifier_hud_loop_guard_prefinish_gate_and_immutable_rubric(tmp_path: P
     tracker.record_tool_result("patch", {"path": "src/app.py"}, json.dumps({"success": True, "path": str(tmp_path / "src" / "app.py")}))
     tracker.record_tool_result("patch", {"path": "tests/test_app.py"}, json.dumps({"success": True, "path": str(tmp_path / "tests" / "test_app.py")}))
 
+    monkeypatch.delenv("DARKWING_LIVE_HUD", raising=False)
+    assert format_live_hud_footer(prompt_tokens=12000, context_length=80000, cached_tokens=9000, iteration=3, max_iterations=20, tracker=tracker) == ""
+    monkeypatch.setenv("DARKWING_LIVE_HUD", "1")
     hud = format_live_hud_footer(prompt_tokens=12000, context_length=80000, cached_tokens=9000, iteration=3, max_iterations=20, tracker=tracker)
     assert "ctx=12.0k/80k" in hud and "kv=75%" in hud and "unverified_edits" in hud
 

@@ -52,7 +52,8 @@ def _is_scratch_probe_path(path_str: str) -> bool:
 
 
 def live_hud_enabled() -> bool:
-    return env_flag("DARKWING_LIVE_HUD", default=True)
+    # Opt-in only: per-turn HUD banners caused +122% thinking tokens & +90% wall-clock on Qwen4-35B-A3B A/B Gauntlet.
+    return env_flag("DARKWING_LIVE_HUD", default=False)
 
 
 def prefinish_gate_enabled() -> bool:
