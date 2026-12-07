@@ -1585,6 +1585,7 @@ class DarkwingAgent:
                             iteration=iteration,
                             max_iterations=limit_iters,
                             tracker=tracker,
+                            model=self.settings.model,
                         )
                         if hud:
                             content_out = content_out + hud

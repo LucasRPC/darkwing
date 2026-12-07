@@ -21,7 +21,7 @@ from typing import Any, Optional
 
 from darkwing.config import env_flag
 from darkwing.core.reliability import format_reliability_checks_block, select_reliability_checks
-from darkwing.runtime.adaptive_thinking import build_auxiliary_thinking_kwargs, is_qwen4_model
+from darkwing.runtime.adaptive_thinking import build_auxiliary_thinking_kwargs, is_llamacpp_model, is_qwen4_model
 from darkwing.tools.file_safety import walk_workspace_files
 from darkwing.tools.impact_tool import find_tests_for_modified_files
 from darkwing.tools.turn_undo import TurnUndoManager, extract_v4a_paths
@@ -51,9 +51,11 @@ def _is_scratch_probe_path(path_str: str) -> bool:
     return bool(_SCRATCH_SCRIPT_RE.search(norm))
 
 
-def live_hud_enabled() -> bool:
-    # Opt-in only: per-turn HUD banners caused +122% thinking tokens & +90% wall-clock on Qwen4-35B-A3B A/B Gauntlet.
-    return env_flag("DARKWING_LIVE_HUD", default=False)
+def live_hud_enabled(model: Optional[str] = None) -> bool:
+    """Model-aware HUD default: OFF on Qwen4/cloud frontier models (-48% wall, -55% thinking tokens in A/B),
+    auto-ON on legacy local models (e.g. Qwen3.8-27B). Always overridable via DARKWING_LIVE_HUD."""
+    default_on = bool(model) and is_llamacpp_model(model) and not is_qwen4_model(model)
+    return env_flag("DARKWING_LIVE_HUD", default=default_on)
 
 
 def prefinish_gate_enabled() -> bool:
@@ -631,9 +633,10 @@ def format_live_hud_footer(
     iteration: int,
     max_iterations: int,
     tracker: TurnEvidenceTracker,
+    model: Optional[str] = None,
 ) -> str:
     """Compact 1-line live self-telemetry & workspace HUD (KV-safe: appended only to latest tool msg)."""
-    if not live_hud_enabled():
+    if not live_hud_enabled(model=model):
         return ""
     ctx_k = prompt_tokens / 1000.0
     max_k = max(1, context_length) / 1000.0

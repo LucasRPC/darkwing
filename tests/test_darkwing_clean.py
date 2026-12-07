@@ -689,9 +689,13 @@ def test_verifier_hud_loop_guard_prefinish_gate_and_immutable_rubric(tmp_path: P
     tracker.record_tool_result("patch", {"path": "tests/test_app.py"}, json.dumps({"success": True, "path": str(tmp_path / "tests" / "test_app.py")}))
 
     monkeypatch.delenv("DARKWING_LIVE_HUD", raising=False)
-    assert format_live_hud_footer(prompt_tokens=12000, context_length=80000, cached_tokens=9000, iteration=3, max_iterations=20, tracker=tracker) == ""
+    # Qwen4 / cloud / unspecified stay dark by default; legacy local Qwen3.8 auto-enables HUD
+    assert format_live_hud_footer(prompt_tokens=12000, context_length=80000, cached_tokens=9000, iteration=3, max_iterations=20, tracker=tracker, model="qwen4-35b-a3b") == ""
+    assert format_live_hud_footer(prompt_tokens=12000, context_length=80000, cached_tokens=9000, iteration=3, max_iterations=20, tracker=tracker, model="gpt-5") == ""
+    q38_hud = format_live_hud_footer(prompt_tokens=12000, context_length=80000, cached_tokens=9000, iteration=3, max_iterations=20, tracker=tracker, model="Qwen3.8-27B-abliterated")
+    assert "ctx=12.0k/80k" in q38_hud and "kv=75%" in q38_hud and "unverified_edits" in q38_hud
     monkeypatch.setenv("DARKWING_LIVE_HUD", "1")
-    hud = format_live_hud_footer(prompt_tokens=12000, context_length=80000, cached_tokens=9000, iteration=3, max_iterations=20, tracker=tracker)
+    hud = format_live_hud_footer(prompt_tokens=12000, context_length=80000, cached_tokens=9000, iteration=3, max_iterations=20, tracker=tracker, model="qwen4-35b-a3b")
     assert "ctx=12.0k/80k" in hud and "kv=75%" in hud and "unverified_edits" in hud
 
     # Loop guard triggers on 2nd identical error
