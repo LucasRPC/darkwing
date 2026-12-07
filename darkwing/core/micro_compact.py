@@ -31,7 +31,7 @@ def _norm_path(raw: str) -> str:
     p = (raw or "").strip().strip("'\"")
     if not p:
         return ""
-    return os.path.normcase(os.path.normpath(p))
+    return os.path.normcase(os.path.normpath(p.replace("\\", "/")))
 
 
 def _parse_args(raw: Any) -> dict[str, Any]:

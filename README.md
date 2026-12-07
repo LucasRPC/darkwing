@@ -1,6 +1,8 @@
 # Darkwing
 
-**A local-first, provider-harmonized AI coding agent harness — built for local LLMs, ChatGPT Codex subscriptions, Claude, GPT, and any OpenAI/Anthropic-compatible endpoint.**
+**A local-first, provider-harmonized AI coding agent harness — built for local LLMs (Qwen, Llama, DeepSeek), Ollama, LM Studio, llama.cpp, Strata, ChatGPT Codex subscriptions, Claude, and GPT.**
+
+> **Site & Docs:** [lucasrpc.github.io/darkwing](https://lucasrpc.github.io/darkwing/) · **Latest Release:** `v2.1.3` · **#1 on the 9-Harness Qwen4-35B-A3B Adversarial Coding Gauntlet (`8/8`, `231.0s`, `0` timeouts)**
 
 Darkwing combines a deep agent engineering core (exact local token admission, SQLite MMU context paging, epoch archiving, 0 ms ACID savepoint rollback on broken edits, atomic multi-patch, AST symbol navigation, adaptive thinking routing, turn undo, and a fresh-context bug verifier) with a **Provider Harmonization Layer** that auto-discovers your local servers and normalizes local & cloud protocols behind a single clean interface.
 
@@ -74,9 +76,24 @@ Run `darkwing setup`, `/models`, or click **Models & Providers → Scan Local Se
 
 ## Benchmarks & Multi-GPU Validation
 
-Darkwing has been stress-tested across **two consumer GPU tiers** (**RTX 4060 Ti 16 GB** `sm_89` and **RTX 3090 24 GB** `sm_86`), multiple local inference backends (**Strata**, **llama.cpp / llamAmpere**, **LM Studio**), **7+ local open-weight models/quants**, and **OpenAI Codex App-Server** (`codex-cli 0.174.0`).
+Darkwing has been stress-tested across **two consumer GPU tiers** (**RTX 4060 Ti 16 GB** `sm_89` and **RTX 3090 24 GB** `sm_86`), multiple local inference backends (**Strata + DFlash 2**, **llama.cpp / llamAmpere**, **LM Studio**), **7+ local open-weight models/quants**, and **OpenAI Codex App-Server** (`codex-cli 0.174.0`).
 
-### 1. Darkwing Agent Gym (End-to-End Harness Benchmark — RTX 3090 24 GB)
+### 1. 9-Harness Adversarial Qwen4-35B-A3B Coding Gauntlet (RTX 3090 24 GB)
+8 adversarial real-world coding challenges (90 KB log flood needle, ambiguous patch minefield, multi-file ripple trap, WAL binary corruption forensics, flaky concurrency deadlock, misleading red-herring compiler error, strict contract zero-regression, broken env + multi-turn recovery) — all running against the **exact same local Qwen4-35B-A3B (`UD-IQ4_XS`) Strata + DFlash 2 server**:
+
+| Rank | Harness | Pass | Wall Time | Timeouts | Composite Score |
+|---:|---|---:|---:|---:|---:|
+| **#1** | **Darkwing (`v2.1.3`)** | **8/8** | **231.0 s** | **0** | **100.0** |
+| #2 | PI (`1.8.0`) | 8/8 | 287.7 s | 0 | 95.1 |
+| #3 | OpenCode (`1.19.6`) | 8/8 | 342.4 s | 0 | 91.9 |
+| #4 | OMP (`19.4.6`) | 8/8 | 454.8 s | 0 | 87.7 |
+| #5 | Hermes (`0.23.6`) | 8/8 | 727.1 s | 2 | 81.7 |
+| #6 | Claude Code (`2.1.337`) | 7/8 | 521.1 s | 0 | 76.6 |
+| #7 | Codex CLI (`0.174.0`) | 7/8 | 697.2 s | 1 | 74.4 |
+| #8 | CodePuppy (`1.0.5`, stock) | 6/8 | 416.2 s | 1 | 70.2 |
+| #9 | DSH (`0.2.2-rc.5`) | 2/8 | 528.6 s | 2 | 24.0 |
+
+### 2. Darkwing Agent Gym (End-to-End Harness Benchmark — RTX 3090 24 GB)
 15-task local development Gym (`benchmarks/gym/`) testing multi-file bugfixes, 220-test noisy output distillation, lossless archive recall, reactive background job wakeup, native vision, memory/undo rollback, and fail-fast error handling—all running end-to-end inside Darkwing:
 
 | Model & Quant | Local Runtime | Darkwing Gym (15 tasks) | Avg Task Time | KV Cache Hit Rate | Reasoning (45 tasks) | LiveCodeBench (30 tasks) | Decode Speed | Peak VRAM |
@@ -87,7 +104,7 @@ Darkwing has been stress-tested across **two consumer GPU tiers** (**RTX 4060 Ti
 
 > Darkwing's frozen system-prompt snapshots, epoch archiving, and SQLite MMU paging sustain **72–78% KV cache reuse** across multi-step agent turns, cutting local prefill latency dramatically.
 
-### 2. 16 GB Consumer GPU Testing (RTX 4060 Ti 16 GB `sm_89`)
+### 3. 16 GB Consumer GPU Testing (RTX 4060 Ti 16 GB `sm_89`)
 Verified on a mid-range 16 GB card across **llamAmpere**, **Strata**, and **LM Studio** (32K–96K context):
 
 | Model & Quant | Runtime | HumanEval (64-task subset) | Agent Repairs | Decode Speed | Notes |
@@ -97,7 +114,7 @@ Verified on a mid-range 16 GB card across **llamAmpere**, **Strata**, and **LM S
 | **OrcaSAQ-2 27B** | llamAmpere `sm_89` | 62/64 | 1/2 | 56.0 tok/s | — |
 | **ATX-Swift-1.5 27B** (`2.3bpw` MTP) | llamAmpere `sm_89` | 59/64 | — | **~80 tok/s** | Fastest 16 GB decode, lower coding accuracy |
 
-### 3. Local Qwen4 Quant & Runtime Shootout (22-Task Blind Suite — RTX 3090 24 GB)
+### 4. Local Qwen4 Quant & Runtime Shootout (22-Task Blind Suite — RTX 3090 24 GB)
 Direct endpoint comparison on 22 blind tasks (10 hard reasoning, 10 hard coding, 2 long-context 30K–38K retrieval):
 
 | Configuration | Total Score | Reasoning / Coding / Long-Ctx | Median / Peak Decode | 35K Prefill | Peak VRAM |
@@ -107,7 +124,7 @@ Direct endpoint comparison on 22 blind tasks (10 hard reasoning, 10 hard coding,
 | `Balanced.strata` + MTP (v0.2.26) | 17/22 (77.3%) | 9/10 · 6/10 · 2/2 | 119.1 / 138.9 tok/s | 1,090 tok/s | 23.59 GB |
 | `Cyber-Frost-35B Q4_K_M` | 16/22 (72.7%) | 10/10 · 4/10 · 2/2 | 236.2 / 276.2 tok/s | 2,517 tok/s | 23.37 GB |
 
-*Note: Local Gym, HumanEval subset, and blind shootout metrics are reproducible development benchmarks rather than full SWE-bench leaderboard claims. Automated verification (`pytest`) covers **247 tests** across provider harmonization, native Anthropic SSE streaming, Codex App-Server JSON-RPC, local server auto-discovery, SQLite MMU, savepoint rollback, and Web UI SSE.*
+*Note: Local Gym, 9-harness gauntlet, HumanEval subset, and blind shootout metrics are reproducible development benchmarks rather than full SWE-bench leaderboard claims. Automated verification (`pytest`) covers **257 tests** across provider harmonization, native Anthropic SSE streaming, Codex App-Server JSON-RPC, local server auto-discovery, SQLite MMU, savepoint rollback, two-pass output distillation, and Web UI SSE.*
 
 ---
 
