@@ -33,6 +33,63 @@ def _norm_nl(text: str) -> str:
 _EOL = re.compile(r"\r\n|\r|\n")
 
 
+_SKIP_SUGGEST_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache", ".ruff_cache", "dist", "build"})
+
+
+def _not_found_payload(path: str, resolved: Path, cwd: str) -> str:
+    """Return a File-not-found error enriched with closest workspace paths and parent entries."""
+    payload: dict[str, Any] = {"error": f"File not found: {path}"}
+    root = Path(cwd).resolve()
+    raw_norm = str(path or "").replace("\\", "/").strip()
+    needle_name = Path(raw_norm).name if raw_norm else ""
+
+    # 1. Sibling entries when the target's parent directory exists
+    try:
+        parent = resolved.parent
+        if parent.is_dir():
+            siblings = sorted(p.name + ("/" if p.is_dir() else "") for p in parent.iterdir())[:20]
+            if siblings:
+                payload["parent_entries"] = siblings
+    except OSError:
+        pass
+
+    # 2. Bounded difflib search across workspace files (fast: capped at 600 files)
+    candidates: list[str] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_SUGGEST_DIRS)
+            rel_dir = Path(dirpath).relative_to(root)
+            for fn in filenames:
+                rel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
+                candidates.append(rel)
+                if len(candidates) >= 600:
+                    break
+            if len(candidates) >= 600:
+                break
+    except OSError:
+        pass
+
+    if candidates and raw_norm:
+        scored: list[tuple[float, str]] = []
+        low_raw = raw_norm.lower()
+        low_name = needle_name.lower()
+        for rel in candidates:
+            low_rel = rel.lower()
+            bn = Path(rel).name.lower()
+            r_full = difflib.SequenceMatcher(None, low_raw, low_rel).ratio()
+            r_name = difflib.SequenceMatcher(None, low_name, bn).ratio() if low_name else 0.0
+            score = max(r_full, r_name)
+            if low_name and low_name == bn:
+                score = 1.0
+            if score >= 0.55:
+                scored.append((score, rel))
+        scored.sort(key=lambda x: (-x[0], len(x[1]), x[1]))
+        suggestions = [rel for _, rel in scored[:5]]
+        if suggestions:
+            payload["did_you_mean"] = suggestions
+    return json.dumps(payload, ensure_ascii=False)
+
+
 def read_file_tool(
     path: str,
     *,
@@ -49,7 +106,7 @@ def read_file_tool(
     if blocked:
         return json.dumps({"error": blocked})
     if not resolved.exists():
-        return json.dumps({"error": f"File not found: {path}"})
+        return _not_found_payload(path, resolved, cwd)
     if resolved.is_dir():
         entries = sorted(p.name + ("/" if p.is_dir() else "") for p in resolved.iterdir())[:200]
         return json.dumps({"path": str(resolved), "type": "directory", "entries": entries}, ensure_ascii=False)
@@ -531,7 +588,7 @@ def patch_tool(
     except ValueError as exc:
         return json.dumps({"error": str(exc)})
     if not resolved.is_file():
-        return json.dumps({"error": f"File not found: {path}"})
+        return _not_found_payload(path, resolved, cwd)
 
     # Tolerate edits serialized as a JSON string by local models
     if isinstance(edits, str) and edits.strip().startswith("["):
@@ -557,10 +614,15 @@ def patch_tool(
 
     # Atomic in-memory application of every edit in edits[]
     for idx, item in enumerate(edit_list, 1):
-        if not isinstance(item, dict) or "old_string" not in item or "new_string" not in item:
+        if isinstance(item, dict):
+            old_val = item.get("old_string") if "old_string" in item else item.get("old_text")
+            new_val = item.get("new_string") if "new_string" in item else item.get("new_text")
+        else:
+            old_val = new_val = None
+        if old_val is None or new_val is None:
             return json.dumps({"error": f"Edit #{idx}/{len(edit_list)} missing old_string/new_string (no changes written)"})
         work_next, err = _apply_single_replace(
-            work, str(item["old_string"]), str(item["new_string"]), replace_all=bool(item.get("replace_all", replace_all))
+            work, str(old_val), str(new_val), replace_all=bool(item.get("replace_all", replace_all))
         )
         if err is not None:
             return json.dumps({"error": f"Edit #{idx}/{len(edit_list)} failed (no changes written to {resolved}): {err}"})

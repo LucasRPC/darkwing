@@ -74,7 +74,7 @@ ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     ),
     "patch": _tool_def(
         "patch",
-        "Edit existing files atomically. Supports single replace (old_string/new_string), multi-edit batch (edits=[{old_string, new_string}]), or multi-file V4A patch (mode='patch'). Optional `verify_command` runs tests in the same turn.",
+        "Edit an existing file atomically. Preferred call: pass path + old_string + new_string (exact verbatim substring). Also supports multi-edit edits=[{old_string, new_string}] or multi-file V4A patch (mode='patch', patch='...'). Optional verify_command runs tests in the same turn.",
         {
             "mode": {"type": "string", "enum": ["replace", "patch"], "description": "Default 'replace'."},
             "path": {"type": "string", "description": "File path for mode='replace'."},
@@ -502,7 +502,7 @@ class ToolRegistry:
             if isinstance(paths, list) and paths:
                 return read_files_batch_tool(paths, cwd=self.cwd, limit=limit, line_numbers=use_ln)
             return read_file_tool(
-                str(args.get("path") or ""),
+                str(args.get("path") or args.get("file_path") or ""),
                 cwd=self.cwd,
                 offset=offset,
                 limit=limit,
@@ -510,22 +510,26 @@ class ToolRegistry:
             )
         if name == "write_file":
             res = write_file_tool(
-                str(args.get("path") or ""),
+                str(args.get("path") or args.get("file_path") or ""),
                 args.get("content", ""),
                 cwd=self.cwd,
                 undo_mgr=self.undo_mgr,
             )
             return self._maybe_fuse_verify(res, args.get("verify_command"))
         if name == "patch":
+            p_path = args.get("path") if args.get("path") is not None else args.get("file_path")
+            p_old = args.get("old_string") if args.get("old_string") is not None else args.get("old_text")
+            p_new = args.get("new_string") if args.get("new_string") is not None else args.get("new_text")
+            p_diff = args.get("patch") if args.get("patch") is not None else args.get("diff")
             res = patch_tool(
                 cwd=self.cwd,
                 mode=str(args.get("mode") or "replace"),
-                path=args.get("path"),
-                old_string=args.get("old_string"),
-                new_string=args.get("new_string"),
+                path=p_path,
+                old_string=p_old,
+                new_string=p_new,
                 edits=args.get("edits"),
                 replace_all=bool(args.get("replace_all", False)),
-                patch=args.get("patch"),
+                patch=p_diff,
                 undo_mgr=self.undo_mgr,
             )
             return self._maybe_fuse_verify(res, args.get("verify_command"))
