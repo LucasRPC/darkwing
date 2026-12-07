@@ -9,6 +9,7 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import random
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -67,6 +68,7 @@ from darkwing.runtime.adaptive_thinking import (
     apply_adaptive_thinking_kwargs,
     is_llamacpp_model,
     is_qwen4_model,
+    step_down_effort,
 )
 from darkwing.runtime.local_qwen import QWEN_ALIAS
 from darkwing.runtime.hybrid_router import (
@@ -104,7 +106,7 @@ from darkwing.tools.terminal_tool import TerminalManager, reactive_wakeup_enable
 from darkwing.tools.todo_tool import TodoTracker, last_checklist_receipt
 from darkwing.tools.turn_undo import TurnUndoManager
 
-_READ_ONLY_TOOLS = frozenset({"read_file", "search_files", "read_archive", "tool_search"})
+_READ_ONLY_TOOLS = frozenset({"read_file", "search_files", "read_archive", "tool_search", "view_image"})
 _WRITE_TOOLS = frozenset({"write_file", "patch"})
 
 
@@ -784,7 +786,10 @@ class DarkwingAgent:
         force_local_only: bool = False,
         max_tokens_override: Optional[int] = None,
         allow_reasoning_loop_guard: bool = True,
-    ) -> tuple[dict[str, Any], dict[str, int]]:
+        pinned_effort: Optional[str] = None,
+        effort_sink: Optional[list[str]] = None,
+        recovery_effort_override: Optional[str] = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         is_local_llama = (
             parse_loopback_base(self.settings.base_url) is not None
             and is_llamacpp_model(self.settings.model)
@@ -818,22 +823,29 @@ class DarkwingAgent:
 
         thinking_decision = apply_adaptive_thinking_kwargs(
             api_kwargs,
-            self.messages,
+            full_messages,
             base_url=self.settings.base_url,
             iteration=iteration,
             base_enabled=self.settings.enable_thinking,
             effort_mode=self.settings.thinking_effort,
+            pinned_effort=pinned_effort,
+            has_tools=bool(tools),
+            recovery_effort_override=recovery_effort_override,
         )
+        if effort_sink is not None and thinking_decision.reasoning_effort and recovery_effort_override is None:
+            if not effort_sink or effort_sink[-1] != thinking_decision.reasoning_effort:
+                effort_sink.append(thinking_decision.reasoning_effort)
         if is_local_llama and is_qwen4:
-            # Official Qwen4-35B-A3B model-card sampling:
-            # - Thinking ON (low/high/xhigh): temp=1.0, top_p=0.95, top_k=20, presence_penalty=0.0
+            # Empirically tuned Qwen4-35B-A3B sampling (FAST54 5-point sweep on Strata):
+            # - Thinking ON (low/high/xhigh): temp=0.3, top_p=0.90, top_k=20, presence_penalty=0.0
+            #   (Pareto winner: 76.0% macro vs 65.4% at HF-card 1.0, 18/18 ARC, 4/5 HE+, -19% wall)
             # - Thinking OFF (off/fast_lane): temp=0.7, top_p=0.80, top_k=20, presence_penalty=1.5
             eb = dict(api_kwargs.get("extra_body") or {})
             eb.setdefault("top_k", 20)
             api_kwargs["extra_body"] = eb
             if thinking_decision.enable_thinking:
-                api_kwargs["temperature"] = 1.0
-                api_kwargs["top_p"] = 0.95
+                api_kwargs["temperature"] = 0.3
+                api_kwargs["top_p"] = 0.90
             else:
                 api_kwargs["temperature"] = 0.7
                 api_kwargs["top_p"] = 0.80
@@ -893,7 +905,10 @@ class DarkwingAgent:
             api_kwargs["stream_options"] = {"include_usage": True}
 
         if isinstance(active_client, (HarmonizedOpenAIClient, HarmonizedAnthropicClient, HarmonizedCodexAppServerClient)):
-            api_kwargs["_thinking_effort"] = str(self.settings.thinking_effort or "auto")
+            eff = str(recovery_effort_override or self.settings.thinking_effort or "auto")
+            if eff == "auto" and thinking_decision.reasoning_effort:
+                eff = thinking_decision.reasoning_effort
+            api_kwargs["_thinking_effort"] = eff
 
         if isinstance(api_kwargs.get("messages"), list):
             api_kwargs["messages"] = canonicalize_messages_for_kv(api_kwargs["messages"])
@@ -926,7 +941,8 @@ class DarkwingAgent:
                     if native_batches is not None:
                         native_batches.add(tuple(tc.id for tc in choice.tool_calls))
                 usage = getattr(resp, "usage", None)
-                usage_dict = _extract_usage(usage)
+                usage_dict: dict[str, Any] = _extract_usage(usage)
+                usage_dict["finish_reason"] = getattr(choice_wrap, "finish_reason", None)
                 return msg_dict, usage_dict
 
             # Streaming path for responsive interactive CLI
@@ -937,6 +953,7 @@ class DarkwingAgent:
             reasoning_parts: list[str] = []
             tc_acc: dict[int, dict[str, Any]] = {}
             usage_obj = None
+            stream_finish_reason: Optional[str] = None
             cancelled_mid_stream = False
             loop_aborted = False
             reas_chars = 0
@@ -951,7 +968,10 @@ class DarkwingAgent:
                         usage_obj = chunk.usage
                     if not getattr(chunk, "choices", None):
                         continue
-                    if getattr(chunk.choices[0], "finish_reason", None) == "interrupted":
+                    c_finish = getattr(chunk.choices[0], "finish_reason", None)
+                    if c_finish:
+                        stream_finish_reason = str(c_finish)
+                    if c_finish == "interrupted":
                         cancel_event.set()
                     delta = chunk.choices[0].delta
                     rtok = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
@@ -1014,7 +1034,9 @@ class DarkwingAgent:
                 msg_dict["tool_calls"] = [tc_acc[i] for i in sorted(tc_acc)]
                 if native_batches is not None:
                     native_batches.add(tuple(tc["id"] for tc in msg_dict["tool_calls"]))
-            return msg_dict, _extract_usage(usage_obj)
+            stream_usage: dict[str, Any] = _extract_usage(usage_obj)
+            stream_usage["finish_reason"] = stream_finish_reason
+            return msg_dict, stream_usage
         except Exception as exc:
             if is_dead_loopback_connection_error(active_base_url, exc):
                 raise RuntimeError(
@@ -1085,11 +1107,14 @@ class DarkwingAgent:
             "spec_first_active": spec_first_active,
             "loop_guards_triggered": 0,
             "reasoning_loop_aborts": 0,
+            "starvation_recoveries": 0,
+            "transient_retries": 0,
             "context_clamps": 0,
             "exploration_nudges": 0,
             "cancelled": False,
             "max_iterations_reached": False,
             "tools_used": [],
+            "effort_route": [],
         }
 
         final_response = ""
@@ -1106,6 +1131,10 @@ class DarkwingAgent:
         explore_nudge_step = max(0, int(os.environ.get("DARKWING_EXPLORATION_NUDGE", "28") or 0))
         no_write_streak = 0
         next_explore_nudge_at = explore_nudge_step
+        turn_pinned_effort: Optional[str] = None
+        effort_sink: list[str] = stats["effort_route"]
+        next_recovery_effort: Optional[str] = None
+        transient_waits = _TRANSIENT_RETRY_WAITS if env_flag("DARKWING_TRANSIENT_RETRIES", True) else ()
 
         try:
             policy_error = self._primary_policy_error(turn_local_only)
@@ -1129,10 +1158,13 @@ class DarkwingAgent:
                 full_messages = [{"role": "system", "content": self.system_prompt}, *turn_msgs]
 
                 assistant_msg = None
-                usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
+                usage: dict[str, Any] = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
                 clamped_max_tokens: Optional[int] = None
                 reasoning_loop_retried = False
-                for parse_retry in range(3):
+                call_recovery_effort = next_recovery_effort
+                transient_attempt = 0
+                parse_retry = 0
+                while parse_retry < 3:
                     try:
                         assistant_msg, usage = self._call_model(
                             full_messages=full_messages,
@@ -1142,7 +1174,12 @@ class DarkwingAgent:
                             force_local_only=turn_local_only,
                             max_tokens_override=clamped_max_tokens,
                             allow_reasoning_loop_guard=not reasoning_loop_retried,
+                            pinned_effort=turn_pinned_effort,
+                            effort_sink=effort_sink,
+                            recovery_effort_override=call_recovery_effort,
                         )
+                        if effort_sink:
+                            turn_pinned_effort = effort_sink[-1]
                         break
                     except _ReasoningLoopAbort:
                         stats["reasoning_loop_aborts"] += 1
@@ -1153,6 +1190,13 @@ class DarkwingAgent:
                             and self._session_epoch == turn_epoch
                         ):
                             reasoning_loop_retried = True
+                            parse_retry += 1
+                            cur_eff = call_recovery_effort or turn_pinned_effort or self.settings.thinking_effort
+                            call_recovery_effort = step_down_effort(
+                                cur_eff,
+                                strike=1,
+                                qwen4=is_qwen4_model(self.settings.model),
+                            )
                             cur_cap = int(clamped_max_tokens or self.settings.max_output_tokens or 4096)
                             clamped_max_tokens = min(cur_cap, 4096)
                             turn_msgs.append({
@@ -1174,6 +1218,7 @@ class DarkwingAgent:
                             and self._session_epoch == turn_epoch
                             and is_context_overflow_error(exc_str)
                         ):
+                            parse_retry += 1
                             cur_cap = int(clamped_max_tokens or self.settings.max_output_tokens or 4096)
                             avail_reply = extract_available_reply_tokens(exc_str)
                             if avail_reply is not None and avail_reply >= 1024 and avail_reply < cur_cap:
@@ -1206,10 +1251,12 @@ class DarkwingAgent:
                                 continue
                         if _is_vision_unsupported_error(exc) and parse_retry < 2 and not self._cancel_event.is_set() and self._session_epoch == turn_epoch:
                             if _strip_image_parts(turn_msgs):
+                                parse_retry += 1
                                 self.settings.supports_vision = False
                                 full_messages = [{"role": "system", "content": self.system_prompt}, *turn_msgs]
                                 continue
                         if _is_tool_json_parse_error(exc) and parse_retry < 2 and not self._cancel_event.is_set() and self._session_epoch == turn_epoch:
+                            parse_retry += 1
                             recovery_note = (
                                 "[System recovery: your previous tool call JSON was malformed or truncated due to repetition. "
                                 "Keep tool arguments short and valid JSON — for multi-line Python scripts or long regexes, "
@@ -1218,8 +1265,24 @@ class DarkwingAgent:
                             turn_msgs.append({"role": "user", "content": recovery_note})
                             full_messages = [{"role": "system", "content": self.system_prompt}, *turn_msgs]
                             continue
+                        if (
+                            transient_attempt < len(transient_waits)
+                            and not self._cancel_event.is_set()
+                            and self._session_epoch == turn_epoch
+                            and _is_transient_api_error(exc)
+                        ):
+                            base_wait = transient_waits[transient_attempt]
+                            transient_attempt += 1
+                            stats["transient_retries"] += 1
+                            jittered = max(0.05, base_wait * random.uniform(0.85, 1.15))
+                            if self._cancel_event.wait(jittered):
+                                break
+                            continue
                         raise
-                assert assistant_msg is not None
+                if assistant_msg is None:
+                    stats["cancelled"] = True
+                    final_response = "[Cancelled by user]"
+                    break
                 stats["api_calls"] += 1
                 last_prompt_tokens = usage["prompt_tokens"]
                 if last_prompt_tokens > 0 and self._session_epoch == turn_epoch:
@@ -1278,21 +1341,32 @@ class DarkwingAgent:
                 tool_calls = assistant_msg.get("tool_calls") or []
 
                 if not tool_calls:
+                    finish_reason = str(usage.get("finish_reason") or "").lower()
                     # Guard against silent empty-reply termination when reasoning exhausts max_tokens!
+                    # Temporarily steps effort down (PLE-1b) so hidden thinking cannot starve the recovery turn.
                     if (
                         not str(assistant_msg.get("content") or "").strip()
-                        and assistant_msg.get("reasoning_content")
-                        and empty_thought_recoveries < 2
+                        and (assistant_msg.get("reasoning_content") or finish_reason == "length")
+                        and empty_thought_recoveries < 3
                     ):
                         empty_thought_recoveries += 1
+                        stats["starvation_recoveries"] += 1
+                        cur_eff = call_recovery_effort or turn_pinned_effort or self.settings.thinking_effort
+                        next_recovery_effort = step_down_effort(
+                            cur_eff,
+                            strike=empty_thought_recoveries,
+                            qwen4=is_qwen4_model(self.settings.model),
+                        )
                         turn_msgs.append({
                             "role": "user",
                             "content": (
                                 "[system_nudge: Your reasoning hit the output token limit before emitting a tool call "
-                                "or final answer. Emit your next concrete tool call or final answer immediately now.]"
+                                "or final answer. Keep your reasoning brief and emit your next concrete tool call "
+                                "or final answer immediately now.]"
                             ),
                         })
                         continue
+                    next_recovery_effort = None
                     # Reactive wakeup: if a notifying background job is still running, wait for it!
                     if reactive_wakeup_enabled() and self.terminal_mgr.has_pending_notifying_jobs(turn_session_id):
                         events = self.terminal_mgr.wait_for_next_notification(timeout=60.0, session_id=turn_session_id)
@@ -1455,7 +1529,10 @@ class DarkwingAgent:
 
                 last_idx = len(prepared) - 1
                 cancelled_mid_batch = False
+                empty_thought_recoveries = 0
+                next_recovery_effort = None
                 pending_vision_shots: list[tuple[str, str]] = []
+                pending_vision_sources: set[str] = set()
                 for idx, (tc, tname, raw_args, parsed_args) in enumerate(prepared):
                     if not all_read_only and not stopped() and not parsed_args.get("_corrupted_arguments"):
                         inner_tool = parsed_args.get("name") if tname == "tool_call" else tname
@@ -1608,6 +1685,13 @@ class DarkwingAgent:
                         for shot in (insp.get("screenshots") or [])[:3]:
                             if isinstance(shot, dict) and shot.get("path") and Path(str(shot["path"])).is_file():
                                 pending_vision_shots.append((str(shot.get("label") or "viewport"), str(shot["path"])))
+                                pending_vision_sources.add("web_inspect")
+                    elif inner_name == "view_image" and self.settings.supports_vision:
+                        vrec = decode_tool_receipt(result_str)
+                        vpath = str(vrec.get("image_path") or "")
+                        if vrec.get("ok") and vpath and Path(vpath).is_file():
+                            pending_vision_shots.append((str(vrec.get("label") or Path(vpath).name), vpath))
+                            pending_vision_sources.add("view_image")
                 if cancelled_mid_batch:
                     break
                 if consecutive_loop_guards >= 4:
@@ -1627,14 +1711,18 @@ class DarkwingAgent:
                         except OSError:
                             continue
                     if v_parts:
-                        v_parts.append({
-                            "type": "text",
-                            "text": (
+                        if "web_inspect" in pending_vision_sources:
+                            caption = (
                                 f"[web_inspect screenshots attached: {', '.join(v_labels)}. "
                                 "Visually inspect layout, contrast, nav alignment, hierarchy, and mobile fit alongside the DOM audit above; "
                                 "fix any real visual or a11y defects in one focused pass.]"
-                            ),
-                        })
+                            )
+                        else:
+                            caption = (
+                                f"[view_image attached: {', '.join(v_labels)}. "
+                                "Inspect the attached image(s) carefully for details, labels, values, layout, or visual defects.]"
+                            )
+                        v_parts.append({"type": "text", "text": caption})
                         turn_msgs.append({"role": "user", "content": v_parts})
             else:
                 stats["max_iterations_reached"] = True
@@ -1705,6 +1793,52 @@ class DarkwingAgent:
                 except Exception:
                     pass
         self._luna_clients.clear()
+
+
+_TRANSIENT_RETRY_WAITS: tuple[float, ...] = (2.0, 5.0, 12.0, 25.0, 45.0)
+_TRANSIENT_HTTP_CODES = frozenset({408, 409, 429, 500, 502, 503, 504})
+
+
+def _is_transient_api_error(exc: Exception) -> bool:
+    """True for transient rate-limit / server / timeout errors that benefit from jittered backoff.
+
+    Never retries ValueError or local connection-refused errors raised by `_call_model` so
+    dead local servers still fail fast with actionable setup guidance.
+    """
+    if isinstance(exc, ValueError):
+        return False
+    msg = str(exc).lower()
+    if "not listening (connection refused)" in msg:
+        return False
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return status in _TRANSIENT_HTTP_CODES or status == 529
+    name = type(exc).__name__.lower()
+    if any(k in name for k in ("ratelimit", "timeout", "apiconnection", "internalserver", "serviceunavailable")):
+        return True
+    return any(
+        tok in msg
+        for tok in (
+            "http 408",
+            "http 409",
+            "http 429",
+            "http 500",
+            "http 502",
+            "http 503",
+            "http 504",
+            "http 529",
+            "429",
+            "rate limit",
+            "rate_limit",
+            "resource_exhausted",
+            "too many requests",
+            "502 bad gateway",
+            "503 service unavailable",
+            "504 gateway",
+            "overloaded",
+            "temporarily unavailable",
+        )
+    )
 
 
 def _is_vision_unsupported_error(exc: Exception) -> bool:

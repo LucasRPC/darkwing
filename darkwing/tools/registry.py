@@ -26,6 +26,7 @@ from darkwing.tools.speculate_tool import speculate_patch_tool
 from darkwing.tools.terminal_tool import TerminalManager
 from darkwing.tools.todo_tool import TodoTracker
 from darkwing.tools.turn_undo import TurnUndoManager
+from darkwing.tools.view_image import view_image_tool
 from darkwing.tools.web_fetch import web_fetch_tool
 from darkwing.tools.web_inspect import web_inspect_tool
 
@@ -132,7 +133,7 @@ ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         {
             "code": {"type": "string", "description": "Python code to execute in the persistent kernel."},
             "reset": {"type": "boolean", "description": "Optional: clear persistent kernel variables before running."},
-            "max_output_chars": {"type": "integer", "description": "Max output chars before archiving (default 12000)."},
+            "max_output_chars": {"type": "integer", "description": "Max output chars before archiving (default 24000)."},
         },
         required=["code"],
     ),
@@ -162,13 +163,15 @@ ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     ),
     "read_archive": _tool_def(
         "read_archive",
-        "Find archived outputs in the current session by literal text with mode='locate' when the digest is unknown. Read or search a known digest.",
+        "Find archived outputs in the current session by literal text with mode='locate' when the digest is unknown. Read (by 1-indexed start_line/max_lines or char offset/limit) or search a known digest.",
         {
             "mode": {"type": "string", "enum": ["read", "search", "list", "locate"]},
             "digest": {"type": "string", "description": "Full or 12-char digest prefix."},
             "query": {"type": "string", "description": "Literal substring. Locate is case-sensitive; search within one digest is case-insensitive."},
             "before": {"type": "integer", "description": "For locate, continue with next_before until complete is true."},
-            "offset": {"type": "integer", "description": "Character offset for mode='read'."},
+            "start_line": {"type": "integer", "description": "1-indexed starting line number for line-based mode='read'."},
+            "max_lines": {"type": "integer", "description": "Max lines to return for line-based mode='read' (default 200, capped at 24 KB)."},
+            "offset": {"type": "integer", "description": "Character offset for char-based mode='read'."},
             "limit": {"type": "integer", "description": "Max chars (read) or matches (search)."},
         },
     ),
@@ -280,9 +283,19 @@ ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         },
         required=["files"],
     ),
+    "view_image": _tool_def(
+        "view_image",
+        "Visually inspect a local image (.png, .jpg, .webp, .gif, .bmp) or rendered page of a local PDF (.pdf) in the workspace.",
+        {
+            "path": {"type": "string", "description": "Path to a local image or PDF file (relative to cwd or absolute)."},
+            "page": {"type": "integer", "description": "1-indexed PDF page number to render (default 1; ignored for images)."},
+            "dpi": {"type": "integer", "description": "Render DPI for PDF pages (default 150, range 72-220)."},
+        },
+        required=["path"],
+    ),
     "tool_search": _tool_def(
         "tool_search",
-        "Discover deferred Darkwing tools (`code_mode`, `todo`, `read_archive`, `delegate_task`, `process_manage`, `speculate`, `forensic_audit`, `web_fetch`, `web_inspect`, `save_skill`) and inspect their schemas.",
+        "Discover deferred Darkwing tools (`code_mode`, `todo`, `read_archive`, `delegate_task`, `process_manage`, `speculate`, `forensic_audit`, `web_fetch`, `web_inspect`, `view_image`, `save_skill`) and inspect their schemas.",
         {
             "query": {"type": "string", "description": "Keyword or '*' to list deferred tools."},
         },
@@ -308,6 +321,7 @@ DEFAULT_DEFERRED = frozenset({
     "forensic_audit",
     "web_fetch",
     "web_inspect",
+    "view_image",
     "save_skill",
 })
 
@@ -538,7 +552,7 @@ class ToolRegistry:
             return self.code_kernel.execute(
                 str(args.get("code") or ""),
                 reset=bool(args.get("reset", False)),
-                max_output_chars=int(args.get("max_output_chars") or 12_000),
+                max_output_chars=int(args.get("max_output_chars") or 24_000),
             )
         if name == "todo":
             return self.todo_tracker.handle(
@@ -559,6 +573,8 @@ class ToolRegistry:
                 old_text=str(args.get("old_text") or ""),
             )
         if name == "read_archive":
+            sl = args.get("start_line")
+            ml = args.get("max_lines")
             return read_archive_tool(
                 self.archive_store,
                 mode=str(args.get("mode") or "read"),
@@ -567,6 +583,8 @@ class ToolRegistry:
                 query=str(args.get("query") or ""),
                 offset=int(args.get("offset") or 0),
                 limit=int(args.get("limit") or 4000),
+                start_line=self._safe_int(sl, 1, minimum=1) if sl is not None else None,
+                max_lines=self._safe_int(ml, 200, minimum=1) if ml is not None else None,
             )
         if name == "delegate_task":
             if not self.allow_delegate or self.delegation_mgr is None:
@@ -629,6 +647,14 @@ class ToolRegistry:
                 root_dir=str(args["root_dir"]) if args.get("root_dir") else None,
                 wait_ms=self._safe_int(args.get("wait_ms"), 400, minimum=50),
                 capture_screenshots=bool(args.get("capture_screenshots", True)),
+            )
+
+        if name == "view_image":
+            return view_image_tool(
+                str(args.get("path") or ""),
+                cwd=self.cwd,
+                page=self._safe_int(args.get("page"), 1, minimum=1),
+                dpi=self._safe_int(args.get("dpi"), 150, minimum=72),
             )
 
         if name == "save_skill":

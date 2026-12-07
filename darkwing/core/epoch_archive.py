@@ -13,7 +13,7 @@ from typing import Any, Optional
 
 from darkwing.config import env_flag
 
-DEFAULT_MIN_ITEM_CHARS = 10_000
+DEFAULT_MIN_ITEM_CHARS = 24_000
 DEFAULT_EPOCH_TRIGGER_CHARS = 48_000
 DEFAULT_PROTECT_TAIL = 10
 
@@ -130,6 +130,59 @@ class EpochArchiveStore:
             "has_more": (off + len(chunk)) < row["total_chars"],
             "content": chunk,
         }
+
+    def read_lines(
+        self,
+        digest: str,
+        *,
+        start_line: int = 1,
+        max_lines: int = 200,
+        max_chars: int = 24_000,
+    ) -> dict[str, Any]:
+        """Serve a 1-indexed line slice from an archived entry so models never confuse lines with byte offsets."""
+        row = self._resolve_row(digest)
+        if row is None:
+            return {"error": f"Archive digest not found or ambiguous: {digest}"}
+        body = str(row["content"])
+        lines = body.splitlines()
+        total = len(lines)
+        sline = max(1, int(start_line or 1))
+        mlines = max(1, min(int(max_lines or 200), 1000))
+        cap = max(4_000, min(int(max_chars or 24_000), 32_000))
+        if sline > total:
+            return {
+                "digest": row["digest"][:12],
+                "tool_name": row["tool_name"],
+                "start_line": sline,
+                "end_line": total,
+                "total_lines": total,
+                "has_more": False,
+                "content": "",
+            }
+        out_lines: list[str] = []
+        used = 0
+        idx = sline - 1
+        while idx < total and len(out_lines) < mlines:
+            entry = f"L{idx + 1}: {lines[idx]}"
+            if out_lines and used + len(entry) + 1 > cap:
+                break
+            out_lines.append(entry)
+            used += len(entry) + 1
+            idx += 1
+        end_line = sline + len(out_lines) - 1
+        has_more = end_line < total
+        res: dict[str, Any] = {
+            "digest": row["digest"][:12],
+            "tool_name": row["tool_name"],
+            "start_line": sline,
+            "end_line": end_line,
+            "total_lines": total,
+            "has_more": has_more,
+            "content": "\n".join(out_lines),
+        }
+        if has_more:
+            res["next_start_line"] = end_line + 1
+        return res
 
     def search(self, digest: str, query: str, *, max_matches: int = 12, context_chars: int = 120) -> dict[str, Any]:
         row = self._resolve_row(digest)

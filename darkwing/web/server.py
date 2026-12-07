@@ -245,8 +245,15 @@ _INDEX_HTML = r"""<!doctype html>
     <button onclick="compressCtx()">Compress</button>
     <button onclick="distillSkill()">Distill Skill</button>
   </div>
-  <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px">
-    <input type="checkbox" id="thinkingChk" onchange="toggleThinking(this.checked)"/> Show Qwen reasoning
+  <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;justify-content:space-between;gap:8px">
+    <span>Reasoning effort</span>
+    <select id="thinkingSelect" onchange="setThinkingEffort(this.value)" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:3px 6px;font:inherit">
+      <option value="auto">auto (adaptive)</option>
+      <option value="off">off</option>
+      <option value="low">low</option>
+      <option value="high">high</option>
+      <option value="xhigh">xhigh</option>
+    </select>
   </label>
   <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px">
     <input type="checkbox" id="sharpenChk"/> Auto-sharpen prompts
@@ -670,8 +677,8 @@ async function send() {
   }
 }
 
-async function toggleThinking(on) {
-  await fetch('/api/thinking?enabled=' + (on ? 'true' : 'false'), { method: 'POST' });
+async function setThinkingEffort(effort) {
+  await fetch('/api/thinking?effort=' + encodeURIComponent(effort || 'auto'), { method: 'POST' });
 }
 
 async function cancelTurn() {
@@ -786,7 +793,8 @@ async function refreshStatus() {
     mb.textContent = s.project_md ? `DARKWING.md: active` : `DARKWING.md: none`;
     mb.className = 'badge ' + (s.project_md ? 'ok' : '');
     if (typeof s.web_fetch === 'boolean') document.getElementById('webFetchChk').checked = s.web_fetch;
-    if (typeof s.enable_thinking === 'boolean') document.getElementById('thinkingChk').checked = s.enable_thinking;
+    const tSel = document.getElementById('thinkingSelect');
+    if (tSel && typeof s.thinking_effort === 'string') tSel.value = s.thinking_effort;
     const sl = document.getElementById('sessions');
     sl.innerHTML = '';
     for (const row of (s.sessions || [])) {

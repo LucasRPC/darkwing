@@ -388,7 +388,7 @@ class CodeModeKernel:
         code: str,
         *,
         reset: bool = False,
-        max_output_chars: int = 12_000,
+        max_output_chars: int = 24_000,
     ) -> str:
         """Pre-check and execute Python in the persistent kernel, returning structured JSON."""
         if reset:
@@ -464,7 +464,7 @@ class CodeModeKernel:
             combined = (combined + "\n[stderr]\n" + err_stream).strip()
 
         digest: Optional[str] = None
-        cap = max(1000, int(max_output_chars or 12_000))
+        cap = max(1000, int(max_output_chars or 24_000))
         truncated = False
         if len(combined) > cap:
             truncated = True

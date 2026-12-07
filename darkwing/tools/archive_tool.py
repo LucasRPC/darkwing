@@ -16,6 +16,8 @@ def read_archive_tool(
     query: str = "",
     offset: int = 0,
     limit: int = 4000,
+    start_line: Optional[int] = None,
+    max_lines: Optional[int] = None,
     before: Optional[int] = None,
 ) -> str:
     if store is None:
@@ -31,6 +33,13 @@ def read_archive_tool(
         return json.dumps({"error": "A digest is required for read or search. Use mode='locate' with a literal query to find matching outputs in this session."})
     if m == "search":
         res = store.search(digest, query, max_matches=min(30, max(1, int(limit or 12))))
+        return json.dumps(res, ensure_ascii=False)
+    if start_line is not None or max_lines is not None:
+        res = store.read_lines(
+            digest,
+            start_line=int(start_line or 1),
+            max_lines=int(max_lines or 200),
+        )
         return json.dumps(res, ensure_ascii=False)
     res = store.read_page(digest, offset=int(offset or 0), limit=int(limit or 4000))
     return json.dumps(res, ensure_ascii=False)

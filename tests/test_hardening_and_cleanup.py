@@ -253,11 +253,11 @@ def test_qwen4_clean_sampling_aux_kwargs_probe_cache_and_luna_strip(tmp_path: Pa
         auto_init_project_md=False,
     )
     try:
-        # Thinking ON -> temp=1.0, top_p=0.95, top_k=20, no presence_penalty, no DRY
+        # Thinking ON -> FAST54 Pareto-optimal Qwen4 sampling: temp=0.3, top_p=0.90, top_k=20, no presence_penalty, no DRY
         ag._call_model(full_messages=[{"role": "user", "content": "hi"}], tools=[], iteration=1, user_text="hi")
         assert len(captured) == 1
         kw = captured[0]
-        assert kw["temperature"] == 1.0 and kw["top_p"] == 0.95
+        assert kw["temperature"] == 0.3 and kw["top_p"] == 0.90
         assert "presence_penalty" not in kw
         eb = kw.get("extra_body") or {}
         assert eb.get("top_k") == 20

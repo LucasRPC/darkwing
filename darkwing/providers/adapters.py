@@ -192,6 +192,8 @@ def harmonize_openai_kwargs(kwargs: dict[str, Any], spec: ProviderSpec) -> dict[
                 out["reasoning_effort"] = thinking_effort
             elif thinking_effort == "xhigh":
                 out["reasoning_effort"] = "high"
+            elif thinking_effort == "off":
+                out["reasoning_effort"] = "low"
             elif thinking_enabled is True:
                 out["reasoning_effort"] = "medium"
             elif thinking_enabled is False:
