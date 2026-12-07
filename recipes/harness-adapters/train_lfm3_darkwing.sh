@@ -49,7 +49,7 @@ hf jobs uv run --detach \
     --volume "hf://buckets/$BUCKET:/outputs" \
     "$SCRIPTS/launcher_train.py" -- \
     --data-root /outputs \
-    --pip-install "safeagents@git+https://github.com/huggingface/safeagents@5e683fa atif-scan==0.8.15 rich markdown-it-py mdurl pygments darkwing@${DARKWING_REPO}" \
+    --pip-install "trl@git+https://github.com/huggingface/trl.git@9f8725f7ac8e840f1304c10c4521fc3c38de8ca5 safeagents@git+https://github.com/huggingface/safeagents@5e683fa atif-scan==0.8.15 rich markdown-it-py mdurl pygments darkwing@${DARKWING_REPO}" \
     --model LiquidAI/LFM3-1.7B --trust-remote-code \
     --vllm-commit fac2ce2eb3633c44a104a66dbb30d0e6c7f4493e \
     --vllm-overlay "$LFM_OVERLAY/vllm/model_executor/models/lfm3.py" \
