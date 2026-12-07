@@ -858,6 +858,8 @@ class DarkwingAgent:
                 api_kwargs["temperature"] = 0.7
                 api_kwargs["top_p"] = 0.80
                 api_kwargs["presence_penalty"] = 1.5
+        if self.settings.temperature is not None:
+            api_kwargs["temperature"] = float(self.settings.temperature)
 
         # Strictly opt-in hybrid Luna route check (enforces inherited/turn local-only unconditionally!)
         if self._force_local_only or force_local_only:

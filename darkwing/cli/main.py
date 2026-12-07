@@ -1102,6 +1102,27 @@ def _run_review_cli(argv: list[str]) -> int:
     return 0
 
 
+def _normalize_prompt_argv(raw_argv: list[str]) -> list[str]:
+    """Keep leading-dash prompt values (e.g. ``-p "- Fix bug"``) from tripping argparse."""
+    out: list[str] = []
+    i = 0
+    n = len(raw_argv)
+    while i < n:
+        tok = raw_argv[i]
+        if tok == "--":
+            out.extend(raw_argv[i:])
+            break
+        if tok in ("-p", "--prompt", "-q", "--query") and i + 1 < n:
+            val = raw_argv[i + 1]
+            if val.startswith("-") and val != "-":
+                out.append(f"{tok}={val}")
+                i += 2
+                continue
+        out.append(tok)
+        i += 1
+    return out
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -1127,9 +1148,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--base-url", default=None, help="Override OpenAI/Anthropic-compatible base URL (fallback: DARKWING_BASE_URL / OPENAI_BASE_URL)")
     parser.add_argument("--api-key", default=None, help="Override API key (fallback: DARKWING_API_KEY / OPENAI_API_KEY)")
     parser.add_argument("--reasoning-effort", default=None, help="Override reasoning effort: auto | off | low | medium | high | xhigh | max")
+    parser.add_argument("--temperature", type=float, default=None, help="Override sampling temperature (fallback: DARKWING_TEMPERATURE)")
     parser.add_argument("--context-window", type=int, default=None, help="Override model context window in tokens")
     parser.add_argument("--max-output-tokens", type=int, default=None, help="Override max output tokens per call (0 = omit max_tokens for strict-window servers)")
     parser.add_argument("--supports-vision", default=None, choices=["true", "false", "1", "0"], help="Explicitly declare whether the target model accepts image inputs")
+    parser.add_argument("--no-at-expand", action="store_true", help="Disable inline @file prompt expansion in headless mode (fallback: DARKWING_NO_AT_EXPAND=1)")
     parser.add_argument("--trajectory-out", default=None, help="Optional JSON file path to save the full headless session transcript and stats")
     parser.add_argument("--setup", action="store_true", help="Launch interactive model discovery & provider setup wizard")
     parser.add_argument("--engine", default=None, help="Auto-start local RTX 3090 engine: qwen4 | qwen | flash")
@@ -1140,7 +1163,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--no-stream", action="store_true", help="Disable token streaming")
     parser.add_argument("--web", action="store_true", help="Launch the local Darkwing Web UI")
     parser.add_argument("--port", type=int, default=8765, help="Port for --web server (default 8765)")
-    args = parser.parse_args(raw_argv)
+    parser.add_argument("prompt_positional", nargs="?", default=None, help="Optional single prompt (safe after '--' for leading-dash task prompts)")
+    args = parser.parse_args(_normalize_prompt_argv(raw_argv))
+    if args.query is None and args.prompt_positional is not None:
+        args.query = args.prompt_positional
 
     is_first_run = not (get_darkwing_home() / "config.yaml").exists()
     save_default_config_if_missing()
@@ -1224,9 +1250,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         if env_model:
             args.model = env_model
 
+    if args.temperature is None:
+        raw_env_temp = (os.environ.get("DARKWING_TEMPERATURE") or "").strip()
+        if raw_env_temp:
+            try:
+                args.temperature = float(raw_env_temp)
+            except ValueError:
+                print(f"Invalid DARKWING_TEMPERATURE value: {raw_env_temp!r}", file=sys.stderr)
+                return 2
+
     # Explicit model-limit & reasoning overrides (Harness Leaderboard / Harbor metering parity)
     if (
         args.reasoning_effort is not None
+        or args.temperature is not None
         or args.context_window is not None
         or args.max_output_tokens is not None
         or args.supports_vision is not None
@@ -1237,6 +1273,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             norm_eff = normalize_thinking_effort(args.reasoning_effort)
             m_cfg["thinking_effort"] = norm_eff
             m_cfg["enable_thinking"] = norm_eff in ("low", "medium", "high", "xhigh")
+        if args.temperature is not None:
+            m_cfg["temperature"] = float(args.temperature)
         if args.context_window is not None and args.context_window > 0:
             m_cfg["context_length"] = int(args.context_window)
         if args.max_output_tokens is not None and args.max_output_tokens >= 0:
@@ -1302,7 +1340,8 @@ def _run_cli_session(
         agent = DarkwingAgent(**agent_kw)
         try:
             prompt = sys.stdin.read() if args.query == "-" else args.query
-            if "@" in prompt:
+            no_at_expand = bool(getattr(args, "no_at_expand", False)) or env_flag("DARKWING_NO_AT_EXPAND", False)
+            if "@" in prompt and not no_at_expand:
                 prompt, _ = expand_at_mentions(prompt, agent.cwd)
             if args.sharpen:
                 prompt = sharpen_prompt(prompt, cwd=agent.cwd, force=True)
@@ -1312,22 +1351,36 @@ def _run_cli_session(
                 import json as _json
                 tp = Path(traj_out).expanduser()
                 tp.parent.mkdir(parents=True, exist_ok=True)
+                finish_reason = (
+                    "error"
+                    if res.get("error")
+                    else "cancelled"
+                    if res.get("cancelled")
+                    else "max_iterations"
+                    if res.get("max_iterations_reached")
+                    else "completed"
+                )
+                tools_used = res.get("tools_used") or []
                 tp.write_text(
                     _json.dumps(
                         {
+                            "schema_version": "darkwing-trajectory-v1",
                             "session_id": res.get("session_id"),
                             "model": agent.settings.model,
                             "provider": agent.settings.provider,
                             "thinking_effort": agent.settings.thinking_effort,
+                            "temperature": agent.settings.temperature,
                             "context_length": agent.settings.context_length,
                             "max_output_tokens": agent.settings.max_output_tokens,
                             "supports_vision": agent.settings.supports_vision,
+                            "finish_reason": finish_reason,
                             "elapsed_s": res.get("elapsed_s"),
                             "api_calls": res.get("api_calls"),
+                            "tool_call_count": len(tools_used),
                             "prompt_tokens": res.get("prompt_tokens"),
                             "completion_tokens": res.get("completion_tokens"),
                             "cached_tokens": res.get("cached_tokens"),
-                            "tools_used": res.get("tools_used"),
+                            "tools_used": tools_used,
                             "effort_route": res.get("effort_route"),
                             "error": res.get("error"),
                             "final_response": res.get("final_response"),

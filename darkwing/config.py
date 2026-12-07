@@ -185,6 +185,7 @@ class AgentSettings:
     supports_vision: bool = True
     enable_thinking: bool = False
     thinking_effort: str = "auto"  # auto | off | low | high | xhigh
+    temperature: float | None = None
     max_iterations: int = 0  # 0 = unlimited (loop guard + Esc/Ctrl+C protect against runaway turns)
     quiet: bool = False
     cwd: str = field(default_factory=lambda: os.getenv("TERMINAL_CWD") or os.getcwd())
@@ -209,6 +210,7 @@ class AgentSettings:
             supports_vision=bool(m.get("supports_vision", True)),
             enable_thinking=bool(m.get("enable_thinking", False)),
             thinking_effort=str(m.get("thinking_effort") or ("high" if m.get("enable_thinking") else "auto")),
+            temperature=float(m["temperature"]) if m.get("temperature") is not None else None,
             max_iterations=int(raw_max_iter) if raw_max_iter is not None else 0,
             extra_body=dict(m.get("extra_body") or {}),
         )

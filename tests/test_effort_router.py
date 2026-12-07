@@ -329,7 +329,91 @@ def test_headless_cli_harbor_metering_proxy_contract(tmp_path: Path, monkeypatch
     assert "dry_multiplier" not in sent
 
     traj = json.loads(traj_file.read_text(encoding="utf-8"))
+    assert traj["schema_version"] == "darkwing-trajectory-v1"
+    assert traj["finish_reason"] == "completed"
+    assert traj["tool_call_count"] == 0
     assert traj["final_response"] == "HARBOR_OK"
     assert traj["context_length"] == 262144
     assert traj["max_output_tokens"] == 0
     assert traj["supports_vision"] is False
+
+
+def test_normalize_prompt_argv_handles_leading_dash_and_stdin():
+    from darkwing.cli.main import _normalize_prompt_argv
+
+    assert _normalize_prompt_argv(["-p", "- Fix the bug", "--no-stream"]) == ["-p=- Fix the bug", "--no-stream"]
+    assert _normalize_prompt_argv(["--prompt", "--step 1"]) == ["--prompt=--step 1"]
+    assert _normalize_prompt_argv(["-p", "-"]) == ["-p", "-"]
+    assert _normalize_prompt_argv(["--no-stream", "--", "-p", "- raw"]) == ["--no-stream", "--", "-p", "- raw"]
+
+
+def test_harbor_leading_dash_prompt_no_at_expand_and_temperature_zero(tmp_path, monkeypatch):
+    """Verify Pi/Harbor edge cases: leading-dash prompt after '--', --no-at-expand, and falsy temperature=0.0."""
+    import http.server
+    import json
+    import threading
+    from darkwing.cli.main import main as cli_main
+
+    (tmp_path / "secret.txt").write_text("DO_NOT_INJECT", encoding="utf-8")
+    captured_bodies = []
+
+    class _MockHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            captured_bodies.append(json.loads(self.rfile.read(n).decode("utf-8")))
+            reply = {
+                "id": "chatcmpl-test2",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "DASH_OK"},
+                }],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 5},
+            }
+            raw = json.dumps(reply).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    traj_file = tmp_path / "traj2.json"
+    monkeypatch.setenv("DARKWING_HOME", str(tmp_path / "dw_home"))
+    try:
+        rc = cli_main([
+            "--cwd", str(tmp_path),
+            "--provider", "custom-openai",
+            "--base-url", f"http://127.0.0.1:{port}/v1",
+            "--api-key", "harbor-key",
+            "--model", "Qwen/Qwen4-35B-A3B",
+            "--reasoning-effort", "off",
+            "--temperature", "0.0",
+            "--no-at-expand",
+            "--no-stream",
+            "--trajectory-out", str(traj_file),
+            "--", "- Fix issue in @secret.txt",
+        ])
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert rc == 0
+    assert len(captured_bodies) == 1
+    sent = captured_bodies[0]
+    assert sent["temperature"] == 0.0
+    user_msgs = [m["content"] for m in sent["messages"] if m.get("role") == "user"]
+    assert user_msgs[-1].startswith("- Fix issue in @secret.txt")
+    assert "[Attached workspace @file references]" not in user_msgs[-1]
+    assert "DO_NOT_INJECT" not in user_msgs[-1]
+
+    traj = json.loads(traj_file.read_text(encoding="utf-8"))
+    assert traj["temperature"] == 0.0
+    assert traj["finish_reason"] == "completed"
+    assert traj["final_response"] == "DASH_OK"

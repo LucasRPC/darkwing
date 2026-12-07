@@ -18,7 +18,6 @@ uv tool install --python 3.12 "git+https://github.com/LucasRPC/darkwing.git"
 
 ```bash
 darkwing \
-  -p "$TASK_PROMPT" \
   --provider custom-openai \
   --base-url "$OPENAI_BASE_URL" \
   --api-key "$DARKWING_API_KEY" \
@@ -28,12 +27,16 @@ darkwing \
   --max-output-tokens "$HLB_MAX_OUTPUT_TOKENS" \
   --supports-vision "$SUPPORTS_VISION" \
   --max-iterations 0 \
+  --no-at-expand \
   --no-stream \
-  --trajectory-out /logs/agent/darkwing-trajectory.json
+  --trajectory-out /logs/agent/darkwing-trajectory.json \
+  -- "$TASK_PROMPT"
 ```
 
 Notes:
-- Pass `-p -` to read the prompt from `stdin`.
+- Leading-dash prompts are safe both via `-- "$TASK_PROMPT"` and via `-p "- bullet..."` (normalized before `argparse`); pass `-p -` to read from `stdin`.
+- `--no-at-expand` (or `DARKWING_NO_AT_EXPAND=1`) keeps raw benchmark prompts untouched (disables inline `@file` expansion so `atif-scan` / `safeagents` prompt checks see the exact task text).
+- `--temperature <float>` (or `DARKWING_TEMPERATURE`) overrides sampling temperature for RL rollouts (`0.8` / `1.0`) or deterministic evals (`0.0`).
 - `--max-iterations 0` disables step caps (matching the Harness Leaderboard rule: *"nothing caps steps, tokens or cost per task"*).
 - `--max-output-tokens 0` omits `max_tokens` on the wire so strict-window SGLang routes grant the full remaining window.
 - `--provider custom-openai` treats loopback proxy URLs (such as `http://127.0.0.1:<meter>/v1`) as clean OpenAI-compatible endpoints — no llama.cpp-specific fields (`dry_multiplier`, `chat_template_kwargs`, `/slots`) are sent, and top-level `reasoning_effort` (`low | medium | high | max`) is forwarded directly (with automatic HTTP 400 fallback if a server rejects it).
@@ -75,3 +78,37 @@ def wire_darkwing(model: str, effort: str, limits: Limits) -> tuple[dict[str, An
 | **Compaction & Context** | KV-cache-safe micro-compaction of superseded reads + 24 KB SQLite lossless epoch archive (`read_archive`) + grounded semantic compaction preserving standing user constraints & archive digests at `80%` of `context_window` |
 | **Resilience** | Real-time SSE reasoning-loop abort, thinking-starvation effort step-down recovery, HTTP 400 reply-token clamp, cancel-aware jittered `408/409/429/5xx` backoff, savepoint syntax rollback, semantic loop guard, and deterministic pre-finish verification gate |
 | **Reasoning Effort** | Explicit `off | low | medium | high | xhigh | max`, or KV-pinned `auto` v2 (defaults real tasks to `high`, whitelist `off` for trivial turns, monotonic `xhigh` escalation on loops) |
+
+## 5. Training a Darkwing Harness Adapter (`trl-lib/trl-recipes`)
+
+Darkwing plugs straight into Hugging Face × TRL's online RL [Harness Adapters](https://huggingface.co/blog/harness-adapters-for-all) workflow (`AsyncGRPOTrainer` + OpenEnv Harbor + `safeagents`), training a small LoRA (`r=32`) inside unmodified Darkwing rollouts while keeping base weights frozen (0% inference overhead once merged into GGUF).
+
+### Minimal Harbor Sandbox Command for RL Rollouts
+
+```bash
+DARKWING_WEB_FETCH=0 \
+DARKWING_NO_AT_EXPAND=1 \
+darkwing \
+  --provider custom-openai \
+  --base-url "$OPENAI_BASE_URL" \
+  --api-key "${OPENAI_API_KEY:-harbor}" \
+  --model "$MODEL_NAME" \
+  --reasoning-effort "${REASONING_EFFORT:-off}" \
+  --temperature "${TEMPERATURE:-0.8}" \
+  --context-window "${CONTEXT_WINDOW:-32768}" \
+  --max-output-tokens "${MAX_OUTPUT_TOKENS:-8192}" \
+  --supports-vision false \
+  --max-iterations "${AGENT_STEP_LIMIT:-50}" \
+  --no-stream \
+  --trajectory-out /logs/agent/darkwing-trajectory.json \
+  -- "$TASK_PROMPT"
+```
+
+### Verified Recipe Targets (`trl-lib/trl-recipes/recipes/harness-adapters/`)
+
+- **Cheap end-to-end smoke test (~$10 on HF Jobs):** `LFM3-1.7B` (`h200x2`, `r=32`, all-linear LoRA, `lr=1e-5`, `GA=4`, 65k window).
+- **Flagship local-first target:** `Qwen/Qwen4-35B-A3B` (`h200x2`, `r=32`, attention-only `q_proj, k_proj, v_proj, o_proj` across the 10 full-attention QSA layers with experts/GDN/vision frozen, `--ngram-on-cpu`, `lr=2e-5`, `GA=16`, `TOKEN_BUDGET=32768`, UltraTerminal 1,726 tasks).
+- **Reward & checkpoint tips from HF's ablations:**
+  - Tool-efficiency bonus: `0.1 * clip(1 - n_calls / 30, 0, 1)` on solved rollouts, length penalty capped at 65k, flat `1.0` on all-pass groups so easy tasks don't trigger premature stopping.
+  - Average 2–3 LoRA checkpoints (e.g. `0.50·S300 + 0.35·S200 + 0.15·S100`) before merging/quantizing to `UD-Q4_K_XL` and publishing with the `harness-adapter` Hub tag.
+
