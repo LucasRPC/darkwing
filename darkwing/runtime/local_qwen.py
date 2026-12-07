@@ -574,17 +574,34 @@ class StrataControl(_BaseLocalControl):
 
 
 QWEN4_PORT = int(os.environ.get("DARKWING_QWEN4_PORT", "8084") or 8084)
-QWEN4_MODEL = os.environ.get("DARKWING_QWEN4_MODEL", "qwen4-35b-a3b-ud-iq4_xs").strip() or "qwen4-35b-a3b-ud-iq4_xs"
+_QWEN4_V0228_DIR = LAB_ROOT / "Strata-v0.2.28"
+_QWEN4_V0228_Q4KXL_CFG = _QWEN4_V0228_DIR / "strata-qwen4-35b-a3b-abliterated-q4kxl.json"
 _QWEN4_V0226_DIR = LAB_ROOT / "Strata-v0.2.26"
 _QWEN4_LEGACY_DIR = LAB_ROOT / "Strata-qwen4"
-QWEN4_DIR = _QWEN4_V0226_DIR if (_QWEN4_V0226_DIR / "strata-qwen4-35b-a3b.json").is_file() else _QWEN4_LEGACY_DIR
-QWEN4_PYTHON = LAB_ROOT / ".venv" / "Scripts" / "python.exe"
-QWEN4_SERVER = (
-    QWEN4_DIR / "repo" / "terminal" / "serve" / "server.py"
-    if (QWEN4_DIR / "repo" / "terminal" / "serve" / "server.py").is_file()
-    else QWEN4_DIR / "terminal" / "serve" / "server.py"
+if _QWEN4_V0228_Q4KXL_CFG.is_file():
+    QWEN4_DIR = _QWEN4_V0228_DIR
+    QWEN4_CONFIG = _QWEN4_V0228_Q4KXL_CFG
+elif (_QWEN4_V0226_DIR / "strata-qwen4-35b-a3b.json").is_file():
+    QWEN4_DIR = _QWEN4_V0226_DIR
+    QWEN4_CONFIG = _QWEN4_V0226_DIR / "strata-qwen4-35b-a3b.json"
+else:
+    QWEN4_DIR = _QWEN4_LEGACY_DIR
+    QWEN4_CONFIG = _QWEN4_LEGACY_DIR / "strata-qwen4-35b-a3b.json"
+
+_QWEN4_CFG_MODEL = str(_read_json(QWEN4_CONFIG).get("model_name") or "").strip() if QWEN4_CONFIG.is_file() else ""
+QWEN4_MODEL = (
+    os.environ.get("DARKWING_QWEN4_MODEL", "").strip()
+    or _QWEN4_CFG_MODEL
+    or "qwen4-35b-a3b-ud-iq4_xs"
 )
-QWEN4_CONFIG = QWEN4_DIR / "strata-qwen4-35b-a3b.json"
+QWEN4_PYTHON = LAB_ROOT / ".venv" / "Scripts" / "python.exe"
+_QWEN4_SERVER_CANDIDATES = (
+    QWEN4_DIR / "repo" / "terminal" / "serve" / "server.py",
+    QWEN4_DIR / "terminal" / "serve" / "server.py",
+    _QWEN4_V0226_DIR / "repo" / "terminal" / "serve" / "server.py",
+    _QWEN4_LEGACY_DIR / "terminal" / "serve" / "server.py",
+)
+QWEN4_SERVER = next((p for p in _QWEN4_SERVER_CANDIDATES if p.is_file()), _QWEN4_SERVER_CANDIDATES[0])
 
 
 def _qwen4_state_root() -> Path:
@@ -650,7 +667,11 @@ class Qwen4Control(_BaseLocalControl):
         srv = Path(os.environ.get("DARKWING_QWEN4_SERVER", "").strip() or str(QWEN4_SERVER))
         term_dir = srv.parent.parent  # .../terminal
         bin_dir = QWEN4_DIR / "bin"
-        extra: dict[str, str] = {"PYTHONPATH": str(term_dir), "CUDA_VISIBLE_DEVICES": "0"}
+        extra: dict[str, str] = {
+            "PYTHONPATH": str(term_dir),
+            "CUDA_VISIBLE_DEVICES": "0",
+            "STRATA_ARENA_RAM_WAIT_S": os.environ.get("STRATA_ARENA_RAM_WAIT_S", "0"),
+        }
         if bin_dir.is_dir():
             extra["PATH"] = os.pathsep.join((str(bin_dir), os.environ.get("PATH", "")))
         return extra
