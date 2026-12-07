@@ -216,3 +216,44 @@ def test_web_ui_has_five_mode_effort_select() -> None:
         assert opt in _INDEX_HTML
     assert "setThinkingEffort" in _INDEX_HTML
     _ = SimpleNamespace(ok=True)
+
+
+def test_terminal_detached_child_pipe_cutoff_fast_and_preserves_stdout(tmp_path: Path) -> None:
+    import sys
+    import time
+
+    import psutil
+
+    script = tmp_path / "spawn_child.py"
+    script.write_text(
+        "import subprocess, sys\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'], close_fds=False)\n"
+        "print('PIPE_OK_PID=' + str(p.pid), flush=True)\n",
+        encoding="utf-8",
+    )
+    mgr = TerminalManager(cwd=tmp_path)
+    pids: list[int] = []
+    try:
+        t0 = time.monotonic()
+        fg = json.loads(mgr.run_command(f'"{sys.executable}" spawn_child.py', timeout=10))
+        fg_dt = time.monotonic() - t0
+        assert fg["exit_code"] == 0
+        assert "PIPE_OK_PID=" in fg["output"]
+        assert fg_dt < 1.0
+        pids.append(int(fg["output"].split("PIPE_OK_PID=")[1].split()[0]))
+
+        t1 = time.monotonic()
+        mgr.run_command(f'"{sys.executable}" spawn_child.py', background=True, notify=True)
+        ev = mgr.wait_for_next_notification(timeout=2.0)
+        bg_dt = time.monotonic() - t1
+        assert len(ev) == 1
+        assert "PIPE_OK_PID=" in ev[0]["output"]
+        assert bg_dt < 1.2
+        pids.append(int(ev[0]["output"].split("PIPE_OK_PID=")[1].split()[0]))
+    finally:
+        mgr.cleanup()
+        for pid in pids:
+            try:
+                psutil.Process(pid).kill()
+            except Exception:
+                pass

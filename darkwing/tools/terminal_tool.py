@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import codecs
+import ctypes
 from dataclasses import dataclass, field
 import json
 import os
+import select
 import sqlite3
 from pathlib import Path
 import subprocess
@@ -20,6 +23,140 @@ from darkwing.core.verifier import output_shows_test_failure
 from darkwing.tools.command_guard import ApprovalCallback, authorize_command
 from darkwing.tools.output_distiller import distill_terminal_output
 from darkwing.tools.windows_fast_exec import build_exec_argv
+
+
+_POST_EXIT_IDLE_GRACE_S = 0.15
+_POST_EXIT_MAX_DRAIN_S = 0.50
+
+if os.name == "nt":
+    import msvcrt
+    from ctypes import wintypes
+
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.PeekNamedPipe.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _k32.PeekNamedPipe.restype = wintypes.BOOL
+else:
+    msvcrt = None  # type: ignore[assignment]
+    _k32 = None  # type: ignore[assignment]
+
+
+def _win_pipe_available(fd: int) -> tuple[int, bool]:
+    """Return ``(bytes_available, eof)`` for a Windows pipe fd without blocking."""
+    assert msvcrt is not None and _k32 is not None
+    try:
+        handle = msvcrt.get_osfhandle(fd)
+    except OSError:
+        return 0, True
+    avail = ctypes.c_ulong(0)
+    ok = _k32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None)
+    if not ok:
+        return 0, True
+    return int(avail.value), False
+
+
+def _start_nonblocking_pipe_reader(
+    proc: subprocess.Popen[bytes],
+    out_buf: list[str],
+    *,
+    max_chars: int = 4 * 1024 * 1024,
+    idle_grace_s: float = _POST_EXIT_IDLE_GRACE_S,
+    max_drain_s: float = _POST_EXIT_MAX_DRAIN_S,
+) -> tuple[threading.Thread, dict[str, bool]]:
+    """Read raw bytes from `proc.stdout` without blocking on 4 KB buffers or inherited child pipes.
+
+    Once `proc.poll() is not None`:
+    - Keeps draining immediately while bytes are present (zero truncation on burst output).
+    - If a detached descendant keeps the pipe open with no new bytes for `idle_grace_s` (150 ms)
+      or total post-exit drain exceeds `max_drain_s` (500 ms), stops cleanly and closes `proc.stdout`
+      with zero handle/thread leaks.
+    """
+    state = {"detached_pipe": False}
+
+    def _run() -> None:
+        pipe = proc.stdout
+        if pipe is None:
+            return
+        try:
+            fd = pipe.fileno()
+        except Exception:
+            return
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        chars = 0
+        exit_seen_at: Optional[float] = None
+        last_data_at = time.monotonic()
+
+        try:
+            while True:
+                if os.name == "nt":
+                    avail, eof = _win_pipe_available(fd)
+                    if avail > 0:
+                        chunk = os.read(fd, min(65536, avail))
+                        if not chunk:
+                            break
+                        last_data_at = time.monotonic()
+                        text = decoder.decode(chunk, final=False).replace("\r\n", "\n")
+                        if text and chars < max_chars:
+                            out_buf.append(text)
+                            chars += len(text)
+                        continue
+                    if eof:
+                        break
+                    exited = proc.poll() is not None
+                    if exited:
+                        now = time.monotonic()
+                        if exit_seen_at is None:
+                            exit_seen_at = now
+                            if last_data_at < exit_seen_at:
+                                last_data_at = exit_seen_at
+                        if (now - exit_seen_at) >= max_drain_s or (now - last_data_at) >= idle_grace_s:
+                            state["detached_pipe"] = True
+                            break
+                        time.sleep(0.005)
+                    else:
+                        time.sleep(0.001)
+                else:
+                    exited = proc.poll() is not None
+                    ready, _, _ = select.select([fd], [], [], 0.01)
+                    if ready:
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            break
+                        last_data_at = time.monotonic()
+                        text = decoder.decode(chunk, final=False)
+                        if text and chars < max_chars:
+                            out_buf.append(text)
+                            chars += len(text)
+                        continue
+                    if exited:
+                        now = time.monotonic()
+                        if exit_seen_at is None:
+                            exit_seen_at = now
+                            if last_data_at < exit_seen_at:
+                                last_data_at = exit_seen_at
+                        if (now - exit_seen_at) >= max_drain_s or (now - last_data_at) >= idle_grace_s:
+                            state["detached_pipe"] = True
+                            break
+        except OSError:
+            pass
+        finally:
+            tail = decoder.decode(b"", final=True).replace("\r\n", "\n")
+            if tail and chars < max_chars:
+                out_buf.append(tail)
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    reader = threading.Thread(target=_run, daemon=True)
+    reader.start()
+    return reader, state
 
 
 def reactive_wakeup_enabled() -> bool:
@@ -85,9 +222,9 @@ class TerminalManager:
 
     def _watch_job(self, job: BackgroundJob, store: Optional[EpochArchiveStore]) -> None:
         try:
-            stdout, _ = job.proc.communicate()
-            if stdout:
-                job.output_chunks.append(stdout)
+            reader, _ = _start_nonblocking_pipe_reader(job.proc, job.output_chunks)
+            job.proc.wait()
+            reader.join(timeout=_POST_EXIT_MAX_DRAIN_S + 0.5)
             job.exit_code = int(job.proc.returncode or 0)
         except Exception as exc:
             job.output_chunks.append(f"\n[job watcher error: {exc}]")
@@ -183,9 +320,7 @@ class TerminalManager:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+                bufsize=0,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             jid = f"bg_{uuid.uuid4().hex[:8]}"
@@ -215,32 +350,14 @@ class TerminalManager:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+                bufsize=0,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except OSError as exc:
             return json.dumps({"error": f"Failed to execute command: {exc}", "exit_code": 127})
 
         out_buf: list[str] = []
-        max_fg_chars = 4 * 1024 * 1024  # 4 MiB foreground stdout cap to prevent host OOM
-        fg_chars = 0
-
-        def _drain_stdout() -> None:
-            nonlocal fg_chars
-            if proc.stdout is None:
-                return
-            try:
-                for chunk in iter(lambda: proc.stdout.read(4096), ""):
-                    if fg_chars < max_fg_chars:
-                        out_buf.append(chunk)
-                        fg_chars += len(chunk)
-            except Exception:
-                pass
-
-        reader = threading.Thread(target=_drain_stdout, daemon=True)
-        reader.start()
+        reader, pipe_state = _start_nonblocking_pipe_reader(proc, out_buf)
 
         def _kill_tree(pid: int) -> None:
             try:
@@ -281,7 +398,8 @@ class TerminalManager:
             proc.wait(timeout=2)
         except Exception:
             pass
-        reader.join(timeout=1.5)
+        reader.join(timeout=_POST_EXIT_MAX_DRAIN_S + 0.5)
+        detached_child_pipe = bool(pipe_state["detached_pipe"])
         raw_out = "".join(out_buf)
 
         if cancelled:
@@ -314,6 +432,8 @@ class TerminalManager:
             payload["reported_test_failure"] = True
         if used_fast:
             payload["fast_exec"] = True
+        if detached_child_pipe:
+            payload["detached_child_pipe"] = True
         if digest:
             payload["archive_digest"] = digest[:12]
         return json.dumps(payload, ensure_ascii=False)
