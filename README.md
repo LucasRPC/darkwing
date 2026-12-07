@@ -69,6 +69,7 @@ Run `darkwing setup`, `/models`, or click **Models & Providers → Scan Local Se
   - **0 ms ACID Savepoint Rollback** + **Turn Undo (`/undo`)** let you revert any turn's file edits instantly.
   - **Atomic Multi-Patch** & **Post-Edit Diagnostics** catch syntax errors before they compound.
   - **Fresh-Context Verifier (`/verify`)** audits on-disk diffs against test evidence in a clean context window.
+  - **2-Model, 5-Lens Cross-Model PR Reviewer (`darkwing review`)** runs 5 parallel specialist lenses (`correctness`, `security`, `tests`, `dry`, `docs`) on Model A and verifies every candidate finding with an independent Model B Skeptic to kill false positives — both locally before pushing and automatically on GitHub PRs via `.github/workflows/darkwing-review.yml`.
   - **Adaptive Thinking Effort (`/think auto|off|low|high|xhigh`)** keeps quick answers instant while engaging deep reasoning on hard bugs.
 - **Privacy & Secret Hygiene** — API keys are resolved from environment variables or stored separately in `~/.darkwing/credentials.json` (`0600`) and are **never** written into `config.yaml` or echoed in Web API responses. Use `/local on` or `[local-only]` to lock any session to strict loopback-only inference.
 
@@ -124,7 +125,7 @@ Direct endpoint comparison on 22 blind tasks (10 hard reasoning, 10 hard coding,
 | `Balanced.strata` + MTP (v0.2.26) | 17/22 (77.3%) | 9/10 · 6/10 · 2/2 | 119.1 / 138.9 tok/s | 1,090 tok/s | 23.59 GB |
 | `Cyber-Frost-35B Q4_K_M` | 16/22 (72.7%) | 10/10 · 4/10 · 2/2 | 236.2 / 276.2 tok/s | 2,517 tok/s | 23.37 GB |
 
-*Note: Local Gym, 9-harness gauntlet, HumanEval subset, and blind shootout metrics are reproducible development benchmarks rather than full SWE-bench leaderboard claims. Automated verification (`pytest`) covers **257 tests** across provider harmonization, native Anthropic SSE streaming, Codex App-Server JSON-RPC, local server auto-discovery, SQLite MMU, savepoint rollback, two-pass output distillation, and Web UI SSE.*
+*Note: Local Gym, 9-harness gauntlet, HumanEval subset, and blind shootout metrics are reproducible development benchmarks rather than full SWE-bench leaderboard claims. Automated verification (`pytest`) covers **264 tests** across provider harmonization, native Anthropic SSE streaming, Codex App-Server JSON-RPC, local server auto-discovery, SQLite MMU, savepoint rollback, two-pass output distillation, cross-model PR review, and Web UI SSE.*
 
 ---
 
@@ -132,6 +133,7 @@ Direct endpoint comparison on 22 blind tasks (10 hard reasoning, 10 hard coding,
 
 ```text
 darkwing setup                          Interactive local scanner + cloud/Codex connector
+darkwing review --base main             2-model, 5-lens cross-model review of your diff (add --staged or --fail-on-p1)
 darkwing --profile <name>               Start with a saved profile (also works with --web)
 darkwing --provider anthropic           One-shot provider override
 darkwing --web --port 8765              Launch the local browser Web UI

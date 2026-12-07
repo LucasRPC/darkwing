@@ -954,6 +954,154 @@ def _run_repl(
     return 0
 
 
+def _run_review_cli(argv: list[str]) -> int:
+    """Run the 2-model, 5-lens cross-model PR & diff reviewer (`darkwing review`)."""
+    import json as _json
+    from darkwing.core.pr_reviewer import (
+        REVIEW_LENSES,
+        build_review_clients,
+        collect_git_review_context,
+        format_review_markdown,
+        post_github_pr_review,
+        run_cross_model_pr_review,
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="darkwing review",
+        description="Two-model, 5-lens cross-model PR & diff reviewer (correctness, security, tests, DRY, docs + Skeptic verifier)",
+    )
+    parser.add_argument("--cwd", default=os.getcwd(), help="Git repository directory")
+    parser.add_argument("--base", default=None, help="Base git ref to diff against (e.g. main or origin/main)")
+    parser.add_argument("--staged", action="store_true", help="Review staged git changes (--cached)")
+    parser.add_argument("--pr-title", default="", help="Optional PR title or change summary")
+    parser.add_argument("--reviewer-model", default=None, help="Stage-1 specialist lens model (or env DARKWING_REVIEW_MODEL)")
+    parser.add_argument("--reviewer-provider", default=None, help="Stage-1 provider ID (or env DARKWING_REVIEW_PROVIDER)")
+    parser.add_argument("--base-url", default=None, help="Stage-1 API base URL (or env DARKWING_REVIEW_BASE_URL)")
+    parser.add_argument("--api-key", default=None, help="Stage-1 API key (or env DARKWING_REVIEW_API_KEY / OPENROUTER_API_KEY)")
+    parser.add_argument("--verifier-model", default=None, help="Stage-2 cross-model Skeptic verifier (or env DARKWING_VERIFIER_MODEL)")
+    parser.add_argument("--verifier-provider", default=None, help="Stage-2 provider ID (or env DARKWING_VERIFIER_PROVIDER)")
+    parser.add_argument("--verifier-base-url", default=None, help="Stage-2 API base URL (or env DARKWING_VERIFIER_BASE_URL)")
+    parser.add_argument("--verifier-api-key", default=None, help="Stage-2 API key (or env DARKWING_VERIFIER_API_KEY)")
+    parser.add_argument(
+        "--lenses",
+        default=",".join(REVIEW_LENSES),
+        help=f"Comma-separated lenses to run (default: {','.join(REVIEW_LENSES)})",
+    )
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON report")
+    parser.add_argument("--fail-on-p1", action="store_true", help="Exit with status 1 if any blocking P1 issue is found")
+    parser.add_argument("--github-pr", type=int, default=None, help="Post inline review comments to this GitHub PR number")
+    parser.add_argument("--repo", default=None, help="GitHub owner/repo slug (default: env GITHUB_REPOSITORY)")
+    parser.add_argument("--commit-sha", default=None, help="PR head commit SHA (default: env GITHUB_SHA)")
+    parser.add_argument("--github-token", default=None, help="GitHub API token (default: env GITHUB_TOKEN)")
+    args = parser.parse_args(argv)
+
+    requested_lenses = [x.strip().lower() for x in args.lenses.split(",") if x.strip()]
+    invalid_lenses = [x for x in requested_lenses if x not in REVIEW_LENSES]
+    if invalid_lenses:
+        print(f"Unknown --lenses value(s): {', '.join(invalid_lenses)} (valid: {', '.join(REVIEW_LENSES)})", file=sys.stderr)
+        return 2
+
+    has_cloud_override = any([
+        args.base_url,
+        args.api_key,
+        args.reviewer_provider,
+        os.environ.get("DARKWING_REVIEW_BASE_URL"),
+        os.environ.get("DARKWING_REVIEW_API_KEY"),
+        os.environ.get("OPENROUTER_API_KEY"),
+    ])
+
+    cfg_model: dict[str, object] = {}
+    if not has_cloud_override:
+        try:
+            cfg = load_config()
+            if isinstance(cfg, dict) and isinstance(cfg.get("model"), dict):
+                cfg_model = cfg["model"]
+        except Exception:
+            cfg_model = {}
+
+    r_provider = args.reviewer_provider or os.environ.get("DARKWING_REVIEW_PROVIDER") or (str(cfg_model.get("provider") or "") or None)
+    r_base = args.base_url or os.environ.get("DARKWING_REVIEW_BASE_URL") or (str(cfg_model.get("base_url") or "") or None)
+    cfg_key_env = str(cfg_model.get("api_key_env") or "").strip()
+    cfg_api_key = (os.environ.get(cfg_key_env) if cfg_key_env else None) or (str(cfg_model.get("api_key") or "") or None)
+    r_key = (
+        args.api_key
+        or os.environ.get("DARKWING_REVIEW_API_KEY")
+        or os.environ.get("OPENROUTER_API_KEY")
+        or (cfg_api_key if not has_cloud_override else None)
+    )
+    r_model = (
+        args.reviewer_model
+        or os.environ.get("DARKWING_REVIEW_MODEL")
+        or (str(cfg_model.get("name") or "") if not has_cloud_override else "")
+        or "qwen/qwen3-coder"
+    )
+    effective_base = r_base or "https://openrouter.ai/api/v1"
+    default_verifier = "deepseek/deepseek-chat-v3-0324" if "openrouter.ai" in effective_base.lower() else r_model
+    v_model_req = args.verifier_model or os.environ.get("DARKWING_VERIFIER_MODEL") or default_verifier
+
+    try:
+        diff_text, files, source_ctx, right_lines = collect_git_review_context(
+            args.cwd,
+            base_ref=args.base,
+            staged=args.staged,
+        )
+    except Exception as exc:
+        print(f"darkwing review failed to collect git diff: {exc}", file=sys.stderr)
+        return 2
+
+    r_client, v_client, v_model = build_review_clients(
+        reviewer_provider=r_provider,
+        reviewer_base_url=r_base,
+        reviewer_api_key=r_key,
+        reviewer_model=r_model,
+        verifier_provider=args.verifier_provider or os.environ.get("DARKWING_VERIFIER_PROVIDER"),
+        verifier_base_url=args.verifier_base_url or os.environ.get("DARKWING_VERIFIER_BASE_URL"),
+        verifier_api_key=args.verifier_api_key or os.environ.get("DARKWING_VERIFIER_API_KEY"),
+        verifier_model=v_model_req,
+    )
+
+    report = run_cross_model_pr_review(
+        diff_text=diff_text,
+        source_context=source_ctx,
+        files_reviewed=files,
+        diff_right_lines=right_lines,
+        reviewer_client=r_client,
+        reviewer_model=r_model,
+        verifier_client=v_client,
+        verifier_model=v_model,
+        lenses=requested_lenses or REVIEW_LENSES,
+        pr_title=args.pr_title,
+    )
+
+    if args.github_pr:
+        repo = (args.repo or os.environ.get("GITHUB_REPOSITORY") or "").strip()
+        gh_token = (args.github_token or os.environ.get("GITHUB_TOKEN") or "").strip()
+        commit_sha = (args.commit_sha or os.environ.get("GITHUB_SHA") or "").strip() or None
+        if not repo or not gh_token:
+            print("--github-pr requires --repo (or GITHUB_REPOSITORY) and --github-token (or GITHUB_TOKEN)", file=sys.stderr)
+            return 2
+        try:
+            post_github_pr_review(
+                repo=repo,
+                pr_number=args.github_pr,
+                token=gh_token,
+                report=report,
+                commit_sha=commit_sha,
+            )
+        except Exception as exc:
+            print(f"Failed to post GitHub PR review: {exc}", file=sys.stderr)
+            return 2
+
+    if args.as_json:
+        print(_json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(format_review_markdown(report))
+
+    if args.fail_on_p1 and (report.verdict == "REQUEST_CHANGES" or any(f.severity == "P1" for f in report.findings)):
+        return 1
+    return 0
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -966,6 +1114,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         save_default_config_if_missing()
         run_setup_wizard()
         return 0
+    if raw_argv and raw_argv[0] == "review":
+        return _run_review_cli(raw_argv[1:])
 
     parser = argparse.ArgumentParser(prog="darkwing", description="Darkwing: Universal Local-First & Cloud-Harmonized AI Coding Agent Harness")
     parser.add_argument("-q", "--query", help="Run a single prompt non-interactively and exit")
