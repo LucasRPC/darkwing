@@ -125,7 +125,7 @@ Direct endpoint comparison on 22 blind tasks (10 hard reasoning, 10 hard coding,
 | `Balanced.strata` + MTP (v0.2.26) | 17/22 (77.3%) | 9/10 · 6/10 · 2/2 | 119.1 / 138.9 tok/s | 1,090 tok/s | 23.59 GB |
 | `Cyber-Frost-35B Q4_K_M` | 16/22 (72.7%) | 10/10 · 4/10 · 2/2 | 236.2 / 276.2 tok/s | 2,517 tok/s | 23.37 GB |
 
-*Note: Local Gym, 9-harness gauntlet, HumanEval subset, and blind shootout metrics are reproducible development benchmarks rather than full SWE-bench leaderboard claims. Automated verification (`pytest`) covers **264 tests** across provider harmonization, native Anthropic SSE streaming, Codex App-Server JSON-RPC, local server auto-discovery, SQLite MMU, savepoint rollback, two-pass output distillation, cross-model PR review, and Web UI SSE.*
+*Note: Local Gym, 9-harness gauntlet, HumanEval subset, and blind shootout metrics are reproducible development benchmarks rather than full SWE-bench leaderboard claims. Automated verification (`pytest`) covers **270 tests** across provider harmonization, native Anthropic SSE streaming, Codex App-Server JSON-RPC, local server auto-discovery, SQLite MMU, savepoint rollback, two-pass output distillation, streaming loop-guard & context-clamp, cross-model PR review, and Web UI SSE.*
 
 ---
 

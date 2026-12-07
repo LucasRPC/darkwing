@@ -1,0 +1,240 @@
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from darkwing.core.agent import DarkwingAgent
+from darkwing.runtime.stream_resilience import (
+    canonicalize_messages_for_kv,
+    canonicalize_tools,
+    detect_reasoning_loop,
+    extract_available_reply_tokens,
+    is_context_overflow_error,
+    tail_from_parts,
+)
+
+
+def test_detect_reasoning_loop_catches_rumination_without_false_positives() -> None:
+    # 1. Extreme short-period repetition (zlib ratio < 0.14)
+    assert detect_reasoning_loop("Wait let me recheck that step. " * 90) is True
+
+    # 2. Longer sentence/paragraph rumination (>=6 repeats of a 64-char chunk in 3K window)
+    long_sentence = (
+        "Let me carefully verify the exact line numbers in the parser before calling patch_tool so nothing breaks. "
+    )
+    assert detect_reasoning_loop(long_sentence * 8) is True
+
+    # 3. Diverse real technical reasoning must NOT false-positive
+    diverse = "\n".join(
+        f"Step {i}: inspect module_{i}.py function handle_case_{i} for boundary condition value={i * 17 + 3}."
+        for i in range(40)
+    )
+    assert len(diverse) > 2000
+    assert detect_reasoning_loop(diverse) is False
+
+    # 4. Short text below threshold never triggers
+    assert detect_reasoning_loop("abc " * 20) is False
+
+
+def test_tail_from_parts_collects_exact_suffix() -> None:
+    parts = [f"chunk-{i:03d}-" + ("x" * 100) for i in range(60)]
+    full = "".join(parts)
+    assert tail_from_parts(parts, max_chars=500) == full[-500:]
+    assert tail_from_parts([], max_chars=500) == ""
+
+
+def test_context_overflow_parsing_across_servers() -> None:
+    # TensorFold / Strata explicit reply-token cap
+    tf_err = "BadRequestError: prompt too long; please request at most 6400 reply tokens."
+    assert is_context_overflow_error(tf_err) is True
+    assert extract_available_reply_tokens(tf_err) == 6400
+
+    # OpenAI / vLLM / SGLang message + completion overflow
+    vllm_err = (
+        "This model's maximum context length is 32768 tokens. "
+        "However, you requested 36288 tokens (24000 in the messages, 12288 in the completion)."
+    )
+    assert is_context_overflow_error(vllm_err) is True
+    assert extract_available_reply_tokens(vllm_err) == 32768 - 24000 - 64
+
+    # llama.cpp pure prompt overflow -> 0 reply room -> must compact
+    llama_err = "request (34000 tokens) exceeds the available context size (32768 tokens)"
+    assert is_context_overflow_error(llama_err) is True
+    assert extract_available_reply_tokens(llama_err) == 0
+
+    # Non-context error
+    assert is_context_overflow_error("HTTP 500 internal server error") is False
+    assert extract_available_reply_tokens("HTTP 500 internal server error") is None
+
+
+def test_request_canonicalization_preserves_order_and_stabilizes_json() -> None:
+    tools = [
+        {"type": "function", "function": {"parameters": {"type": "object", "properties": {"z": {}, "a": {}}}, "name": "read_file"}},
+        {"type": "function", "function": {"name": "write_file", "parameters": {"required": ["path"], "type": "object"}}},
+    ]
+    canon_t = canonicalize_tools(tools)
+    assert [t["function"]["name"] for t in canon_t] == ["read_file", "write_file"]
+    assert list(canon_t[0]["function"].keys()) == ["name", "parameters"]
+    assert list(canon_t[0]["function"]["parameters"]["properties"].keys()) == ["a", "z"]
+
+    msgs = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "patch", "arguments": '{ "z": 1,  "a": 2 }'},
+                }
+            ],
+        },
+    ]
+    canon_m = canonicalize_messages_for_kv(msgs)
+    assert canon_m is not msgs
+    assert canon_m[1]["tool_calls"][0]["function"]["arguments"] == '{"a":2,"z":1}'
+    # Input message list is NOT mutated in-place
+    assert msgs[1]["tool_calls"][0]["function"]["arguments"] == '{ "z": 1,  "a": 2 }'
+
+
+def test_agent_streaming_reasoning_loop_guard_aborts_and_recovers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DARKWING_HOME", str(tmp_path / "home"))
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    seen_calls: list[dict] = []
+    closed_streams: list[bool] = []
+
+    class _LoopingStream:
+        def __init__(self) -> None:
+            self._idx = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if self._idx >= 250:
+                raise StopIteration
+            self._idx += 1
+            return SimpleNamespace(
+                usage=None,
+                choices=[
+                    SimpleNamespace(
+                        finish_reason=None,
+                        delta=SimpleNamespace(
+                            reasoning_content="Wait let me double check that line again. ",
+                            content=None,
+                            tool_calls=None,
+                        ),
+                    )
+                ],
+            )
+
+        def close(self) -> None:
+            closed_streams.append(True)
+
+    class _CleanStream:
+        def __init__(self) -> None:
+            self._done = False
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if self._done:
+                raise StopIteration
+            self._done = True
+            return SimpleNamespace(
+                usage=SimpleNamespace(prompt_tokens=100, completion_tokens=12),
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        delta=SimpleNamespace(
+                            reasoning_content="Done checking.",
+                            content="Recovered cleanly after loop abort.",
+                            tool_calls=None,
+                        ),
+                    )
+                ],
+            )
+
+    def fake_create(**kwargs):
+        seen_calls.append(dict(kwargs))
+        if len(seen_calls) == 1:
+            return _LoopingStream()
+        return _CleanStream()
+
+    tokens: list[str] = []
+    agent = DarkwingAgent(
+        cwd=str(ws),
+        base_url="https://api.example.test/v1",
+        api_key="sk-test",
+        model="qwen-test",
+        on_token=tokens.append,
+    )
+    agent.settings.max_output_tokens = 12288
+    monkeypatch.setattr(agent._client.chat.completions, "create", fake_create)
+    try:
+        res = agent.run("Explain 2+2.")
+    finally:
+        agent.close()
+
+    assert res["final_response"] == "Recovered cleanly after loop abort."
+    assert res["reasoning_loop_aborts"] == 1
+    assert closed_streams == [True]
+    assert len(seen_calls) == 2
+    # Retry clamps max_tokens down cleanly and appends a recovery nudge
+    assert seen_calls[1]["max_tokens"] == 4096
+    assert any("repetition loop" in str(m.get("content", "")) for m in seen_calls[1]["messages"])
+
+
+def test_agent_transparent_context_clamp_avoids_unnecessary_compaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DARKWING_HOME", str(tmp_path / "home"))
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    seen_max_tokens: list[int] = []
+
+    def fake_create(**kwargs):
+        seen_max_tokens.append(int(kwargs.get("max_tokens") or 0))
+        if len(seen_max_tokens) == 1:
+            raise RuntimeError(
+                "Error code: 400 - This model's maximum context length is 32768 tokens. "
+                "However, you requested 36288 tokens (24000 in the messages, 12288 in the completion)."
+            )
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    finish_reason="stop",
+                    message=SimpleNamespace(content="Clamped and succeeded.", reasoning_content=None, tool_calls=None),
+                )
+            ],
+            usage=SimpleNamespace(prompt_tokens=24000, completion_tokens=8),
+        )
+
+    agent = DarkwingAgent(
+        cwd=str(ws),
+        base_url="https://api.example.test/v1",
+        api_key="sk-test",
+        model="qwen-test",
+    )
+    agent.settings.max_output_tokens = 12288
+    monkeypatch.setattr(agent._client.chat.completions, "create", fake_create)
+    try:
+        res = agent.run("Say hello.")
+    finally:
+        agent.close()
+
+    assert res["final_response"] == "Clamped and succeeded."
+    assert res["context_clamps"] == 1
+    assert res["compactions"] == 0
+    assert seen_max_tokens == [12288, 32768 - 24000 - 64]

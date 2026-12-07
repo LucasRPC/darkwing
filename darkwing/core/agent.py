@@ -86,6 +86,14 @@ from darkwing.runtime.llamacpp_guard import (
     parse_loopback_base,
     wait_for_slot_idle,
 )
+from darkwing.runtime.stream_resilience import (
+    canonicalize_messages_for_kv,
+    canonicalize_tools,
+    detect_reasoning_loop,
+    extract_available_reply_tokens,
+    is_context_overflow_error,
+    tail_from_parts,
+)
 from darkwing.tools.command_guard import ApprovalCallback
 from darkwing.tools.delegate_tool import DelegationManager
 from darkwing.tools.file_ops import patch_receipt_sink
@@ -97,6 +105,10 @@ from darkwing.tools.turn_undo import TurnUndoManager
 
 _READ_ONLY_TOOLS = frozenset({"read_file", "search_files", "read_archive", "tool_search"})
 _WRITE_TOOLS = frozenset({"write_file", "patch"})
+
+
+class _ReasoningLoopAbort(RuntimeError):
+    """Raised internally when real-time SSE loop-guard aborts runaway reasoning repetition."""
 
 
 def _format_exploration_nudge(no_write_streak: int) -> str:
@@ -765,18 +777,25 @@ class DarkwingAgent:
         iteration: int,
         user_text: str,
         force_local_only: bool = False,
+        max_tokens_override: Optional[int] = None,
+        allow_reasoning_loop_guard: bool = True,
     ) -> tuple[dict[str, Any], dict[str, int]]:
         is_local_llama = (
             parse_loopback_base(self.settings.base_url) is not None
             and is_llamacpp_model(self.settings.model)
         )
         is_qwen4 = is_qwen4_model(self.settings.model)
+        effective_max_tokens = (
+            int(max_tokens_override)
+            if (max_tokens_override is not None and int(max_tokens_override) > 0)
+            else int(self.settings.max_output_tokens or 4096)
+        )
         api_kwargs: dict[str, Any] = {
             "model": self.settings.model,
             "messages": full_messages,
-            "tools": tools,
+            "tools": canonicalize_tools(tools),
             "tool_choice": "auto",
-            "max_tokens": int(self.settings.max_output_tokens or 4096),
+            "max_tokens": effective_max_tokens,
         }
         if is_local_llama and not is_qwen4:
             # Balanced Qwen 3.8 anti-repetition sampling (llama.cpp); Qwen4 uses official model-card settings below.
@@ -871,6 +890,9 @@ class DarkwingAgent:
         if isinstance(active_client, (HarmonizedOpenAIClient, HarmonizedAnthropicClient, HarmonizedCodexAppServerClient)):
             api_kwargs["_thinking_effort"] = str(self.settings.thinking_effort or "auto")
 
+        if isinstance(api_kwargs.get("messages"), list):
+            api_kwargs["messages"] = canonicalize_messages_for_kv(api_kwargs["messages"])
+
         try:
             if not stream_mode:
                 resp = active_client.chat.completions.create(**api_kwargs)
@@ -910,6 +932,10 @@ class DarkwingAgent:
             tc_acc: dict[int, dict[str, Any]] = {}
             usage_obj = None
             cancelled_mid_stream = False
+            loop_aborted = False
+            reas_chars = 0
+            last_loop_check = 0
+            loop_guard_on = allow_reasoning_loop_guard and env_flag("DARKWING_REASONING_LOOP_GUARD", True)
             try:
                 for chunk in stream:
                     if self._cancel_event.is_set():
@@ -925,8 +951,20 @@ class DarkwingAgent:
                     rtok = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
                     if rtok:
                         reasoning_parts.append(rtok)
+                        reas_chars += len(rtok)
                         if self.on_reasoning is not None:
                             self.on_reasoning(rtok)
+                        if (
+                            loop_guard_on
+                            and not content_parts
+                            and not tc_acc
+                            and reas_chars >= 1500
+                            and (reas_chars - last_loop_check >= 256)
+                        ):
+                            last_loop_check = reas_chars
+                            if detect_reasoning_loop(tail_from_parts(reasoning_parts, 3000)):
+                                loop_aborted = True
+                                break
                     tok = getattr(delta, "content", None)
                     if tok:
                         content_parts.append(tok)
@@ -953,11 +991,14 @@ class DarkwingAgent:
                     raise
             finally:
                 self._active_stream = None
-                if cancelled_mid_stream and hasattr(stream, "close"):
+                if (cancelled_mid_stream or loop_aborted) and hasattr(stream, "close"):
                     try:
                         stream.close()
                     except Exception:
                         pass
+
+            if loop_aborted:
+                raise _ReasoningLoopAbort("runaway reasoning repetition detected mid-stream")
 
             msg_dict = {"role": "assistant", "content": "".join(content_parts)}
             if reasoning_parts:
@@ -1037,6 +1078,8 @@ class DarkwingAgent:
             "savepoint_rollbacks": 0,
             "spec_first_active": spec_first_active,
             "loop_guards_triggered": 0,
+            "reasoning_loop_aborts": 0,
+            "context_clamps": 0,
             "exploration_nudges": 0,
             "cancelled": False,
             "max_iterations_reached": False,
@@ -1081,6 +1124,8 @@ class DarkwingAgent:
 
                 assistant_msg = None
                 usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
+                clamped_max_tokens: Optional[int] = None
+                reasoning_loop_retried = False
                 for parse_retry in range(3):
                     try:
                         assistant_msg, usage = self._call_model(
@@ -1089,20 +1134,46 @@ class DarkwingAgent:
                             iteration=iteration,
                             user_text=user_message,
                             force_local_only=turn_local_only,
+                            max_tokens_override=clamped_max_tokens,
+                            allow_reasoning_loop_guard=not reasoning_loop_retried,
                         )
                         break
+                    except _ReasoningLoopAbort:
+                        stats["reasoning_loop_aborts"] += 1
+                        if (
+                            not reasoning_loop_retried
+                            and parse_retry < 2
+                            and not self._cancel_event.is_set()
+                            and self._session_epoch == turn_epoch
+                        ):
+                            reasoning_loop_retried = True
+                            cur_cap = int(clamped_max_tokens or self.settings.max_output_tokens or 4096)
+                            clamped_max_tokens = min(cur_cap, 4096)
+                            turn_msgs.append({
+                                "role": "user",
+                                "content": (
+                                    "[system_nudge: Your previous reasoning stream entered a repetition loop and was "
+                                    "aborted early. Skip repetitive re-checking and emit your next concrete tool call "
+                                    "or concise final answer immediately.]"
+                                ),
+                            })
+                            full_messages = [{"role": "system", "content": self.system_prompt}, *turn_msgs]
+                            continue
+                        raise
                     except Exception as exc:
-                        exc_low = str(exc).lower()
+                        exc_str = str(exc)
                         if (
                             parse_retry < 2
                             and not self._cancel_event.is_set()
                             and self._session_epoch == turn_epoch
-                            and (
-                                "exceeds the context window" in exc_low
-                                or "context_length_exceeded" in exc_low
-                                or "maximum context length" in exc_low
-                            )
+                            and is_context_overflow_error(exc_str)
                         ):
+                            cur_cap = int(clamped_max_tokens or self.settings.max_output_tokens or 4096)
+                            avail_reply = extract_available_reply_tokens(exc_str)
+                            if avail_reply is not None and avail_reply >= 1024 and avail_reply < cur_cap:
+                                clamped_max_tokens = avail_reply
+                                stats["context_clamps"] += 1
+                                continue
                             mmu_snap = self.mmu.compile_world_state(self._last_user_prompt) if self.mmu is not None else ""
                             cres = compact_conversation(
                                 turn_msgs,
@@ -1123,6 +1194,7 @@ class DarkwingAgent:
                             if cres.compacted:
                                 turn_msgs[:] = cres.messages
                                 self._last_actual_prompt_tokens = 0
+                                clamped_max_tokens = None
                                 stats["compactions"] += 1
                                 full_messages = [{"role": "system", "content": self.system_prompt}, *turn_msgs]
                                 continue
