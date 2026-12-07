@@ -30,10 +30,12 @@ RECIPES_DIR="$(hf download trl-lib/trl-recipes --repo-type space --revision "$TR
     --quiet)"
 SCRIPTS="$RECIPES_DIR/recipes/harness-adapters/scripts"
 
-# Stage training scripts + Darkwing OpenEnv seam bootstrap into the bucket
+# Stage training scripts + traj2envs sources + Darkwing OpenEnv seam bootstrap into the bucket
 for f in async_grpo_harbor.py atif_smoldataenvs.py atif_traj2envs.py; do
     hf buckets cp "$SCRIPTS/$f" "hf://buckets/$BUCKET/$f"
 done
+SRC_JSON="$(hf download harness-hub/traj2envs-rl --repo-type dataset --revision "$TRAJ_REV" sources.json --quiet)"
+hf buckets cp "$SRC_JSON" "hf://buckets/$BUCKET/traj2envs_sources.json"
 hf buckets cp "$HERE/sitecustomize.py" "hf://buckets/$BUCKET/darkwing/sitecustomize.py"
 
 hf jobs uv run --detach \
