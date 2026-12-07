@@ -249,7 +249,6 @@ class DarkwingHarborAgent(BaseInstalledAgent):
             "--supports-vision", "true" if route["supports_vision"] else "false",
             "--max-iterations", str(route["max_iterations"]),
             "--no-at-expand",
-            "--no-stream",
             "--trajectory-out", shlex.quote(f"{logs}/{DARKWING_TRAJECTORY_FILE}"),
         ]
         if route["temperature"] is not None:

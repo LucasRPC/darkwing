@@ -1337,6 +1337,10 @@ def _run_cli_session(
             agent_kw["profile"] = args.profile
         if getattr(args, "api_key", None):
             agent_kw["api_key"] = args.api_key
+        if not getattr(args, "no_stream", False):
+            # Keep SSE bytes flowing through remote tunnels (Gradio/Cloudflare) and enable
+            # real-time reasoning-loop abort while keeping headless stdout clean.
+            agent_kw["on_token"] = lambda _tok: None
         agent = DarkwingAgent(**agent_kw)
         try:
             prompt = sys.stdin.read() if args.query == "-" else args.query

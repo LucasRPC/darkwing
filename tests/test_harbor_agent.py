@@ -48,7 +48,7 @@ def test_build_run_command_openenv_intercept_config():
     assert "--temperature 0.8" in cmd
     assert "--max-iterations 50" in cmd
     assert "--no-at-expand" in cmd
-    assert "--no-stream" in cmd
+    assert "--no-stream" not in cmd
     assert "-- '- Fix bug in @README.md'" in cmd
 
 
