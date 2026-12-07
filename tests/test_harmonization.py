@@ -221,4 +221,40 @@ def test_version_single_source_of_truth_and_defensive_read_args(tmp_path: Path) 
         mgr.cleanup()
 
 
+def test_mmu_respects_6kb_distilled_logs_and_preserves_fused_verification_on_page(tmp_path: Path) -> None:
+    from darkwing.core.mmu import SQLiteMMUStore
+
+    # 1. Default MMU must NOT double-page a 6 KB output already distilled by output_distiller.py
+    mmu_default = SQLiteMMUStore(session_db_path=tmp_path / "m_def.sqlite3", scar_db_path=tmp_path / "s_def.sqlite3")
+    try:
+        distilled_6k = json.dumps({
+            "output": "FAILED test_mid\n" + ("x" * 5600) + "\n[Distilled terminal output: 90,000 chars -> 5,620 chars | exit_code=1]",
+            "exit_code": 1,
+        })
+        out = mmu_default.intercept_tool_result("terminal", {"command": "pytest -q"}, distilled_6k)
+        assert "_paged_to_ram" not in out
+    finally:
+        mmu_default.close()
+
+    # 2. When a fused patch+verify output IS paged under a tight limit, verification receipt stays intact
+    mmu_tight = SQLiteMMUStore(
+        session_db_path=tmp_path / "m_tight.sqlite3",
+        scar_db_path=tmp_path / "s_tight.sqlite3",
+        log_page_limit=800,
+    )
+    try:
+        fused = json.dumps({
+            "success": True,
+            "path": "a.py",
+            "verification": {"command": "pytest -q", "exit_code": 0, "output": "ok\n" * 600},
+        })
+        paged = json.loads(mmu_tight.intercept_tool_result("patch", {"path": "a.py", "verify_command": "pytest -q"}, fused))
+        assert "_paged_to_ram" in paged
+        assert paged["verification"]["command"] == "pytest -q"
+        assert paged["verification"]["exit_code"] == 0
+    finally:
+        mmu_tight.close()
+
+
+
 

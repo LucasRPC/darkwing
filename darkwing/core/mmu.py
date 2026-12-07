@@ -687,10 +687,24 @@ class SQLiteMMUStore:
         if not skip_paging:
             is_batch_read = tool == "read_file" and isinstance(parsed.get("files"), list)
             is_code_read = tool == "read_file" and file_path.lower().endswith(_CODE_EXTS)
+            is_distilled_term = (
+                self.log_page_limit >= 2800
+                and isinstance(parsed, dict)
+                and (
+                    (tool == "terminal" and "[Distilled terminal output:" in str(parsed.get("output") or ""))
+                    or (
+                        tool in ("patch", "write_file")
+                        and isinstance(parsed.get("verification"), dict)
+                        and "[Distilled terminal output:" in str(parsed["verification"].get("output") or "")
+                    )
+                )
+            )
             if is_batch_read:
                 limit = max(self.code_page_limit * 2, 24_000)
             elif is_code_read:
                 limit = self.code_page_limit
+            elif is_distilled_term:
+                limit = max(self.log_page_limit, 7_500)
             elif tool == "code_mode":
                 limit = max(self.code_mode_page_limit, self.log_page_limit)
             else:
@@ -753,6 +767,17 @@ class SQLiteMMUStore:
                                    "write_receipt", "write_receipts", "savepoint_rollbacks", "savepoint_errors"):
                         if meta_k in parsed:
                             preview[meta_k] = parsed[meta_k]
+                    if isinstance(parsed.get("verification"), dict):
+                        v_src = parsed["verification"]
+                        v_keep: dict[str, Any] = {}
+                        for vk in ("command", "exit_code", "reported_test_failure", "archive_digest"):
+                            if vk in v_src:
+                                v_keep[vk] = v_src[vk]
+                        v_out = str(v_src.get("output") or v_src.get("tail") or "")
+                        if v_out:
+                            v_keep["tail"] = "\n".join(v_out.splitlines()[-6:])[-400:]
+                        if v_keep:
+                            preview["verification"] = v_keep
                     if parsed.get("error") is not None:
                         preview["error"] = str(parsed["error"])[:300]
                 out_str = json.dumps(preview, ensure_ascii=False)
