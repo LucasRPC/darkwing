@@ -34,11 +34,15 @@ def _find_ruff() -> Optional[str]:
 
 def _python_diagnostics(path: Path, text: str) -> list[str]:
     issues: list[str] = []
-    # Fast stdlib syntax check first (< 2 ms)
+    if "\x00" in text:
+        return issues
+    # Fast stdlib syntax check first
     try:
         ast.parse(text.removeprefix("\ufeff"), filename=str(path))
     except SyntaxError as exc:
         issues.append(f"L{exc.lineno or 1}: SyntaxError: {exc.msg}")
+        return issues
+    except (ValueError, RecursionError, MemoryError):
         return issues
 
     ruff = _find_ruff()

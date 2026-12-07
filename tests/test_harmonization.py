@@ -256,5 +256,19 @@ def test_mmu_respects_6kb_distilled_logs_and_preserves_fused_verification_on_pag
         mmu_tight.close()
 
 
+def test_ast_tools_handle_nul_bytes_without_crashing(tmp_path: Path) -> None:
+    from darkwing.tools.impact_tool import _py_ast_references
+    from darkwing.tools.post_edit_diagnostics import _python_diagnostics
+    from darkwing.tools.symbol_nav import _extract_python_symbols
+
+    nul_py = tmp_path / "nul.py"
+    nul_py.write_bytes(b"def f():\n    return 1\x00\n")
+    text = nul_py.read_text(encoding="utf-8", errors="replace")
+    assert _python_diagnostics(nul_py, text) == []
+    assert _py_ast_references(text, "f") == []
+    assert _extract_python_symbols(str(nul_py), text) == []
+
+
+
 
 

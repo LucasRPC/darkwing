@@ -64,9 +64,11 @@ def _format_py_args(args: ast.arguments) -> str:
 
 
 def _extract_python_symbols(path: str, text: str) -> list[SymbolEntry]:
+    if "\x00" in text:
+        return []
     try:
         tree = ast.parse(text.removeprefix("\ufeff"), filename=path)
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return []
     out: list[SymbolEntry] = []
 

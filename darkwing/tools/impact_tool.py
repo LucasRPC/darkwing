@@ -78,9 +78,11 @@ def _iter_code_files(root: Path) -> list[Path]:
 
 def _py_ast_references(text: str, symbol: str) -> list[tuple[int, str, str]]:
     """Return list of ``(lineno, kind, line_text)`` for AST calls/imports/references to ``symbol``."""
+    if "\x00" in text:
+        return []
     try:
         tree = ast.parse(text.removeprefix("\ufeff"))
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return []
     lines = text.splitlines()
     hits: dict[tuple[int, str], str] = {}
