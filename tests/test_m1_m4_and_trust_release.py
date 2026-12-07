@@ -457,3 +457,21 @@ def test_web_resume_does_not_clear_chat_when_request_fails():
     js_block = _INDEX_HTML[start:end]
     assert "if (!resp.ok || r.error)" in js_block
     assert js_block.index("if (!resp.ok || r.error)") < js_block.index("document.getElementById('chat').innerHTML = ''")
+
+
+def test_code_mode_env_controls_hot_and_disabled_states(tmp_path, monkeypatch):
+    from darkwing.tools.registry import ToolRegistry
+
+    mgr = TerminalManager(tmp_path)
+    monkeypatch.setenv("DARKWING_CODE_MODE", "1")
+    reg_on = ToolRegistry(cwd=str(tmp_path), terminal_mgr=mgr)
+    hot_on = [s["function"]["name"] for s in reg_on.active_schemas()]
+    assert "code_mode" in hot_on
+
+    monkeypatch.setenv("DARKWING_CODE_MODE", "0")
+    reg_off = ToolRegistry(cwd=str(tmp_path), terminal_mgr=mgr)
+    hot_off = [s["function"]["name"] for s in reg_off.active_schemas()]
+    assert "code_mode" not in hot_off
+    assert "code_mode" not in reg_off.deferred_summary()
+    err = json.loads(reg_off.dispatch("code_mode", {"code": "print(1)"}))
+    assert "disabled" in err["error"]

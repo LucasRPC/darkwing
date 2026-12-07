@@ -10,6 +10,7 @@ if the model invokes them by name (e.g. from an archive stub hint).
 from __future__ import annotations
 
 import json
+import os
 from typing import Any, Optional
 
 from darkwing.core.epoch_archive import EpochArchiveStore
@@ -369,6 +370,13 @@ class ToolRegistry:
         self.mmu = mmu
         self.forensic_runner = forensic_runner
         self.deferred_names = set(DEFAULT_DEFERRED if deferred_names is None else deferred_names)
+        cm_env = os.environ.get("DARKWING_CODE_MODE", "").strip().lower()
+        self.allow_code_mode = cm_env not in ("0", "false", "off", "no")
+        if not self.allow_code_mode:
+            self.deferred_names.discard("code_mode")
+        elif cm_env in ("1", "true", "on", "yes"):
+            # Explicit ON promotes code_mode directly into hot tool schemas for controlled A/B & heavy scripting.
+            self.deferred_names.discard("code_mode")
         self.active_user_prompt: str = ""
         self.force_local_only: bool = False
         self.supports_vision: bool = True
@@ -386,6 +394,8 @@ class ToolRegistry:
         """Return OpenAI tool schemas with deferred tools hidden behind tool_search/tool_call."""
         active: list[dict[str, Any]] = []
         for name in ("read_file", "write_file", "patch", "search_files", "terminal", "code_mode", "todo", "memory"):
+            if name == "code_mode" and not self.allow_code_mode:
+                continue
             if name not in self.deferred_names:
                 active.append(ALL_TOOL_SCHEMAS[name])
         for name in ("read_archive", "process_manage", "delegate_task", "speculate", "forensic_audit", "web_fetch", "web_inspect", "save_skill"):
@@ -399,7 +409,12 @@ class ToolRegistry:
         return active
 
     def deferred_summary(self) -> str:
-        names = sorted(n for n in self.deferred_names if (n != "delegate_task" or self.allow_delegate))
+        names = sorted(
+            n
+            for n in self.deferred_names
+            if (n != "delegate_task" or self.allow_delegate)
+            and (n != "code_mode" or self.allow_code_mode)
+        )
         if not names:
             return ""
         return ", ".join(names)
@@ -566,6 +581,8 @@ class ToolRegistry:
                 notify=bool(args.get("notify", True)),
             )
         if name == "code_mode":
+            if not self.allow_code_mode:
+                return json.dumps({"error": "code_mode is disabled (DARKWING_CODE_MODE=0)"})
             return self.code_kernel.execute(
                 str(args.get("code") or ""),
                 reset=bool(args.get("reset", False)),
