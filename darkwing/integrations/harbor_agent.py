@@ -222,13 +222,17 @@ class DarkwingHarborAgent(BaseInstalledAgent):
         q_spec = shlex.quote(spec)
         return (
             "set -euo pipefail; "
-            f'if [ -x "{DARKWING_VENV_DIR}/bin/darkwing" ]; then echo "darkwing: already installed"; exit 0; fi; '
+            f'if [ -x "{DARKWING_VENV_DIR}/bin/darkwing" ] || command -v darkwing >/dev/null 2>&1; then '
+            'echo "darkwing: already installed"; exit 0; fi; '
             "if command -v uv >/dev/null 2>&1; then "
             f'uv venv --python 3.12 "{DARKWING_VENV_DIR}" || uv venv "{DARKWING_VENV_DIR}"; '
             f'uv pip install --python "{DARKWING_VENV_DIR}/bin/python" --no-cache {q_spec}; '
-            "else "
-            f'python3 -m venv "{DARKWING_VENV_DIR}"; '
+            f'elif python3 -m venv "{DARKWING_VENV_DIR}" 2>/dev/null; then '
             f'"{DARKWING_VENV_DIR}/bin/pip" install --no-cache-dir --quiet {q_spec}; '
+            "else "
+            f'rm -rf "{DARKWING_VENV_DIR}"; '
+            f'python3 -m pip install --no-cache-dir --quiet --break-system-packages {q_spec} '
+            f'|| python3 -m pip install --no-cache-dir --quiet {q_spec}; '
             "fi"
         )
 
@@ -236,7 +240,7 @@ class DarkwingHarborAgent(BaseInstalledAgent):
         route = self._resolve_route()
         logs = str(logs_dir or "/logs/agent").rstrip("/")
         cmd_parts = [
-            f'"{DARKWING_VENV_DIR}/bin/darkwing"',
+            '"$DW_BIN"',
             "--provider", "custom-openai",
             "--base-url", shlex.quote(route["base_url"]),
             "--api-key", f'"${DARKWING_KEY_ENV}"',
@@ -260,8 +264,13 @@ class DarkwingHarborAgent(BaseInstalledAgent):
             "DARKWING_WEB_FETCH": "1" if route["web_fetch"] else "0",
             "DARKWING_NO_AT_EXPAND": "1",
         }
+        resolve_bin = (
+            f'DW_BIN="{DARKWING_VENV_DIR}/bin/darkwing"; '
+            '[ -x "$DW_BIN" ] || DW_BIN="$(command -v darkwing)"; '
+        )
         command = (
-            f'mkdir -p {shlex.quote(logs)} {shlex.quote(DARKWING_HOME_DIR)} && '
+            resolve_bin
+            + f'mkdir -p {shlex.quote(logs)} {shlex.quote(DARKWING_HOME_DIR)} && '
             + " ".join(cmd_parts)
             + f" </dev/null 1>{shlex.quote(f'{logs}/{DARKWING_STDOUT_FILE}')} "
             + f"2>{shlex.quote(f'{logs}/{DARKWING_STDERR_FILE}')}"
