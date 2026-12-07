@@ -830,27 +830,33 @@ def test_mid_turn_cancel_and_ssrf_safe_web_fetch(tmp_path: Path, monkeypatch: py
 
 
 def test_powershell_not_mangled_by_bash_and_binary_read_guard(tmp_path: Path) -> None:
+    import os
     from darkwing.tools.file_ops import read_file_tool
     from darkwing.tools.windows_fast_exec import build_exec_argv
 
-    # PowerShell commands with `$_` must NEVER route through Git Bash!
-    argv, fast = build_exec_argv('powershell -Command "Get-Process | Where-Object {$_.ProcessName -like \'*Dark*\'}"')
-    assert fast is False
-    assert argv[0].lower() == "powershell"
-    assert "$_.ProcessName" in argv[-1]
+    if os.name == "nt":
+        # PowerShell commands with `$_` must NEVER route through Git Bash!
+        argv, fast = build_exec_argv('powershell -Command "Get-Process | Where-Object {$_.ProcessName -like \'*Dark*\'}"')
+        assert fast is False
+        assert argv[0].lower() == "powershell"
+        assert "$_.ProcessName" in argv[-1]
 
-    argv2, _ = build_exec_argv("Get-ChildItem | Where-Object {$_.Length -gt 10}")
-    assert argv2[0].lower() == "powershell"
+        argv2, _ = build_exec_argv("Get-ChildItem | Where-Object {$_.Length -gt 10}")
+        assert argv2[0].lower() == "powershell"
 
-    # Execute a real PowerShell `$_` pipeline via TerminalManager to verify zero `/usr/bin/bash` mangling!
-    mgr = TerminalManager(tmp_path)
-    try:
-        res = json.loads(mgr.run_command('powershell -Command "@(1,2,3) | Where-Object {$_ -gt 1}"'))
-        assert res["exit_code"] == 0
-        assert "2" in res["output"] and "3" in res["output"]
-        assert "/usr/bin/bash" not in res["output"]
-    finally:
-        mgr.cleanup()
+        # Execute a real PowerShell `$_` pipeline via TerminalManager to verify zero `/usr/bin/bash` mangling!
+        mgr = TerminalManager(tmp_path)
+        try:
+            res = json.loads(mgr.run_command('powershell -Command "@(1,2,3) | Where-Object {$_ -gt 1}"'))
+            assert res["exit_code"] == 0
+            assert "2" in res["output"] and "3" in res["output"]
+            assert "/usr/bin/bash" not in res["output"]
+        finally:
+            mgr.cleanup()
+    else:
+        argv, fast = build_exec_argv("echo hello")
+        assert fast is False
+        assert argv[0] == "/bin/bash"
 
     # Binary .exe file must be rejected instantly instead of freezing read_file
     fake_exe = tmp_path / "game.exe"

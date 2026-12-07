@@ -562,6 +562,8 @@ class DarkwingAgent:
 
     def reset_conversation(self) -> None:
         self.cancel()
+        self._cancel_event = threading.Event()
+        self.terminal_mgr.cancel_event = self._cancel_event
         reset_thread_fn = getattr(self._client, "reset_thread", None)
         if callable(reset_thread_fn):
             reset_thread_fn()
@@ -601,6 +603,8 @@ class DarkwingAgent:
             if not Path(saved_cwd).is_dir():
                 return False
         self.cancel()
+        self._cancel_event = threading.Event()
+        self.terminal_mgr.cancel_event = self._cancel_event
         reset_thread_fn = getattr(self._client, "reset_thread", None)
         if callable(reset_thread_fn):
             reset_thread_fn()
@@ -925,6 +929,7 @@ class DarkwingAgent:
                 return msg_dict, usage_dict
 
             # Streaming path for responsive interactive CLI
+            cancel_event = self._cancel_event
             stream = active_client.chat.completions.create(**api_kwargs)
             self._active_stream = stream
             content_parts: list[str] = []
@@ -938,7 +943,7 @@ class DarkwingAgent:
             loop_guard_on = allow_reasoning_loop_guard and env_flag("DARKWING_REASONING_LOOP_GUARD", True)
             try:
                 for chunk in stream:
-                    if self._cancel_event.is_set():
+                    if cancel_event.is_set():
                         cancelled_mid_stream = True
                         break
                     if getattr(chunk, "usage", None) is not None:
@@ -946,7 +951,7 @@ class DarkwingAgent:
                     if not getattr(chunk, "choices", None):
                         continue
                     if getattr(chunk.choices[0], "finish_reason", None) == "interrupted":
-                        self._cancel_event.set()
+                        cancel_event.set()
                     delta = chunk.choices[0].delta
                     rtok = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
                     if rtok:
@@ -985,7 +990,7 @@ class DarkwingAgent:
                             if getattr(fn, "arguments", None):
                                 slot["function"]["arguments"] += fn.arguments
             except Exception:
-                if self._cancel_event.is_set():
+                if cancel_event.is_set():
                     cancelled_mid_stream = True
                 else:
                     raise
