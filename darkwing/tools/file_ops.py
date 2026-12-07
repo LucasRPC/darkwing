@@ -39,6 +39,7 @@ def read_file_tool(
     cwd: str,
     offset: int = 1,
     limit: int = 500,
+    line_numbers: bool = True,
 ) -> str:
     try:
         resolved = resolve_safe_path(path, cwd)
@@ -76,33 +77,69 @@ def read_file_tool(
     end_idx = min(total, start_idx + lim)
     slice_lines = lines[start_idx:end_idx]
 
-    numbered: list[str] = []
+    out_lines: list[str] = []
     chars = 0
     truncated = False
     partial_line = None
     for idx, ln in enumerate(slice_lines, start=start_idx + 1):
-        row = f"{idx:4d}|{ln}"
+        row = f"{idx:4d}|{ln}" if line_numbers else ln
         if chars + len(row) > _MAX_READ_CHARS:
             truncated = True
-            if not numbered:
-                numbered.append(row[:_MAX_READ_CHARS])
+            if not out_lines:
+                out_lines.append(row[:_MAX_READ_CHARS])
                 partial_line = idx
             break
-        numbered.append(row)
+        out_lines.append(row)
         chars += len(row) + 1
 
     result = {
         "path": str(resolved),
         "total_lines": total,
         "start_line": start_idx + 1,
-        "end_line": start_idx + len(numbered),
+        "end_line": start_idx + len(out_lines),
         "truncated": truncated or end_idx < total,
-        "content": "\n".join(numbered),
+        "content": "\n".join(out_lines),
     }
     if partial_line is not None:
         result["partial_line"] = partial_line
         result["hint"] = "Only the prefix of this line is shown. Use dw.read(path, start=line, end=line) in Code Mode to slice its full text."
     return json.dumps(result, ensure_ascii=False)
+
+
+def read_files_batch_tool(
+    paths: list[str],
+    *,
+    cwd: str,
+    limit: int = 500,
+    line_numbers: bool = False,
+) -> str:
+    """Read up to 8 files in a single tool round-trip with verbatim SuffixDrafter-friendly content."""
+    all_clean = [p.strip() for p in paths if isinstance(p, str) and p.strip()]
+    clean_paths = all_clean[:8]
+    if not clean_paths:
+        return json.dumps({"error": "No valid file paths provided."})
+    if len(clean_paths) == 1:
+        return read_file_tool(clean_paths[0], cwd=cwd, limit=limit, line_numbers=line_numbers)
+    files: list[dict[str, Any]] = []
+    budget = _MAX_READ_CHARS
+    for p in clean_paths:
+        raw = read_file_tool(p, cwd=cwd, limit=limit, line_numbers=line_numbers)
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            obj = {"path": p, "error": raw}
+        content = obj.get("content")
+        if isinstance(content, str) and len(content) > budget:
+            obj["content"] = content[: max(0, budget)]
+            obj["truncated"] = True
+            if budget == 0:
+                obj["hint"] = "Batch character budget exhausted; read this file individually with read_file(path=...)."
+        budget = max(0, budget - len(str(obj.get("content") or "")))
+        files.append(obj)
+    out: dict[str, Any] = {"files": files, "count": len(files)}
+    if len(all_clean) > len(clean_paths):
+        out["omitted_paths"] = all_clean[8:]
+    return json.dumps(out, ensure_ascii=False)
 
 
 def _tracks_savepoint(path: Path, mgr: Optional[TurnUndoManager]) -> bool:

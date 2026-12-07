@@ -3,15 +3,105 @@
 from __future__ import annotations
 
 import platform
+from pathlib import Path
 from typing import Optional
 
 from darkwing.core.memory_store import MemoryStore
 from darkwing.core.skills import SkillInfo, format_skills_index
 
 
-_PLAN_LEAD = "## Operating Workflow\n1. **Plan & track**: Be concise and strictly evidence-grounded."
+_SKIP_MAP_DIRS = frozenset({
+    ".git", ".venv", "venv", "node_modules", "__pycache__",
+    ".pytest_cache", ".ruff_cache", "dist", "build", ".mypy_cache",
+})
+
+
+def _build_large_repo_overview(root: Path, *, max_entries: int = 35) -> str:
+    """Fast O(top-level) structural summary for large (>120 file) monorepos."""
+    rows: list[str] = []
+    try:
+        entries = sorted(root.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+    except OSError:
+        return ""
+    for entry in entries:
+        name = entry.name
+        if name.startswith(".") and name not in (".env.example",):
+            continue
+        if entry.is_symlink():
+            continue
+        if entry.is_dir():
+            if name in _SKIP_MAP_DIRS:
+                continue
+            try:
+                child_count = sum(
+                    1
+                    for c in entry.iterdir()
+                    if not c.name.startswith(".") and c.name not in _SKIP_MAP_DIRS
+                )
+            except OSError:
+                child_count = 0
+            rows.append(f"{name}/ ({child_count} entries)")
+        elif entry.is_file():
+            if name.endswith((".sqlite", ".sqlite3", ".sqlite3-wal", ".sqlite3-shm", ".db-wal", ".db-shm")):
+                continue
+            rows.append(name)
+        if len(rows) >= max_entries:
+            break
+    if not rows:
+        return ""
+    body = "\n".join(rows)
+    return f"\n\n<workspace_overview entries=\"{len(rows)}\">\n{body}\n</workspace_overview>"
+
+
+def build_ambient_repo_map(cwd: str, *, max_files: int = 40, max_scan: int = 120) -> str:
+    """Fast (~10 ms) zero-turn workspace file tree (or top-level overview on large monorepos)."""
+    try:
+        root = Path(cwd).resolve()
+        if not root.is_dir():
+            return ""
+        # Skip scanning huge home directories (e.g. C:\Users\...) where root isn't a focused workspace
+        if root == Path.home().resolve():
+            return ""
+        files: list[str] = []
+        stack: list[tuple[Path, int]] = [(root, 0)]
+        while stack:
+            cur, depth = stack.pop()
+            try:
+                entries = sorted(cur.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+            except OSError:
+                continue
+            for entry in entries:
+                name = entry.name
+                if name.startswith(".") and name not in (".env.example",):
+                    continue
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir():
+                    if depth < 4 and name not in _SKIP_MAP_DIRS:
+                        stack.append((entry, depth + 1))
+                    continue
+                if entry.is_file():
+                    if name.endswith((".sqlite", ".sqlite3", ".sqlite3-wal", ".sqlite3-shm", ".db-wal", ".db-shm")):
+                        continue
+                    files.append(entry.relative_to(root).as_posix())
+                    if len(files) > max_scan:
+                        return _build_large_repo_overview(root)
+        if not files:
+            return ""
+        files.sort()
+        shown = files[:max_files]
+        extra = len(files) - len(shown)
+        body = "\n".join(shown)
+        if extra > 0:
+            body += f"\n... (+{extra} more files)"
+        return f"\n\n<workspace_files count=\"{len(files)}\">\n{body}\n</workspace_files>"
+    except OSError:
+        return ""
+
+
+_PLAN_LEAD = "## Operating Workflow\n1. **Act decisively**: Be concise, parallel, and strictly evidence-grounded."
 _QWEN_PLAN_LEAD = _PLAN_LEAD + " Copy exact values from evidence. Include only the values the user requests, including in explanations."
-_CHECKLIST = "On multi-step tasks, track deliverables with `todo(action='write'|'update')`."
+_CHECKLIST = "On multi-step tasks, track deliverables only when a handoff or interruption recovery is needed; otherwise proceed directly to inspection, editing, and verification."
 _LUNA_CHECKLIST = (
     "Use `todo` for work that needs a handoff, has independent deliverables, or must survive interruption. "
     "For a self-contained change, proceed directly to inspection, editing, and verification."
@@ -36,7 +126,7 @@ def build_system_prompt(
     deferred_tools_summary: str = "",
     extra_instructions: str = "",
 ) -> str:
-    """Build a compact, stable system prompt optimized for local Qwen KV-cache reuse."""
+    """Build a lean, byte-frozen system prompt optimized for local Qwen KV-cache reuse and low turn counts."""
     os_name = f"{platform.system()} {platform.release()}"
     parts: list[str] = [
         (
@@ -45,12 +135,9 @@ def build_system_prompt(
         ),
         (
             f"{_PLAN_LEAD} {_CHECKLIST}\n"
-            "2. **Inspect before coding**: Use `search_files(target='outline'|'symbols'|'impact')` to map big codebases before reading. Never guess unfamiliar SDK/library APIs, signatures, or vtable layouts from memory — inspect installed headers / `node_modules` / `.venv` first.\n"
-            "3. **Pick the right execution tool**: Use `read_file` / `patch` / `write_file` / `terminal` for clean 1-shot reads, edits, and builds (with `background=true` for long servers — never poll in a loop). Use `code_mode(code=...)` (persistent Python RAM kernel with `dw.read`/`dw.read_bytes`/`dw.write`/`dw.patch`/`dw.search`/`dw.sh`/`dw.emit`) whenever you need multi-step inspection, filtering, binary/log/API analysis, or one-off checks — batch related checks into 1 script instead of spawning many shell calls or inline `python -c` strings.\n"
-            "4. **Write lean, production-grade code**: Prefer `patch` (`edits[]` or V4A) or `speculate(verify_command=...)` for risky refactors; fix returned inline `diagnostics` immediately. Never reinvent standard libraries or complex infrastructure (crypto/JWT, parsers, x86 decoders) when a vetted package or simpler native pattern exists, and leave zero dead globals or unused locks.\n"
-            "5. **Debug root causes, not ghosts**: On any build or runtime failure, read the FIRST error line and verify character-by-character spelling, working directory (CWD), and arguments in YOUR code before suspecting system SDKs or writing throwaway `.bat`/`.ps1`/`test_*` files on disk. For multi-bug crashes, race conditions, or after 2 failed fix attempts, call `forensic_audit(files=[...], symptom_or_log=...)` to get a 3-lens + skeptic root-cause plan before editing.\n"
-            "6. **Prove runtime, not claims**: Never declare success from build `exit=0` or a PID alone — verify an observable runtime signal (passing tests, HTTP 200, log line, or real browser check via `verify-webapp` skill when building web apps). Retrieve truncated history cleanly via `read_archive`, and shut down temporary servers before stopping.\n"
-            "7. **Compound lessons**: Keep user preferences in `memory`, repo-specific facts in `DARKWING.md`, reusable playbooks in `save_skill(scope='global')`, and recurring bug guards in `save_skill(scope='check')`."
+            "2. **Minimize round-trips**: Batch independent `read_file(paths=[...])`, `search_files`, and `patch` calls in the same turn. Pass `verify_command` (e.g. `pytest -q`) on your final `patch` or `write_file` to edit and verify in 1 call.\n"
+            "3. **Inspect before editing**: Never guess unfamiliar APIs or file contents — read the real files first. On build/test failures, trace the true root cause from the FIRST error line instead of symptom-patching or leaving stray temp files.\n"
+            "4. **Prove runtime, not claims**: Verify with real passing tests or an observable runtime signal. Run test commands directly (e.g. `pytest -q`) without piping to `| tail` or `| head` — output is auto-distilled and piping masks exit codes. Use `background=true` on `terminal` for long servers (never poll), `read_archive` for full truncated logs, and `forensic_audit` only after 2 failed fix attempts."
         ),
     ]
 

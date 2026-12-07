@@ -47,35 +47,53 @@ def distill_terminal_output(
         digest = store.put("terminal", raw_output)
 
     lines = raw_output.splitlines()
-    selected: list[str] = []
-    seen_idx: set[int] = set()
+    char_budget = 6_000
 
-    # Keep first 10 lines for command header/platform context
-    for i in range(min(10, len(lines))):
-        seen_idx.add(i)
+    # Two-pass priority selection so failure #1 in a huge log can never starve
+    # failures in the middle/tail or the final short test summary.
+    priority_idx: set[int] = set()
+    context_idx: set[int] = set()
 
-    # Keep every error/failure/traceback line + 2 lines of surrounding context
+    # Pass 1 (highest priority): every error/failure/summary line + final 18 lines
     for i, ln in enumerate(lines):
         if _ERROR_LINE_RE.search(ln) or _SUMMARY_LINE_RE.search(ln):
+            priority_idx.add(i)
             for j in range(max(0, i - 1), min(len(lines), i + 3)):
-                seen_idx.add(j)
+                context_idx.add(j)
+    for i in range(max(0, len(lines) - 18), len(lines)):
+        priority_idx.add(i)
 
-    # Keep last 20 lines for final summary/exit status
-    for i in range(max(0, len(lines) - 20), len(lines)):
-        seen_idx.add(i)
+    # First 8 header lines go into context pass
+    for i in range(min(8, len(lines))):
+        context_idx.add(i)
 
-    ordered = sorted(seen_idx)
-    prev_i = -1
-    char_budget = 2_400
+    chosen: set[int] = set()
     used = 0
+    # Reserve budget for high-signal lines first (tail summary + all failures)
+    tail_start = max(0, len(lines) - 18)
+    tail_lines = [i for i in sorted(priority_idx) if i >= tail_start]
+    body_errors = [i for i in sorted(priority_idx) if i < tail_start]
+    for i in (*tail_lines, *body_errors):
+        ln_len = min(len(lines[i]), 240) + 1
+        if used + ln_len <= char_budget or i >= len(lines) - 10:
+            chosen.add(i)
+            used += ln_len
+
+    # Fill remaining budget with surrounding context & header lines
+    for i in sorted(context_idx - chosen):
+        ln_len = min(len(lines[i]), 240) + 1
+        if used + ln_len > char_budget:
+            continue
+        chosen.add(i)
+        used += ln_len
+
+    ordered = sorted(chosen)
+    selected: list[str] = []
+    prev_i = -1
     for i in ordered:
         if prev_i >= 0 and i > prev_i + 1:
             selected.append(f"... ({i - prev_i - 1} lines omitted) ...")
-        ln = lines[i][:240]
-        if used + len(ln) > char_budget and i < len(lines) - 8:
-            continue
-        selected.append(ln)
-        used += len(ln) + 1
+        selected.append(lines[i][:240])
         prev_i = i
 
     short = digest[:12] if digest else ""

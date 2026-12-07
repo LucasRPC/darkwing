@@ -387,6 +387,7 @@ class TurnEvidenceTracker:
     modified_test_files: list[str] = field(default_factory=list)
     unresolved_diagnostics: dict[str, list[str]] = field(default_factory=dict)
     verified_after_last_edit: bool = True
+    test_suite_verified_after_last_edit: bool = False
     last_failed_cmd: str = ""
     terminal_runs: list[dict[str, Any]] = field(default_factory=list)
     prompt_file_deliverables: list[str] = field(default_factory=list)
@@ -423,6 +424,8 @@ class TurnEvidenceTracker:
             self.completed_cmd_deliverables.update(matched)
         if verification:
             self.verified_after_last_edit = rc == 0
+            if _TEST_SUITE_CMD_RE.search(cmd):
+                self.test_suite_verified_after_last_edit = rc == 0
 
     def record_tool_result(self, tool_name: str, args: dict[str, Any], result_str: str) -> Optional[str]:
         """Update evidence state and return an optional semantic loop-breaker warning."""
@@ -464,6 +467,7 @@ class TurnEvidenceTracker:
                     if rel not in self.edited_code_files:
                         self.edited_code_files.append(rel)
                     self.verified_after_last_edit = False
+                    self.test_suite_verified_after_last_edit = False
                     self.completed_cmd_deliverables.clear()
 
                 diags = data.get("diagnostics")
@@ -548,6 +552,9 @@ class TurnEvidenceTracker:
                     self.edited_code_files.append(rel_s)
                 self.unresolved_diagnostics.pop(rel_s, None)
             self.verified_after_last_edit = True
+            self.test_suite_verified_after_last_edit = bool(
+                _TEST_SUITE_CMD_RE.search(str(args.get("verify_command") or ""))
+            )
             self.last_failed_cmd = ""
             self.terminal_runs.append({
                 "command": f"speculate({args.get('verify_command', '')})",
@@ -807,6 +814,68 @@ _VERIFIER_SYSTEM = (
 )
 
 
+_TEST_SUITE_CMD_RE = re.compile(
+    r"(?:^|[\s&;])(?:pytest|py\.test|vitest|jest|ctest|rspec|phpunit|mocha)\b"
+    r"|\bpython(?:\d+(?:\.\d+)*)?(?:\.exe)?\s+-m\s+(?:pytest|unittest)\b"
+    r"|\b(?:cargo|go|dotnet|mvn|gradle|gradlew)\s+test\b"
+    r"|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b",
+    re.IGNORECASE,
+)
+
+
+def _count_diff_changed_lines(diff_text: str) -> int:
+    if not diff_text or diff_text == "(no file diffs detected)":
+        return 0
+    changed = 0
+    for ln in diff_text.splitlines():
+        if ln.startswith(("+++", "---", "@@", "diff ", "index ")):
+            continue
+        if ln.startswith(("+", "-")):
+            changed += 1
+    if changed == 0 and "=== FILE:" in diff_text:
+        return sum(1 for ln in diff_text.splitlines() if not ln.startswith("=== FILE:"))
+    return changed
+
+
+def should_run_fresh_audit(
+    *,
+    cwd: str,
+    tracker: Optional[TurnEvidenceTracker],
+    undo_mgr: Optional[TurnUndoManager] = None,
+    target_files: Optional[list[str]] = None,
+    home: Optional[Path] = None,
+) -> bool:
+    """Return True when a fresh-context LLM diff audit adds real signal.
+
+    Skips the expensive cold-cache 2nd LLM call ONLY when:
+    - Objective runtime proof exists (a real test suite passed after the latest edit),
+    - Zero unresolved diagnostics and zero modified test files,
+    - No immutable REVIEW.md / VERIFY.md rubric exists,
+    - Zero CRITICAL diff-matched reliability rules fired, AND
+    - The change is a focused edit (<= 6 code files and <= 250 changed lines; large
+      greenfield builds and multi-subsystem refactors still receive a fresh audit).
+    """
+    if tracker is None:
+        return True
+    files_for_diff = list(target_files or tracker.edited_code_files)
+    if not files_for_diff:
+        return False
+    if len(files_for_diff) > 6:
+        return True
+    if not (tracker.verified_after_last_edit and tracker.test_suite_verified_after_last_edit):
+        return True
+    if tracker.unresolved_diagnostics or tracker.modified_test_files:
+        return True
+    rubric_text, _ = read_immutable_review_rubric(cwd)
+    if rubric_text:
+        return True
+    diff_text = collect_workspace_diff(cwd, undo_mgr=undo_mgr, target_files=files_for_diff)
+    if _count_diff_changed_lines(diff_text) > 250:
+        return True
+    matched_checks = select_reliability_checks(diff_text, files_for_diff, home=home, cwd=cwd, max_checks=6)
+    return any(not c.always and c.severity == "CRITICAL" for c in matched_checks)
+
+
 def run_fresh_verifier(
     *,
     client: Any,
@@ -861,14 +930,14 @@ def run_fresh_verifier(
             {"role": "system", "content": _VERIFIER_SYSTEM},
             {"role": "user", "content": payload},
         ],
-        "max_tokens": (4096 if is_qwen4_model(model) else 2048) if enable_thinking else 600,
+        "max_tokens": (2048 if is_qwen4_model(model) else 1536) if enable_thinking else 600,
         "temperature": 0.0,
     }
     eb = build_auxiliary_thinking_kwargs(
         model,
         base_url=base_url,
         enable_thinking=bool(enable_thinking),
-        effort="high" if enable_thinking else "off",
+        effort="medium" if enable_thinking else "off",
     )
     if eb:
         req["extra_body"] = eb

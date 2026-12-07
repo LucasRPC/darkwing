@@ -38,7 +38,12 @@ from darkwing.core.project_context import (
     ensure_project_darkwing_md,
     format_project_context_block,
 )
-from darkwing.core.prompt_builder import build_system_prompt, luna_handoff_prompt, qwen_handoff_prompt
+from darkwing.core.prompt_builder import (
+    build_ambient_repo_map,
+    build_system_prompt,
+    luna_handoff_prompt,
+    qwen_handoff_prompt,
+)
 from darkwing.core.sessions import SessionConflictError, SessionStore
 from darkwing.core.skills import discover_skills
 from darkwing.core.verifier import (
@@ -49,6 +54,7 @@ from darkwing.core.verifier import (
     format_live_hud_footer,
     is_greenfield_build,
     run_fresh_verifier,
+    should_run_fresh_audit,
 )
 from darkwing.providers import (
     HarmonizedAnthropicClient,
@@ -1003,6 +1009,10 @@ class DarkwingAgent:
             and is_greenfield_build(self.cwd, user_message)
         )
         effective_user_msg = (user_message + SPEC_FIRST_PROTOCOL_BLOCK) if spec_first_active else user_message
+        if len(turn_msgs) == 0 and env_flag("DARKWING_AMBIENT_REPO_MAP", True):
+            repo_map = build_ambient_repo_map(self.cwd)
+            if repo_map:
+                effective_user_msg += repo_map
         content = build_user_content(effective_user_msg, image_paths=image_paths)
         turn_msgs.append({"role": "user", "content": content})
 
@@ -1251,6 +1261,13 @@ class DarkwingAgent:
                         and audit_strikes < max_audit_strikes
                         and tracker.edited_code_files
                         and (limit_iters <= 0 or iteration < limit_iters)
+                        and should_run_fresh_audit(
+                            cwd=self.cwd,
+                            tracker=tracker,
+                            undo_mgr=self.undo_mgr,
+                            target_files=tracker.edited_code_files,
+                            home=self.home,
+                        )
                     ):
                         audit_strikes += 1
                         candidate_reply = str(assistant_msg.get("content") or "").strip()
@@ -1408,6 +1425,14 @@ class DarkwingAgent:
                     if not isinstance(inner_args, dict):
                         inner_args = {}
                     loop_note = tracker.record_tool_result(inner_name, inner_args, result_str)
+                    if inner_name in ("write_file", "patch") and '"verification"' in result_str:
+                        v_rec = decode_tool_receipt(result_str).get("verification")
+                        if isinstance(v_rec, dict) and v_rec.get("command"):
+                            tracker.record_tool_result(
+                                "terminal",
+                                {"command": str(v_rec["command"])},
+                                json.dumps(v_rec, ensure_ascii=False),
+                            )
                     if inner_name in _WRITE_TOOLS or tracker.last_write_paths:
                         no_write_streak = 0
                         next_explore_nudge_at = explore_nudge_step
@@ -1497,7 +1522,20 @@ class DarkwingAgent:
         still_same_session = self._session_epoch == turn_epoch
         if still_same_session:
             self._last_reply = final_response
-            if not error_msg and audit_strikes == 0 and self._auto_verify_active() and tracker.edited_files:
+            if (
+                not error_msg
+                and not stats.get("max_iterations_reached")
+                and audit_strikes == 0
+                and self._auto_verify_active()
+                and tracker.edited_files
+                and should_run_fresh_audit(
+                    cwd=self.cwd,
+                    tracker=tracker,
+                    undo_mgr=self.undo_mgr,
+                    target_files=tracker.edited_code_files,
+                    home=self.home,
+                )
+            ):
                 stats["verification"] = self.verify_last_turn()
 
         if self.session_store is not None:

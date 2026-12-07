@@ -90,7 +90,7 @@ def micro_compact_superseded_reads(
 
     # Record latest touch index per normalized file path
     latest_touch: dict[str, tuple[int, str]] = {}
-    read_entries: list[tuple[int, str, str, int]] = []  # (msg_idx, norm_path, raw_path, len)
+    read_entries: list[tuple[int, tuple[str, ...], str, int]] = []  # (msg_idx, norm_paths, display_label, len)
 
     for idx, msg in enumerate(messages):
         if not isinstance(msg, dict) or msg.get("role") != "tool":
@@ -102,12 +102,18 @@ def micro_compact_superseded_reads(
             continue
 
         if tname == "read_file":
-            raw_p = str(args.get("path") or "")
-            np = _norm_path(raw_p)
-            if np:
-                latest_touch[np] = (idx, "re-read")
+            raw_list: list[str] = []
+            if isinstance(args.get("paths"), list) and args["paths"]:
+                raw_list = [str(p) for p in args["paths"] if str(p).strip()]
+            elif args.get("path"):
+                raw_list = [str(args.get("path") or "")]
+            norm_list = [np for np in (_norm_path(p) for p in raw_list) if np]
+            if norm_list:
+                for np in norm_list:
+                    latest_touch[np] = (idx, "re-read")
                 if idx < cutoff and len(content) >= min_item_chars and not content.startswith(_STUB_PREFIXES):
-                    read_entries.append((idx, np, raw_p, len(content)))
+                    label = raw_list[0] if len(raw_list) == 1 else ", ".join(raw_list[:4])
+                    read_entries.append((idx, tuple(norm_list), label, len(content)))
         elif tname in ("write_file", "patch"):
             paths: list[str] = []
             if isinstance(args.get("path"), str) and args["path"].strip():
@@ -121,9 +127,10 @@ def micro_compact_superseded_reads(
 
     candidates: list[tuple[int, str, str, int]] = []
     reclaimable = 0
-    for idx, np, raw_p, clen in read_entries:
-        last_idx, reason = latest_touch.get(np, (-1, ""))
-        if last_idx > idx:
+    for idx, norm_paths, raw_p, clen in read_entries:
+        touches = [latest_touch.get(np, (-1, "")) for np in norm_paths]
+        if all(last_idx > idx for last_idx, _ in touches):
+            reason = touches[-1][1]
             candidates.append((idx, raw_p, reason, clen))
             reclaimable += clen
 

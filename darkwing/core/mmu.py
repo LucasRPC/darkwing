@@ -636,12 +636,20 @@ class SQLiteMMUStore:
             parsed = {}
             bad = False
 
+        batch_read_paths: list[str] = []
+        if tool == "read_file" and not bad and isinstance(parsed, dict) and isinstance(parsed.get("files"), list):
+            for entry in parsed["files"]:
+                if isinstance(entry, dict) and isinstance(entry.get("path"), str) and not entry.get("error"):
+                    batch_read_paths.append(entry["path"])
         native_read = (
             tool == "read_file" and not bad and isinstance(parsed, dict)
             and isinstance(parsed.get("content"), str)
             and all(isinstance(parsed.get(k), int) for k in ("start_line", "end_line", "total_lines"))
         )
-        source_read = native_read and file_path.lower().endswith(_CODE_EXTS)
+        source_read = (
+            (native_read and file_path.lower().endswith(_CODE_EXTS))
+            or (bool(batch_read_paths) and all(p.lower().endswith(_CODE_EXTS) for p in batch_read_paths))
+        )
         if source_read:
             first_err, err_lines = "", []
         elif native_read:
@@ -677,8 +685,11 @@ class SQLiteMMUStore:
         out_str = result_str
         skip_paging = tool in ("forensic_audit", "todo", "memory", "tool_search", "read_archive")
         if not skip_paging:
+            is_batch_read = tool == "read_file" and isinstance(parsed.get("files"), list)
             is_code_read = tool == "read_file" and file_path.lower().endswith(_CODE_EXTS)
-            if is_code_read:
+            if is_batch_read:
+                limit = max(self.code_page_limit * 2, 24_000)
+            elif is_code_read:
                 limit = self.code_page_limit
             elif tool == "code_mode":
                 limit = max(self.code_mode_page_limit, self.log_page_limit)
@@ -801,8 +812,11 @@ class SQLiteMMUStore:
         # Harmonized read tracking for Host Provenance Linker (only REAL file reads — persisted across restarts!)
         if not bad:
             read_paths: list[str] = []
-            if tool == "read_file" and file_path:
-                read_paths.append(file_path)
+            if tool == "read_file":
+                if file_path:
+                    read_paths.append(file_path)
+                if batch_read_paths:
+                    read_paths.extend(batch_read_paths)
             elif tool == "code_mode" and isinstance(parsed, dict):
                 for rf in parsed.get("files_read") or []:
                     if isinstance(rf, str) and rf.strip():

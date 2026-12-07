@@ -116,6 +116,8 @@ def default_config() -> dict[str, Any]:
             "web_fetch": False,      # Strictly opt-in for local privacy
         },
         "deferred_tools": [
+            "code_mode",
+            "todo",
             "read_archive",
             "delegate_task",
             "process_manage",

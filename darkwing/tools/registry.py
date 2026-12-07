@@ -18,7 +18,7 @@ from darkwing.core.mmu import SQLiteMMUStore
 from darkwing.tools.archive_tool import read_archive_tool
 from darkwing.tools.code_mode import CodeModeKernel
 from darkwing.tools.delegate_tool import DelegationManager
-from darkwing.tools.file_ops import patch_tool, read_file_tool, write_file_tool
+from darkwing.tools.file_ops import patch_tool, read_file_tool, read_files_batch_tool, write_file_tool
 from darkwing.tools.memory_tool import memory_tool
 from darkwing.tools.search_tool import search_files_tool
 from darkwing.tools.skill_tool import save_skill_tool
@@ -47,26 +47,32 @@ def _tool_def(name: str, description: str, properties: dict[str, Any], required:
 ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "read_file": _tool_def(
         "read_file",
-        "Read a file with line numbers (or list directory entries).",
+        "Read one file (`path`) or batch-read up to 8 files (`paths=[...]`) in 1 call. Returns clean verbatim text by default (set line_numbers=true if needed).",
         {
-            "path": {"type": "string", "description": "File or directory path (relative to cwd or absolute)."},
+            "path": {"type": "string", "description": "Single file or directory path (relative to cwd or absolute)."},
+            "paths": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Batch-read up to 8 files in one tool call instead of separate read_file calls.",
+            },
             "offset": {"type": "integer", "description": "1-based start line (default 1)."},
-            "limit": {"type": "integer", "description": "Max lines to read (default 500)."},
+            "limit": {"type": "integer", "description": "Max lines to read per file (default 500)."},
+            "line_numbers": {"type": "boolean", "description": "Prefix lines with line numbers (default false for verbatim patching speed)."},
         },
-        required=["path"],
     ),
     "write_file": _tool_def(
         "write_file",
-        "Create or overwrite a file with UTF-8 text. Returns instant post-edit syntax/lint diagnostics.",
+        "Create or overwrite a file with UTF-8 text. Returns instant syntax/lint diagnostics, and can optionally run `verify_command` (e.g. 'pytest -q') in the same turn.",
         {
             "path": {"type": "string", "description": "Target file path."},
             "content": {"type": "string", "description": "Complete file contents."},
+            "verify_command": {"type": "string", "description": "Optional shell command to run immediately after a clean write (fuses edit + test into 1 turn)."},
         },
         required=["path", "content"],
     ),
     "patch": _tool_def(
         "patch",
-        "Edit existing files atomically. Supports single replace (old_string/new_string), multi-edit batch (edits=[{old_string, new_string}]), or multi-file V4A patch (mode='patch'). Returns instant post-edit diagnostics.",
+        "Edit existing files atomically. Supports single replace (old_string/new_string), multi-edit batch (edits=[{old_string, new_string}]), or multi-file V4A patch (mode='patch'). Optional `verify_command` runs tests in the same turn.",
         {
             "mode": {"type": "string", "enum": ["replace", "patch"], "description": "Default 'replace'."},
             "path": {"type": "string", "description": "File path for mode='replace'."},
@@ -87,6 +93,7 @@ ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             },
             "replace_all": {"type": "boolean", "description": "Replace every occurrence of old_string."},
             "patch": {"type": "string", "description": "V4A patch text for mode='patch'."},
+            "verify_command": {"type": "string", "description": "Optional shell command (e.g. 'pytest -q') to run immediately after a clean patch."},
         },
     ),
     "search_files": _tool_def(
@@ -103,7 +110,7 @@ ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     ),
     "terminal": _tool_def(
         "terminal",
-        "Run a shell/CLI command in the workspace. Set background=true for long jobs (auto-notifies on completion; do not poll).",
+        "Run a shell/CLI command in the workspace. Run test/build commands directly (e.g. 'pytest -q') without piping to '| tail' or '| head' (output is already smart-distilled and piping masks exit codes). Set background=true for long jobs (auto-notifies on completion; do not poll).",
         {
             "command": {"type": "string", "description": "Command line to execute."},
             "workdir": {"type": "string", "description": "Optional working directory."},
@@ -263,7 +270,7 @@ ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     ),
     "tool_search": _tool_def(
         "tool_search",
-        "Discover deferred Darkwing tools (`read_archive`, `delegate_task`, `process_manage`, `speculate`, `forensic_audit`, `web_fetch`, `save_skill`) and inspect their schemas.",
+        "Discover deferred Darkwing tools (`code_mode`, `todo`, `read_archive`, `delegate_task`, `process_manage`, `speculate`, `forensic_audit`, `web_fetch`, `save_skill`) and inspect their schemas.",
         {
             "query": {"type": "string", "description": "Keyword or '*' to list deferred tools."},
         },
@@ -279,7 +286,17 @@ ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     ),
 }
 
-DEFAULT_DEFERRED = frozenset({"read_archive", "delegate_task", "process_manage", "speculate", "forensic_audit", "web_fetch", "save_skill"})
+DEFAULT_DEFERRED = frozenset({
+    "code_mode",
+    "todo",
+    "read_archive",
+    "delegate_task",
+    "process_manage",
+    "speculate",
+    "forensic_audit",
+    "web_fetch",
+    "save_skill",
+})
 
 
 class ToolRegistry:
@@ -418,24 +435,62 @@ class ToolRegistry:
             )
         return out
 
+    @staticmethod
+    def _safe_int(value: Any, default: int, *, minimum: int = 1) -> int:
+        if value is None or isinstance(value, bool):
+            return default
+        try:
+            return max(minimum, int(value))
+        except (TypeError, ValueError):
+            return default
+
+    def _maybe_fuse_verify(self, edit_json: str, verify_command: Any) -> str:
+        cmd = verify_command.strip() if isinstance(verify_command, str) else ""
+        if not cmd:
+            return edit_json
+        try:
+            data = json.loads(edit_json)
+        except json.JSONDecodeError:
+            return edit_json
+        if not isinstance(data, dict) or not data.get("success") or data.get("diagnostics"):
+            return edit_json
+        v_raw = self.terminal_mgr.run_command(cmd, timeout=120, background=False)
+        try:
+            v_obj = json.loads(v_raw)
+        except json.JSONDecodeError:
+            v_obj = {"output": v_raw}
+        if isinstance(v_obj, dict):
+            v_obj.setdefault("command", cmd)
+        data["verification"] = v_obj
+        return json.dumps(data, ensure_ascii=False)
+
     def _dispatch_inner(self, name: str, args: dict[str, Any]) -> str:
 
         if name == "read_file":
+            paths = args.get("paths")
+            offset = self._safe_int(args.get("offset"), 1, minimum=1)
+            limit = self._safe_int(args.get("limit"), 500, minimum=1)
+            explicit_ln = args.get("line_numbers")
+            use_ln = bool(explicit_ln) if explicit_ln is not None else (offset > 1)
+            if isinstance(paths, list) and paths:
+                return read_files_batch_tool(paths, cwd=self.cwd, limit=limit, line_numbers=use_ln)
             return read_file_tool(
                 str(args.get("path") or ""),
                 cwd=self.cwd,
-                offset=int(args.get("offset") or 1),
-                limit=int(args.get("limit") or 500),
+                offset=offset,
+                limit=limit,
+                line_numbers=use_ln,
             )
         if name == "write_file":
-            return write_file_tool(
+            res = write_file_tool(
                 str(args.get("path") or ""),
                 args.get("content", ""),
                 cwd=self.cwd,
                 undo_mgr=self.undo_mgr,
             )
+            return self._maybe_fuse_verify(res, args.get("verify_command"))
         if name == "patch":
-            return patch_tool(
+            res = patch_tool(
                 cwd=self.cwd,
                 mode=str(args.get("mode") or "replace"),
                 path=args.get("path"),
@@ -446,6 +501,7 @@ class ToolRegistry:
                 patch=args.get("patch"),
                 undo_mgr=self.undo_mgr,
             )
+            return self._maybe_fuse_verify(res, args.get("verify_command"))
         if name == "search_files":
             return search_files_tool(
                 str(args.get("pattern") or ""),
