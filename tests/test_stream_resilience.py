@@ -12,6 +12,7 @@ from darkwing.runtime.stream_resilience import (
     detect_reasoning_loop,
     extract_available_reply_tokens,
     is_context_overflow_error,
+    rescue_leaked_xml_tool_calls,
     tail_from_parts,
 )
 
@@ -238,3 +239,106 @@ def test_agent_transparent_context_clamp_avoids_unnecessary_compaction(
     assert res["context_clamps"] == 1
     assert res["compactions"] == 0
     assert seen_max_tokens == [12288, 32768 - 24000 - 64]
+
+
+def test_rescue_leaked_xml_tool_calls_parses_qwen_xml_and_ignores_code_fences() -> None:
+    leaked = (
+        "Let me check the archived log.\n"
+        "<tool_call>\n"
+        "<function=read_archive>\n"
+        "<parameter=digest>\n"
+        "d7c7c9cf1c6a\n"
+        "</parameter>\n"
+        "<parameter=mode>\n"
+        "read\n"
+        "</parameter>\n"
+        "<parameter=limit>\n"
+        "25\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+    cleaned, calls = rescue_leaked_xml_tool_calls(leaked, allowed_names={"read_archive", "read_file"})
+    assert cleaned == "Let me check the archived log."
+    assert len(calls) == 1
+    assert calls[0]["function"]["name"] == "read_archive"
+    assert calls[0]["function"]["arguments"] == '{"digest":"d7c7c9cf1c6a","limit":25,"mode":"read"}'
+
+    # Unknown tool name is NOT rescued
+    _, blocked = rescue_leaked_xml_tool_calls(leaked, allowed_names={"read_file"})
+    assert blocked == []
+
+    # Fenced markdown documentation example is NOT rescued
+    fenced = "Example:\n```xml\n<tool_call>\n<function=read_file>\n<parameter=path>a.py</parameter>\n</function>\n</tool_call>\n```"
+    cleaned_f, calls_f = rescue_leaked_xml_tool_calls(fenced, allowed_names={"read_file"})
+    assert calls_f == []
+    assert cleaned_f == fenced
+
+
+def test_agent_rescues_leaked_xml_tool_call_in_streaming_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DARKWING_HOME", str(tmp_path / "home"))
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "note.txt").write_text("SECRET_TOKEN_42\n", encoding="utf-8")
+
+    turn_n = 0
+
+    def fake_create(**kwargs):
+        nonlocal turn_n
+        turn_n += 1
+        if turn_n == 1:
+            leaked_xml = (
+                "<tool_call>\n"
+                "<function=read_file>\n"
+                "<parameter=path>\n"
+                "note.txt\n"
+                "</parameter>\n"
+                "</function>\n"
+                "</tool_call>"
+            )
+            return iter([
+                SimpleNamespace(
+                    usage=SimpleNamespace(prompt_tokens=50, completion_tokens=20),
+                    choices=[
+                        SimpleNamespace(
+                            finish_reason="stop",
+                            delta=SimpleNamespace(reasoning_content=None, content=leaked_xml, tool_calls=None),
+                        )
+                    ],
+                )
+            ])
+        # Second turn sees the actual file contents from the rescued read_file call!
+        all_text = " ".join(str(m.get("content") or "") for m in kwargs["messages"])
+        assert "SECRET_TOKEN_42" in all_text
+        return iter([
+            SimpleNamespace(
+                usage=SimpleNamespace(prompt_tokens=90, completion_tokens=10),
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        delta=SimpleNamespace(reasoning_content=None, content="Found SECRET_TOKEN_42.", tool_calls=None),
+                    )
+                ],
+            )
+        ])
+
+    tokens: list[str] = []
+    agent = DarkwingAgent(
+        cwd=str(ws),
+        base_url="https://api.example.test/v1",
+        api_key="sk-test",
+        model="qwen4-test",
+        on_token=tokens.append,
+    )
+    monkeypatch.setattr(agent._client.chat.completions, "create", fake_create)
+    try:
+        res = agent.run("Read note.txt and tell me the token.")
+    finally:
+        agent.close()
+
+    assert res["final_response"] == "Found SECRET_TOKEN_42."
+    assert "read_file" in res["tools_used"]
+    assert turn_n == 2

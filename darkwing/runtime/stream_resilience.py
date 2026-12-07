@@ -15,9 +15,11 @@ Provides three lightweight, provider-agnostic safeguards:
 
 from __future__ import annotations
 
+from collections.abc import Collection
 import json
 import re
 from typing import Any, Optional
+import uuid
 import zlib
 
 _CTX_MAX_REPLY_RE = re.compile(r"request at most (\d+) reply tokens", re.IGNORECASE)
@@ -176,3 +178,120 @@ def canonicalize_messages_for_kv(messages: list[dict[str, Any]]) -> list[dict[st
             nm["tool_calls"] = new_tcs
             out[i] = nm
     return out if out is not None else messages
+
+
+_FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+_TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL | re.IGNORECASE)
+_XML_FUNC_RE = re.compile(r"<function\s*=\s*([A-Za-z0-9_.-]+)\s*>(.*?)</function>", re.DOTALL | re.IGNORECASE)
+_XML_PARAM_RE = re.compile(r"<parameter\s*=\s*([A-Za-z0-9_.-]+)\s*>(.*?)</parameter>", re.DOTALL | re.IGNORECASE)
+_INT_LITERAL_RE = re.compile(r"^-?(?:0|[1-9]\d*)$")
+
+
+def _coerce_xml_param_value(raw: str) -> Any:
+    # Strip a single wrapper newline that Qwen4 emits around parameter bodies without eating code indentation.
+    val = raw
+    if val.startswith("\r\n"):
+        val = val[2:]
+    elif val.startswith("\n"):
+        val = val[1:]
+    if val.endswith("\r\n"):
+        val = val[:-2]
+    elif val.endswith("\n"):
+        val = val[:-1]
+    stripped = val.strip()
+    if stripped in ("true", "false", "null"):
+        return json.loads(stripped)
+    if _INT_LITERAL_RE.fullmatch(stripped):
+        return int(stripped)
+    if (stripped.startswith("{") and stripped.endswith("}")) or (stripped.startswith("[") and stripped.endswith("]")):
+        try:
+            return json.loads(stripped)
+        except Exception:
+            pass
+    return val
+
+
+def rescue_leaked_xml_tool_calls(
+    content: str,
+    *,
+    allowed_names: Optional[Collection[str]] = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Rescue Qwen/XML or JSON `<tool_call>` blocks leaked into plain assistant content.
+
+    Some local inference servers (e.g. Strata/llama.cpp streaming) occasionally leak a raw
+    `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>` block into
+    `delta.content` instead of `delta.tool_calls`. This rescues valid calls outside fenced code
+    blocks while preserving surrounding prose.
+    """
+    if not content or "<tool_call>" not in content.lower():
+        return content, []
+
+    fenced_spans = [m.span() for m in _FENCED_CODE_RE.finditer(content)]
+
+    def _in_fence(pos: int) -> bool:
+        return any(s <= pos < e for s, e in fenced_spans)
+
+    allowed = set(allowed_names) if allowed_names is not None else None
+    rescued: list[dict[str, Any]] = []
+    remove_spans: list[tuple[int, int]] = []
+
+    for match in _TOOL_CALL_BLOCK_RE.finditer(content):
+        if _in_fence(match.start()):
+            continue
+        inner = match.group(1).strip()
+        if not inner:
+            continue
+
+        parsed_calls: list[tuple[str, dict[str, Any]]] = []
+        fm = _XML_FUNC_RE.search(inner)
+        if fm:
+            fname = fm.group(1).strip()
+            body = fm.group(2)
+            params: dict[str, Any] = {}
+            for pm in _XML_PARAM_RE.finditer(body):
+                params[pm.group(1).strip()] = _coerce_xml_param_value(pm.group(2))
+            parsed_calls.append((fname, params))
+        elif inner.startswith("{"):
+            try:
+                obj = json.loads(inner)
+            except Exception:
+                obj = None
+            if isinstance(obj, dict) and isinstance(obj.get("name"), str):
+                args_obj = obj.get("arguments")
+                if isinstance(args_obj, str):
+                    try:
+                        args_obj = json.loads(args_obj)
+                    except Exception:
+                        args_obj = {}
+                if isinstance(args_obj, dict):
+                    parsed_calls.append((obj["name"].strip(), args_obj))
+
+        valid_for_block = [
+            (fname, args_dict)
+            for fname, args_dict in parsed_calls
+            if fname and (allowed is None or fname in allowed)
+        ]
+        if valid_for_block:
+            remove_spans.append(match.span())
+            for fname, args_dict in valid_for_block:
+                rescued.append({
+                    "id": f"call_xml_{uuid.uuid4().hex[:12]}",
+                    "type": "function",
+                    "function": {
+                        "name": fname,
+                        "arguments": json.dumps(args_dict, sort_keys=True, ensure_ascii=False, separators=(",", ":")),
+                    },
+                })
+
+    if not rescued:
+        return content, []
+
+    pieces: list[str] = []
+    cursor = 0
+    for s, e in remove_spans:
+        pieces.append(content[cursor:s])
+        cursor = e
+    pieces.append(content[cursor:])
+    cleaned = "".join(pieces).strip()
+    return cleaned, rescued
+

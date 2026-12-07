@@ -92,6 +92,7 @@ from darkwing.runtime.stream_resilience import (
     detect_reasoning_loop,
     extract_available_reply_tokens,
     is_context_overflow_error,
+    rescue_leaked_xml_tool_calls,
     tail_from_parts,
 )
 from darkwing.tools.command_guard import ApprovalCallback
@@ -1248,6 +1249,22 @@ class DarkwingAgent:
                     final_response = (partial + "\n[Cancelled by user]").strip()
                     turn_msgs.append({"role": "assistant", "content": final_response})
                     break
+
+                if not assistant_msg.get("tool_calls"):
+                    raw_content = str(assistant_msg.get("content") or "")
+                    if "<tool_call>" in raw_content.lower():
+                        allowed_tool_names = {
+                            str((t.get("function") or {}).get("name") or "")
+                            for t in tools
+                            if isinstance(t, dict)
+                        }
+                        cleaned_content, rescued_calls = rescue_leaked_xml_tool_calls(
+                            raw_content,
+                            allowed_names=allowed_tool_names or None,
+                        )
+                        if rescued_calls:
+                            assistant_msg["content"] = cleaned_content
+                            assistant_msg["tool_calls"] = rescued_calls
 
                 _sanitize_tool_calls_in_message(assistant_msg)
                 turn_msgs.append(assistant_msg)
