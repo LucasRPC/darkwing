@@ -19,6 +19,7 @@ from typing import Optional
 from darkwing.config import env_flag
 
 _MAX_PROJECT_MD_CHARS = 4_000
+_MAX_DESIGN_MD_CHARS = 3_000
 _PROJECT_MARKERS = (
     ".git",
     "pyproject.toml",
@@ -46,6 +47,8 @@ class ProjectContextResult:
     path: Optional[Path]
     created: bool = False
     source: str = "none"
+    design_content: str = ""
+    design_path: Optional[Path] = None
 
 
 def auto_init_project_md_enabled() -> bool:
@@ -205,15 +208,33 @@ def generate_darkwing_md(root: Path) -> str:
     return "\n".join(lines)
 
 
+def _load_design_md(root: Path) -> tuple[str, Optional[Path]]:
+    """Load optional project-root ``DESIGN.md`` (KV-safe, capped; zero overhead when absent)."""
+    for fname in ("DESIGN.md", "Design.md"):
+        cand = root / fname
+        if cand.is_file():
+            try:
+                raw = cand.read_text(encoding="utf-8", errors="replace").strip()
+                if not raw:
+                    return "", None
+                if len(raw) > _MAX_DESIGN_MD_CHARS:
+                    raw = raw[:_MAX_DESIGN_MD_CHARS] + "\n...[truncated; read full DESIGN.md with read_file]"
+                return raw, cand
+            except OSError:
+                continue
+    return "", None
+
+
 def ensure_project_darkwing_md(
     cwd: str | Path,
     *,
     auto_create: bool = False,
     force_recreate: bool = False,
 ) -> ProjectContextResult:
-    """Load existing ``DARKWING.md`` (or ``AGENTS.md``), or scaffold ``DARKWING.md`` when permitted."""
+    """Load existing ``DARKWING.md`` (or ``AGENTS.md``) + optional ``DESIGN.md``, or scaffold ``DARKWING.md``."""
     root = find_project_root(cwd)
     target = root / "DARKWING.md"
+    design_content, design_path = _load_design_md(root)
 
     if not force_recreate:
         for fname in ("DARKWING.md", "Darkwing.md", "AGENTS.md"):
@@ -223,7 +244,14 @@ def ensure_project_darkwing_md(
                     raw = cand.read_text(encoding="utf-8", errors="replace").strip()
                     if len(raw) > _MAX_PROJECT_MD_CHARS:
                         raw = raw[:_MAX_PROJECT_MD_CHARS] + "\n...[truncated]"
-                    return ProjectContextResult(content=raw, path=cand, created=False, source=fname)
+                    return ProjectContextResult(
+                        content=raw,
+                        path=cand,
+                        created=False,
+                        source=fname,
+                        design_content=design_content,
+                        design_path=design_path,
+                    )
                 except OSError:
                     continue
 
@@ -231,18 +259,43 @@ def ensure_project_darkwing_md(
         auto_create and auto_init_project_md_enabled() and is_safe_project_dir(root) and is_recognizable_project(root)
     )
     if not should_create:
-        return ProjectContextResult(content="", path=None, created=False, source="none")
+        return ProjectContextResult(
+            content="",
+            path=None,
+            created=False,
+            source="none",
+            design_content=design_content,
+            design_path=design_path,
+        )
 
     body = generate_darkwing_md(root)
     try:
         target.write_text(body, encoding="utf-8")
-        return ProjectContextResult(content=body.strip(), path=target, created=True, source="DARKWING.md")
+        return ProjectContextResult(
+            content=body.strip(),
+            path=target,
+            created=True,
+            source="DARKWING.md",
+            design_content=design_content,
+            design_path=design_path,
+        )
     except OSError:
-        return ProjectContextResult(content="", path=None, created=False, source="none")
+        return ProjectContextResult(
+            content="",
+            path=None,
+            created=False,
+            source="none",
+            design_content=design_content,
+            design_path=design_path,
+        )
 
 
 def format_project_context_block(res: ProjectContextResult) -> str:
-    if not res.content:
-        return ""
-    label = str(res.path) if res.path else res.source
-    return f"## Project Instructions ({label})\n{res.content}"
+    blocks: list[str] = []
+    if res.content:
+        label = str(res.path) if res.path else res.source
+        blocks.append(f"## Project Instructions ({label})\n{res.content}")
+    if res.design_content:
+        dlabel = str(res.design_path) if res.design_path else "DESIGN.md"
+        blocks.append(f"## Project Design System ({dlabel})\n{res.design_content}")
+    return "\n\n".join(blocks)

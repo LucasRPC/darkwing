@@ -3,16 +3,16 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Darkwing — Local-First AI Coding Agent Harness by LucasRPC</title>
+  <title>Darkwing: Local-First AI Coding Agent Harness by LucasRPC</title>
   <meta name="description" content="Darkwing is an open-source, local-first &amp; cloud-harmonized AI coding agent harness by LucasRPC for Ollama, LM Studio, llama.cpp, Strata, Qwen, Codex, Claude, and GPT. #1 on the 9-harness Qwen4-35B-A3B coding gauntlet (8/8, 231.0s)." />
   <meta name="keywords" content="Darkwing, Darkwing harness, Darkwing LucasRPC, AI coding agent harness, local LLM coding agent, Qwen4, Strata, llama.cpp, Ollama, LM Studio, Codex App-Server, Claude, open source coding agent" />
   <link rel="canonical" href="https://lucasrpc.github.io/darkwing/" />
   <meta property="og:type" content="website" />
-  <meta property="og:title" content="Darkwing — Local-First AI Coding Agent Harness (v2.1.3)" />
+  <meta property="og:title" content="Darkwing: Local-First AI Coding Agent Harness (v2.1.3)" />
   <meta property="og:description" content="#1 on the 9-Harness Qwen4-35B-A3B Adversarial Coding Gauntlet (8/8, 231.0s, 0 timeouts). Built for Ollama, LM Studio, llama.cpp, Strata, Codex, Claude &amp; GPT." />
   <meta property="og:url" content="https://lucasrpc.github.io/darkwing/" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="Darkwing — Local-First AI Coding Agent Harness" />
+  <meta name="twitter:title" content="Darkwing: Local-First AI Coding Agent Harness" />
   <meta name="twitter:description" content="Open-source AI coding agent harness by LucasRPC. #1 on Qwen4-35B-A3B gauntlet (8/8, 231.0s)." />
   <script type="application/ld+json">
   {
@@ -36,176 +36,353 @@
   </script>
   <style>
     :root {
-      --bg: #0b0e14;
-      --surface: #121722;
-      --border: #1f2937;
-      --text: #e5e7eb;
-      --muted: #9ca3af;
-      --accent: #38bdf8;
-      --accent-2: #a78bfa;
-      --green: #34d399;
+      /* Night flight deck: deep marine ink, signal amber, cold daylight text */
+      --bg: #0d1720;
+      --bg-deep: #0a121a;
+      --surface: #12202b;
+      --line: #24384a;
+      --text: #e9eef2;
+      --muted: #a3b4c0;
+      --accent: #fbbf24;
+      --accent-ink: #0d1720;
     }
     * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
     body {
       margin: 0;
-      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-      background: radial-gradient(circle at 20% 0%, #172033 0%, var(--bg) 55%);
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background:
+        radial-gradient(120% 50% at 50% -10%, #14283a 0%, transparent 60%),
+        var(--bg);
       color: var(--text);
       line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
     }
-    .wrap { max-width: 960px; margin: 0 auto; padding: 2.5rem 1.25rem 4rem; }
-    .badge {
-      display: inline-block;
-      padding: 0.25rem 0.7rem;
-      border-radius: 999px;
-      border: 1px solid #1e3a5f;
-      background: rgba(56, 189, 248, 0.1);
-      color: var(--accent);
-      font-size: 0.82rem;
-      font-weight: 600;
-      letter-spacing: 0.02em;
+    code, pre, .mono {
+      font-family: ui-monospace, "Cascadia Mono", Consolas, "SF Mono", Menlo, monospace;
     }
-    h1 {
-      font-size: clamp(2.2rem, 5vw, 3.4rem);
-      margin: 0.8rem 0 0.6rem;
-      line-height: 1.1;
-      background: linear-gradient(90deg, #f8fafc, var(--accent), var(--accent-2));
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
+    .wrap { max-width: 1040px; margin: 0 auto; padding: 0 1.25rem; }
+    a { color: var(--accent); }
+    a:focus-visible, .btn:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 3px;
+      border-radius: 4px;
     }
-    .lead { font-size: 1.12rem; color: var(--muted); max-width: 720px; margin: 0 0 1.6rem; }
-    .cta { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 2.5rem; }
+
+    /* Header: borderless, hero bleeds behind it */
+    .site-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.25rem 1rem;
+      padding: 0.9rem 1.25rem;
+      max-width: 1040px;
+      margin: 0 auto;
+    }
+    .wordmark {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.55rem;
+      color: var(--text);
+      text-decoration: none;
+      font-weight: 800;
+      font-size: 1rem;
+      letter-spacing: -0.02em;
+      min-height: 44px;
+    }
+    .wordmark svg { display: block; }
+    .site-nav { display: flex; flex-wrap: wrap; gap: 0.25rem; }
+    .site-nav a {
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+      padding: 0 0.7rem;
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 1rem;
+      font-weight: 500;
+      transition: color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .site-nav a:hover { color: var(--text); }
+
+    /* Hero */
+    .hero { padding-block: 4.5rem 3.5rem; }
+    .hero h1 {
+      margin: 0 0 1.1rem;
+      font-size: clamp(3rem, 8vw, 6.25rem);
+      line-height: 0.98;
+      letter-spacing: -0.04em;
+      font-weight: 800;
+      text-wrap: balance;
+    }
+    .hero .sub {
+      max-width: 40ch;
+      margin: 0 0 2rem;
+      font-size: 1rem;
+      color: var(--muted);
+      text-wrap: balance;
+    }
+    .hero .sub strong { color: var(--text); font-weight: 600; }
+    .hero-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 0.9rem 1.4rem; }
     .btn {
       display: inline-flex;
       align-items: center;
-      padding: 0.7rem 1.25rem;
-      border-radius: 10px;
+      justify-content: center;
+      min-height: 44px;
+      padding: 0.65rem 1.35rem;
+      border-radius: 6px;
+      font-weight: 700;
+      font-size: 1rem;
+      text-decoration: none;
+      transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .btn:hover { transform: translateY(-1px); opacity: 0.92; }
+    .btn-primary { background: var(--accent); color: var(--accent-ink); }
+    .hero-link {
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+      font-size: 1rem;
       font-weight: 600;
       text-decoration: none;
-      transition: transform 0.15s ease, opacity 0.15s ease;
     }
-    .btn:hover { transform: translateY(-1px); opacity: 0.94; }
-    .btn-primary { background: var(--accent); color: #07111e; }
-    .btn-secondary { background: var(--surface); color: var(--text); border: 1px solid var(--border); }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 1rem; margin: 1.5rem 0 2.5rem; }
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 1.15rem 1.25rem;
+    .hero-link:hover { text-decoration: underline; }
+    .hero-facts {
+      margin: 2.6rem 0 0;
+      font-size: 0.875rem;
+      color: var(--muted);
     }
-    .card h3 { margin: 0 0 0.4rem; font-size: 1rem; color: #f8fafc; }
-    .card p { margin: 0; font-size: 0.92rem; color: var(--muted); }
-    h2 { font-size: 1.5rem; margin: 2.4rem 0 0.8rem; color: #f8fafc; }
-    pre {
-      background: #070a0f;
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 1rem 1.15rem;
+    .hero-facts b { color: var(--accent); font-weight: 700; font-variant-numeric: tabular-nums; }
+    .deck-line {
+      height: 1px;
+      background: linear-gradient(90deg, transparent, rgba(251, 191, 36, 0.55) 18%, rgba(251, 191, 36, 0.55) 82%, transparent);
+    }
+
+    /* Sections */
+    section { padding-block: 3.5rem 0.5rem; }
+    h2 {
+      margin: 0 0 0.75rem;
+      font-size: clamp(1.5rem, 3vw, 2rem);
+      line-height: 1.15;
+      letter-spacing: -0.025em;
+      font-weight: 750;
+      text-wrap: balance;
+    }
+    .section-note { max-width: 65ch; margin: 0 0 1.5rem; color: var(--muted); font-size: 1rem; }
+    .section-note code { font-size: 0.875em; color: var(--text); }
+
+    /* Benchmark table */
+    .table-wrap {
       overflow-x: auto;
-      font-size: 0.9rem;
-      color: #dbeafe;
+      border-top: 1px solid var(--line);
+      border-bottom: 1px solid var(--line);
+      margin-bottom: 1rem;
     }
-    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
-    table { width: 100%; border-collapse: collapse; font-size: 0.93rem; }
-    th, td { padding: 0.72rem 0.9rem; text-align: left; border-bottom: 1px solid var(--border); }
-    th { color: var(--muted); font-weight: 600; background: #0f141e; }
-    tr.win td { background: rgba(52, 211, 153, 0.08); font-weight: 600; color: #ecfdf5; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.875rem; }
+    caption {
+      caption-side: bottom;
+      padding: 0.6rem 0;
+      text-align: left;
+      font-size: 0.875rem;
+      color: var(--muted);
+    }
+    th, td { padding: 0.7rem 0.9rem; text-align: left; }
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 0.875rem;
+      border-bottom: 1px solid var(--line);
+    }
+    td { border-bottom: 1px solid rgba(36, 56, 74, 0.5); }
+    tbody tr:last-child td { border-bottom: none; }
+    tr.win td {
+      background: rgba(251, 191, 36, 0.09);
+      color: var(--accent);
+      font-weight: 700;
+    }
     .num { text-align: right; font-variant-numeric: tabular-nums; }
-    footer { margin-top: 3rem; padding-top: 1.5rem; border-top: 1px solid var(--border); color: var(--muted); font-size: 0.88rem; }
-    footer a { color: var(--accent); text-decoration: none; }
+    @media (max-width: 640px) {
+      .hero { padding-block: 2.5rem 2.25rem; }
+      section { padding-block: 2.5rem 0.5rem; }
+      th, td { padding: 0.6rem 0.4rem; }
+      th:nth-child(5), td:nth-child(5) { display: none; }
+    }
+
+    /* Features: editorial hairline grid, no boxes */
+    .features {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0 2.5rem;
+      margin-top: 1.75rem;
+    }
+    .feature { border-top: 1px solid var(--line); padding: 1.1rem 0 1.4rem; }
+    .feature h3 {
+      margin: 0 0 0.35rem;
+      font-size: 1rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: var(--text);
+    }
+    .feature p { margin: 0; font-size: 1rem; color: var(--muted); max-width: 52ch; }
+    .feature code { font-size: 0.875em; color: var(--text); }
+    @media (max-width: 720px) {
+      .features { grid-template-columns: 1fr; gap: 0; }
+    }
+
+    /* Install */
+    pre {
+      margin: 1.5rem 0 0;
+      background: var(--bg-deep);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 1.1rem 1.25rem;
+      overflow-x: auto;
+      font-size: 0.875rem;
+      line-height: 1.7;
+      color: var(--text);
+    }
+    pre .c { color: #93a7b4; }
+    .install-note { margin: 1.1rem 0 0; font-size: 1rem; color: var(--muted); }
+    .install-note code { color: var(--text); }
+
+    /* Footer */
+    footer {
+      margin-top: 4rem;
+      border-top: 1px solid var(--line);
+      padding: 1.4rem 0 2.5rem;
+      color: var(--muted);
+      font-size: 0.875rem;
+    }
+    footer .wrap { display: flex; flex-wrap: wrap; gap: 0.25rem 0.4rem; align-items: center; }
+    footer a {
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+      text-decoration: none;
+    }
+    footer a:hover { text-decoration: underline; }
+    footer .sep { color: var(--muted); }
+
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      .btn, .site-nav a { transition: none; }
+      .btn:hover { transform: none; }
+    }
   </style>
 </head>
 <body>
-  <main class="wrap">
-    <span class="badge">v2.1.3 · Open Source · MIT License</span>
-    <h1>Darkwing</h1>
-    <p class="lead">
-      A local-first, provider-harmonized <strong>AI coding agent harness</strong> built for
-      <strong>Ollama</strong>, <strong>LM Studio</strong>, <strong>llama.cpp</strong>, <strong>Strata</strong>,
-      <strong>OpenAI Codex App-Server</strong>, <strong>Anthropic Claude</strong>, and <strong>GPT</strong>.
-    </p>
+  <header class="site-head">
+    <a class="wordmark" href="#top" aria-label="Darkwing home">
+      <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true" focusable="false">
+        <path d="M2 15 L11 3 L13.5 6.5 L7 15 Z" fill="#fbbf24"/>
+        <path d="M9 19 L18 7 L20.5 10.5 L14 19 Z" fill="#a3b4c0"/>
+      </svg>
+      Darkwing
+    </a>
+    <nav class="site-nav" aria-label="Page sections">
+      <a href="#benchmark">Benchmark</a>
+      <a href="#features">Features</a>
+      <a href="#install">Install</a>
+      <a href="https://github.com/LucasRPC/darkwing">GitHub</a>
+    </nav>
+  </header>
 
-    <div class="cta">
-      <a class="btn btn-primary" href="https://github.com/LucasRPC/darkwing">View on GitHub</a>
-      <a class="btn btn-secondary" href="https://github.com/LucasRPC/darkwing/releases/latest">Latest Release (v2.1.3)</a>
-      <a class="btn btn-secondary" href="https://github.com/LucasRPC/darkwing#quick-start-30-seconds">Quick Start</a>
+  <main id="top">
+    <div class="hero wrap">
+      <h1>Darkwing</h1>
+      <p class="sub">The local-first AI coding agent harness for <strong>Ollama</strong>, <strong>LM Studio</strong>, <strong>llama.cpp</strong>, <strong>Strata</strong>, <strong>Codex</strong>, <strong>Claude</strong>, and <strong>GPT</strong>.</p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="https://github.com/LucasRPC/darkwing">View on GitHub</a>
+        <a class="hero-link" href="#install">Quick start in 30 seconds</a>
+      </div>
+      <p class="hero-facts">v2.1.3 &middot; MIT licensed &middot; Ranked <b>#1 of 9</b> harnesses at <b>8/8</b> in <b>231.0 s</b> on the Qwen4-35B-A3B gauntlet</p>
     </div>
+    <div class="deck-line" aria-hidden="true"></div>
 
-    <h2>9-Harness Qwen4-35B-A3B Coding Gauntlet (RTX 3090 24 GB)</h2>
-    <p class="lead" style="margin-bottom: 1rem;">
-      All 9 harnesses ran the exact same 8 adversarial software-engineering challenges against the same local
-      Qwen4-35B-A3B (<code>UD-IQ4_XS</code>) Strata + DFlash 2 server:
-    </p>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Rank</th>
-            <th>Harness</th>
-            <th class="num">Passed</th>
-            <th class="num">Wall Time</th>
-            <th class="num">Timeouts</th>
-            <th class="num">Composite</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr class="win"><td>#1</td><td>Darkwing (v2.1.3)</td><td class="num">8/8</td><td class="num">231.0 s</td><td class="num">0</td><td class="num">100.0</td></tr>
-          <tr><td>#2</td><td>PI (1.8.0)</td><td class="num">8/8</td><td class="num">287.7 s</td><td class="num">0</td><td class="num">95.1</td></tr>
-          <tr><td>#3</td><td>OpenCode (1.19.6)</td><td class="num">8/8</td><td class="num">342.4 s</td><td class="num">0</td><td class="num">91.9</td></tr>
-          <tr><td>#4</td><td>OMP (19.4.6)</td><td class="num">8/8</td><td class="num">454.8 s</td><td class="num">0</td><td class="num">87.7</td></tr>
-          <tr><td>#5</td><td>Hermes (0.23.6)</td><td class="num">8/8</td><td class="num">727.1 s</td><td class="num">2</td><td class="num">81.7</td></tr>
-          <tr><td>#6</td><td>Claude Code (2.1.337)</td><td class="num">7/8</td><td class="num">521.1 s</td><td class="num">0</td><td class="num">76.6</td></tr>
-          <tr><td>#7</td><td>Codex CLI (0.174.0)</td><td class="num">7/8</td><td class="num">697.2 s</td><td class="num">1</td><td class="num">74.4</td></tr>
-          <tr><td>#8</td><td>CodePuppy (1.0.5)</td><td class="num">6/8</td><td class="num">416.2 s</td><td class="num">1</td><td class="num">70.2</td></tr>
-          <tr><td>#9</td><td>DSH (0.2.2-rc.5)</td><td class="num">2/8</td><td class="num">528.6 s</td><td class="num">2</td><td class="num">24.0</td></tr>
-        </tbody>
-      </table>
-    </div>
+    <section id="benchmark" class="wrap">
+      <h2>Ranked #1 on the 9-harness Qwen4-35B-A3B coding gauntlet</h2>
+      <p class="section-note">All 9 harnesses ran the exact same 8 adversarial software-engineering challenges against the same local Qwen4-35B-A3B (<code>UD-IQ4_XS</code>) Strata + DFlash 2 server on an RTX 3090 24 GB.</p>
+      <div class="table-wrap">
+        <table>
+          <caption>Adversarial coding gauntlet results: same 8 challenges, same model server, all 9 harnesses on one RTX 3090 24 GB.</caption>
+          <thead>
+            <tr>
+              <th scope="col">Rank</th>
+              <th scope="col">Harness</th>
+              <th scope="col" class="num">Passed</th>
+              <th scope="col" class="num">Wall time</th>
+              <th scope="col" class="num">Timeouts</th>
+              <th scope="col" class="num">Composite</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="win"><td>#1</td><td>Darkwing (v2.1.3)</td><td class="num">8/8</td><td class="num">231.0 s</td><td class="num">0</td><td class="num">100.0</td></tr>
+            <tr><td>#2</td><td>PI (1.8.0)</td><td class="num">8/8</td><td class="num">287.7 s</td><td class="num">0</td><td class="num">95.1</td></tr>
+            <tr><td>#3</td><td>OpenCode (1.19.6)</td><td class="num">8/8</td><td class="num">342.4 s</td><td class="num">0</td><td class="num">91.9</td></tr>
+            <tr><td>#4</td><td>OMP (19.4.6)</td><td class="num">8/8</td><td class="num">454.8 s</td><td class="num">0</td><td class="num">87.7</td></tr>
+            <tr><td>#5</td><td>Hermes (0.23.6)</td><td class="num">8/8</td><td class="num">727.1 s</td><td class="num">2</td><td class="num">81.7</td></tr>
+            <tr><td>#6</td><td>Claude Code (2.1.337)</td><td class="num">7/8</td><td class="num">521.1 s</td><td class="num">0</td><td class="num">76.6</td></tr>
+            <tr><td>#7</td><td>Codex CLI (0.174.0)</td><td class="num">7/8</td><td class="num">697.2 s</td><td class="num">1</td><td class="num">74.4</td></tr>
+            <tr><td>#8</td><td>CodePuppy (1.0.5)</td><td class="num">6/8</td><td class="num">416.2 s</td><td class="num">1</td><td class="num">70.2</td></tr>
+            <tr><td>#9</td><td>DSH (0.2.2-rc.5)</td><td class="num">2/8</td><td class="num">528.6 s</td><td class="num">2</td><td class="num">24.0</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
 
-    <h2>Engineered for Speed &amp; Long Local Sessions</h2>
-    <div class="grid">
-      <div class="card">
-        <h3>Two-Pass Log Distiller + Epoch Archive</h3>
-        <p>Compresses 100 KB+ noisy build/test logs to 6 KB while preserving every failure and summary line, with lossless archive recall.</p>
+    <section id="features" class="wrap">
+      <h2>Built for speed and long local sessions</h2>
+      <div class="features">
+        <div class="feature">
+          <h3>Two-pass log distiller with epoch archive</h3>
+          <p>Compresses 100 KB+ noisy build/test logs to 6 KB while preserving every failure and summary line, with lossless archive recall.</p>
+        </div>
+        <div class="feature">
+          <h3>SQLite MMU and micro-compaction</h3>
+          <p>Sustains 72-78% KV cache reuse across long multi-file coding sessions by keeping system prefixes byte-frozen and folding stale reads.</p>
+        </div>
+        <div class="feature">
+          <h3>Batch verbatim reads and edit/verify fusion</h3>
+          <p>Reads up to 8 files verbatim in 1 turn (speculative-decoding friendly) and fuses <code>patch</code>/<code>write_file</code> with <code>verify_command</code>.</p>
+        </div>
+        <div class="feature">
+          <h3>0 ms ACID savepoint rollback and turn undo</h3>
+          <p>Instant post-edit syntax diagnostics, automatic rollback on consecutive broken edits, and one-command <code>/undo</code>.</p>
+        </div>
+        <div class="feature">
+          <h3>Provider harmonization layer</h3>
+          <p>Auto-discovers Ollama, LM Studio, llama.cpp, Strata, and vLLM, and bridges Codex App-Server, Anthropic Claude, OpenAI, OpenRouter, and DeepSeek.</p>
+        </div>
+        <div class="feature">
+          <h3>Risk-gated fresh diff auditor</h3>
+          <p>Zero-history adversarial diff audits on large refactors, untested edits, test tampering, and security rules, with zero redundant lag on test-verified fixes.</p>
+        </div>
       </div>
-      <div class="card">
-        <h3>SQLite MMU + Micro-Compaction</h3>
-        <p>Sustains 72–78% KV cache reuse across long multi-file coding sessions by keeping system prefixes byte-frozen and folding stale reads.</p>
-      </div>
-      <div class="card">
-        <h3>Batch Verbatim Reads + Edit/Verify Fusion</h3>
-        <p>Reads up to 8 files verbatim in 1 turn (speculative-decoding friendly) and fuses <code>patch</code>/<code>write_file</code> with <code>verify_command</code>.</p>
-      </div>
-      <div class="card">
-        <h3>0 ms ACID Savepoint Rollback &amp; Turn Undo</h3>
-        <p>Instant post-edit syntax diagnostics, automatic rollback on consecutive broken edits, and one-command <code>/undo</code>.</p>
-      </div>
-      <div class="card">
-        <h3>Provider Harmonization Layer</h3>
-        <p>Auto-discovers Ollama, LM Studio, llama.cpp, Strata, vLLM, and bridges Codex App-Server, Anthropic Claude, OpenAI, OpenRouter, and DeepSeek.</p>
-      </div>
-      <div class="card">
-        <h3>Risk-Gated Fresh Diff Auditor</h3>
-        <p>Zero-history adversarial diff audits on large refactors, untested edits, test tampering, and security rules—with zero redundant lag on test-verified fixes.</p>
-      </div>
-    </div>
+    </section>
 
-    <h2>Quick Start (30 Seconds)</h2>
-    <pre><code>git clone https://github.com/LucasRPC/darkwing.git
+    <section id="install" class="wrap">
+      <h2>Quick start in 30 seconds</h2>
+      <pre><code>git clone https://github.com/LucasRPC/darkwing.git
 cd darkwing
 python -m venv .venv
-# Windows: .venv\Scripts\activate  |  macOS/Linux: source .venv/bin/activate
+<span class="c"># Windows: .venv\Scripts\activate  |  macOS/Linux: source .venv/bin/activate</span>
 pip install -e .
 
-darkwing setup     # Auto-discovers Ollama / LM Studio / llama.cpp / Strata / Codex
-darkwing           # Launch Flight Deck CLI
-darkwing --web     # Launch Local Browser Web UI (http://127.0.0.1:8765)</code></pre>
+darkwing setup     <span class="c"># Auto-discovers Ollama / LM Studio / llama.cpp / Strata / Codex</span>
+darkwing           <span class="c"># Launch Flight Deck CLI</span>
+darkwing --web     <span class="c"># Launch Local Browser Web UI (http://127.0.0.1:8765)</span></code></pre>
+      <p class="install-note">The web UI opens at <code>http://127.0.0.1:8765</code>. Every model provider stays on your machine unless you bridge a cloud endpoint.</p>
+    </section>
 
     <footer>
-      Built by <a href="https://github.com/LucasRPC">LucasRPC</a> ·
-      <a href="https://github.com/LucasRPC/darkwing">github.com/LucasRPC/darkwing</a> ·
-      <a href="https://github.com/LucasRPC/darkwing/releases">Releases</a>
+      <div class="wrap">
+        <span>Built by <a href="https://github.com/LucasRPC">LucasRPC</a></span>
+        <span class="sep" aria-hidden="true">&middot;</span>
+        <a href="https://github.com/LucasRPC/darkwing">github.com/LucasRPC/darkwing</a>
+        <span class="sep" aria-hidden="true">&middot;</span>
+        <a href="https://github.com/LucasRPC/darkwing/releases">Releases</a>
+      </div>
     </footer>
   </main>
 </body>

@@ -27,6 +27,7 @@ from darkwing.tools.terminal_tool import TerminalManager
 from darkwing.tools.todo_tool import TodoTracker
 from darkwing.tools.turn_undo import TurnUndoManager
 from darkwing.tools.web_fetch import web_fetch_tool
+from darkwing.tools.web_inspect import web_inspect_tool
 
 
 def _tool_def(name: str, description: str, properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -225,6 +226,17 @@ ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         },
         required=["url"],
     ),
+    "web_inspect": _tool_def(
+        "web_inspect",
+        "Render a local HTML file or localhost URL in headless Chromium at Desktop (1440x900 top + scrolled) and Mobile (390x844), run DOM/a11y/WCAG-contrast/anti-slop audits, and attach screenshots for visual inspection.",
+        {
+            "target": {"type": "string", "description": "Local HTML file path (relative to cwd or absolute) or localhost http:// URL."},
+            "root_dir": {"type": "string", "description": "Optional static root directory when serving a local HTML file (defaults to file parent)."},
+            "wait_ms": {"type": "integer", "description": "Optional settle delay in ms after load (default 400)."},
+            "capture_screenshots": {"type": "boolean", "description": "Capture desktop + mobile screenshots (default true)."},
+        },
+        required=["target"],
+    ),
     "save_skill": _tool_def(
         "save_skill",
         "Crystallize hard-won debugging fixes, verified API patterns, or incident checks into a reusable SKILL.md (~/.agents/skills/), project DARKWING.md, or diff-filtered reliability check (scope='check').",
@@ -270,7 +282,7 @@ ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     ),
     "tool_search": _tool_def(
         "tool_search",
-        "Discover deferred Darkwing tools (`code_mode`, `todo`, `read_archive`, `delegate_task`, `process_manage`, `speculate`, `forensic_audit`, `web_fetch`, `save_skill`) and inspect their schemas.",
+        "Discover deferred Darkwing tools (`code_mode`, `todo`, `read_archive`, `delegate_task`, `process_manage`, `speculate`, `forensic_audit`, `web_fetch`, `web_inspect`, `save_skill`) and inspect their schemas.",
         {
             "query": {"type": "string", "description": "Keyword or '*' to list deferred tools."},
         },
@@ -295,6 +307,7 @@ DEFAULT_DEFERRED = frozenset({
     "speculate",
     "forensic_audit",
     "web_fetch",
+    "web_inspect",
     "save_skill",
 })
 
@@ -348,7 +361,7 @@ class ToolRegistry:
         for name in ("read_file", "write_file", "patch", "search_files", "terminal", "code_mode", "todo", "memory"):
             if name not in self.deferred_names:
                 active.append(ALL_TOOL_SCHEMAS[name])
-        for name in ("read_archive", "process_manage", "delegate_task", "speculate", "forensic_audit", "web_fetch", "save_skill"):
+        for name in ("read_archive", "process_manage", "delegate_task", "speculate", "forensic_audit", "web_fetch", "web_inspect", "save_skill"):
             if name == "delegate_task" and not self.allow_delegate:
                 continue
             if name not in self.deferred_names:
@@ -607,6 +620,15 @@ class ToolRegistry:
                 user_prompt=self.active_user_prompt,
                 force_local_only=self.force_local_only,
                 max_chars=int(args.get("max_chars") or 12_000),
+            )
+
+        if name == "web_inspect":
+            return web_inspect_tool(
+                str(args.get("target") or ""),
+                cwd=self.cwd,
+                root_dir=str(args["root_dir"]) if args.get("root_dir") else None,
+                wait_ms=self._safe_int(args.get("wait_ms"), 400, minimum=50),
+                capture_screenshots=bool(args.get("capture_screenshots", True)),
             )
 
         if name == "save_skill":

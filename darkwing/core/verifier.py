@@ -558,6 +558,9 @@ class TurnEvidenceTracker:
             self.test_suite_verified_after_last_edit = bool(
                 _TEST_SUITE_CMD_RE.search(str(args.get("verify_command") or ""))
             )
+        elif tool_name == "web_inspect" and data.get("ok") is True:
+            if not data.get("console_errors") and not data.get("failed_requests"):
+                self.verified_after_last_edit = True
             self.last_failed_cmd = ""
             self.terminal_runs.append({
                 "command": f"speculate({args.get('verify_command', '')})",

@@ -1204,6 +1204,11 @@ class DarkwingAgent:
                                 stats["compactions"] += 1
                                 full_messages = [{"role": "system", "content": self.system_prompt}, *turn_msgs]
                                 continue
+                        if _is_vision_unsupported_error(exc) and parse_retry < 2 and not self._cancel_event.is_set() and self._session_epoch == turn_epoch:
+                            if _strip_image_parts(turn_msgs):
+                                self.settings.supports_vision = False
+                                full_messages = [{"role": "system", "content": self.system_prompt}, *turn_msgs]
+                                continue
                         if _is_tool_json_parse_error(exc) and parse_retry < 2 and not self._cancel_event.is_set() and self._session_epoch == turn_epoch:
                             recovery_note = (
                                 "[System recovery: your previous tool call JSON was malformed or truncated due to repetition. "
@@ -1450,6 +1455,7 @@ class DarkwingAgent:
 
                 last_idx = len(prepared) - 1
                 cancelled_mid_batch = False
+                pending_vision_shots: list[tuple[str, str]] = []
                 for idx, (tc, tname, raw_args, parsed_args) in enumerate(prepared):
                     if not all_read_only and not stopped() and not parsed_args.get("_corrupted_arguments"):
                         inner_tool = parsed_args.get("name") if tname == "tool_call" else tname
@@ -1597,6 +1603,11 @@ class DarkwingAgent:
                         "name": tname,
                         "content": content_out,
                     })
+                    if inner_name == "web_inspect" and self.settings.supports_vision:
+                        insp = decode_tool_receipt(result_str)
+                        for shot in (insp.get("screenshots") or [])[:3]:
+                            if isinstance(shot, dict) and shot.get("path") and Path(str(shot["path"])).is_file():
+                                pending_vision_shots.append((str(shot.get("label") or "viewport"), str(shot["path"])))
                 if cancelled_mid_batch:
                     break
                 if consecutive_loop_guards >= 4:
@@ -1606,6 +1617,25 @@ class DarkwingAgent:
                     )
                     turn_msgs.append({"role": "assistant", "content": final_response})
                     break
+                if pending_vision_shots:
+                    v_parts: list[dict[str, Any]] = []
+                    v_labels: list[str] = []
+                    for v_lbl, v_path in pending_vision_shots[:3]:
+                        try:
+                            v_parts.append({"type": "image_url", "image_url": {"url": encode_image_data_url(v_path)}})
+                            v_labels.append(v_lbl)
+                        except OSError:
+                            continue
+                    if v_parts:
+                        v_parts.append({
+                            "type": "text",
+                            "text": (
+                                f"[web_inspect screenshots attached: {', '.join(v_labels)}. "
+                                "Visually inspect layout, contrast, nav alignment, hierarchy, and mobile fit alongside the DOM audit above; "
+                                "fix any real visual or a11y defects in one focused pass.]"
+                            ),
+                        })
+                        turn_msgs.append({"role": "user", "content": v_parts})
             else:
                 stats["max_iterations_reached"] = True
                 note = f"[Stopped after reaching max_iterations={limit_iters}. Send another message to continue or adjust strategy.]"
@@ -1675,6 +1705,39 @@ class DarkwingAgent:
                 except Exception:
                     pass
         self._luna_clients.clear()
+
+
+def _is_vision_unsupported_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        "without --vision" in msg
+        or "does not support image" in msg
+        or "does not read images" in msg
+        or "vision is not enabled" in msg
+        or "image input is not supported" in msg
+        or ("image_url" in msg and ("400" in msg or "invalid" in msg or "unsupported" in msg))
+    )
+
+
+def _strip_image_parts(messages: list[dict[str, Any]]) -> bool:
+    """Replace multimodal ``image_url`` blocks with text-only content for non-vision engines."""
+    changed = False
+    for m in messages:
+        c = m.get("content")
+        if not isinstance(c, list):
+            continue
+        has_img = any(isinstance(p, dict) and p.get("type") == "image_url" for p in c)
+        if not has_img:
+            continue
+        texts = [str(p.get("text") or "").strip() for p in c if isinstance(p, dict) and p.get("type") == "text"]
+        merged = "\n".join(t for t in texts if t)
+        m["content"] = (
+            f"{merged}\n[Note: image attachments omitted because this backend does not accept vision input; use the JSON DOM/a11y audit above.]"
+            if merged
+            else "[Note: image attachments omitted because this backend does not accept vision input.]"
+        )
+        changed = True
+    return changed
 
 
 def _is_tool_json_parse_error(exc: Exception) -> bool:
