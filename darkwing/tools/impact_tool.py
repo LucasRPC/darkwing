@@ -37,7 +37,7 @@ def _is_test_path(rel_posix: str) -> bool:
         or "test" in parts
         or "__tests__" in parts
         or name.startswith("test_")
-        or name.endswith(("_test.py", ".test.ts", ".test.js", ".spec.ts", ".spec.js"))
+        or name.endswith(("_test.py", "_test.go", ".test.ts", ".test.tsx", ".test.js", ".test.jsx", ".spec.ts", ".spec.tsx", ".spec.js", ".spec.jsx"))
     )
 
 
@@ -104,6 +104,11 @@ def _py_ast_references(text: str, symbol: str) -> list[tuple[int, str, str]]:
             for alias in node.names:
                 if alias.name == symbol and getattr(node, "lineno", 0):
                     hits[(node.lineno, "import")] = _line(node.lineno)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = alias.name.split(".")
+                if (alias.name == symbol or parts[-1] == symbol or alias.asname == symbol) and getattr(node, "lineno", 0):
+                    hits[(node.lineno, "import")] = _line(node.lineno)
         elif isinstance(node, ast.Attribute) and node.attr == symbol:
             ln = getattr(node, "lineno", 0)
             if ln and (ln, "call") not in hits:
@@ -148,6 +153,8 @@ def analyze_symbol_impact(
     prod_callers: list[dict[str, Any]] = []
     test_callers: list[dict[str, Any]] = []
     test_files: list[str] = []
+    total_prod = 0
+    total_test = 0
 
     for f in files:
         try:
@@ -172,18 +179,27 @@ def analyze_symbol_impact(
 
         bucket = test_callers if is_test else prod_callers
         for ln, kind, snippet in refs:
+            if is_test:
+                total_test += 1
+            else:
+                total_prod += 1
             if len(bucket) < limit:
                 bucket.append({"file": rel, "line": ln, "kind": kind, "text": snippet})
 
-    return {
+    out: dict[str, Any] = {
         "target": "impact",
         "symbol": raw,
         "definitions": defs_text.splitlines() if defs_text else [],
         "production_callers": prod_callers,
         "test_callers": test_callers,
+        "total_production_callers": total_prod,
+        "total_test_callers": total_test,
         "affected_test_files": test_files,
         "files_scanned": len(files),
     }
+    if total_prod > len(prod_callers) or total_test > len(test_callers):
+        out["truncated"] = True
+    return out
 
 
 def find_tests_for_modified_files(root_path: str, modified_paths: list[str]) -> list[str]:

@@ -127,7 +127,7 @@ _LANG_PATTERNS: dict[str, tuple[tuple[str, re.Pattern[str]], ...]] = {
         ("function", re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>")),
     ),
     "go": (
-        ("method", re.compile(r"^func\s+\([^)]+\)\s+([A-Za-z_]\w*)\s*\(")),
+        ("method", re.compile(r"^func\s+\([^)]*?\b\*?([A-Za-z_]\w*)(?:\[[^\]]+\])?\s*\)\s+([A-Za-z_]\w*)\s*\(")),
         ("function", re.compile(r"^func\s+([A-Za-z_]\w*)\s*(?:\[[^\]]+\])?\s*\(")),
         ("struct", re.compile(r"^type\s+([A-Za-z_]\w*)\s+struct\b")),
         ("interface", re.compile(r"^type\s+([A-Za-z_]\w*)\s+interface\b")),
@@ -159,12 +159,17 @@ def extract_symbols_from_text(path: str, text: str) -> list[SymbolEntry]:
         for kind, regex in pats:
             m = regex.match(line)
             if m:
-                name = m.group(1)
+                if lang == "go" and kind == "method" and m.lastindex and m.lastindex >= 2:
+                    recv_type, name = m.group(1), m.group(2)
+                    qname = f"{recv_type}.{name}"
+                else:
+                    name = m.group(1)
+                    qname = name
                 if name in ("if", "for", "while", "switch", "catch", "return"):
                     continue
                 end_line = _brace_end_line(lines, idx)
                 sig = line.strip()[:100]
-                out.append(SymbolEntry(path, name, name, kind, idx + 1, end_line, sig, 0))
+                out.append(SymbolEntry(path, name, qname, kind, idx + 1, end_line, sig, 0))
                 break
     return out
 
@@ -244,13 +249,21 @@ def search_symbols(
         except re.error:
             regex = re.compile(re.escape(raw_pat), re.IGNORECASE)
 
-    can_prefilter = bool(use_filter and regex is not None and "." not in raw_pat)
     bytes_regex: Optional[re.Pattern[bytes]] = None
-    if can_prefilter:
-        try:
-            bytes_regex = re.compile(raw_pat.encode("utf-8"), re.IGNORECASE)
-        except re.error:
-            bytes_regex = re.compile(re.escape(raw_pat).encode("utf-8"), re.IGNORECASE)
+    if use_filter and regex is not None:
+        prefilter_pat: Optional[str] = None
+        if "." not in raw_pat:
+            prefilter_pat = raw_pat
+        else:
+            # For qualified-name queries like `Class.method` or `^Server\.Start$`, prefilter on the leaf identifier.
+            leaf_cand = raw_pat.strip("^$").replace(r"\.", ".").split(".")[-1]
+            if re.fullmatch(r"[A-Za-z_]\w*", leaf_cand):
+                prefilter_pat = re.escape(leaf_cand)
+        if prefilter_pat:
+            try:
+                bytes_regex = re.compile(prefilter_pat.encode("utf-8"), re.IGNORECASE)
+            except re.error:
+                bytes_regex = re.compile(re.escape(prefilter_pat).encode("utf-8"), re.IGNORECASE)
 
     def _read_candidate(fpath: Path) -> Optional[tuple[Path, str]]:
         try:

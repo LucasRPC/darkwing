@@ -72,7 +72,7 @@ def _is_test_path(path_str: str) -> bool:
         or "test" in parts
         or "__tests__" in parts
         or name.startswith("test_")
-        or name.endswith(("_test.py", ".test.ts", ".test.js", ".spec.ts", ".spec.js"))
+        or name.endswith(("_test.py", "_test.go", ".test.ts", ".test.tsx", ".test.js", ".test.jsx", ".spec.ts", ".spec.tsx", ".spec.js", ".spec.jsx"))
     )
 
 
@@ -749,12 +749,42 @@ def collect_workspace_diff(
     target_files: Optional[list[str]] = None,
     max_chars: int = 12000,
 ) -> str:
-    """Collect real ground-truth diff (git diff, else TurnUndoManager diff, else modified code snapshots)."""
+    """Collect real ground-truth diff (git diff + untracked files, else TurnUndoManager diff, else modified code snapshots)."""
     root = Path(cwd).resolve()
     try:
         res = subprocess.run(["git", "diff"], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False)
+        git_chunks: list[str] = []
         if res.returncode == 0 and res.stdout.strip():
-            return res.stdout[:max_chars]
+            git_chunks.append(res.stdout)
+        if res.returncode == 0:
+            untracked = subprocess.run(
+                ["git", "ls-files", "--others", "--exclude-standard"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+            if untracked.returncode == 0:
+                for rel in [ln.strip() for ln in untracked.stdout.splitlines() if ln.strip()][:20]:
+                    p = (root / rel).resolve()
+                    if not p.is_relative_to(root) or not p.is_file():
+                        continue
+                    try:
+                        raw_b = p.read_bytes()
+                    except OSError:
+                        continue
+                    if b"\x00" in raw_b[:4096] or len(raw_b) > 200_000:
+                        continue
+                    after_lines = raw_b.decode("utf-8", errors="replace").splitlines()
+                    ud = list(difflib.unified_diff([], after_lines, fromfile="/dev/null", tofile=f"b/{rel}", lineterm=""))
+                    if ud:
+                        git_chunks.append("\n".join(ud))
+        joined_git = "\n".join(git_chunks).strip()
+        if joined_git:
+            return joined_git[:max_chars]
     except Exception:
         pass
 

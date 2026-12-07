@@ -65,7 +65,10 @@ _LENS_PROMPTS: dict[str, str] = {
 }
 
 _LENS_SCHEMA_INSTRUCTION = (
-    "\n\nReturn ONLY a JSON object with this exact shape (no prose outside JSON):\n"
+    "\n\nScope & anti-drift rules:\n"
+    "- Review ONLY code introduced or broken by this diff. Do NOT flag pre-existing untouched code unless this diff creates a new bug or contract mismatch with it.\n"
+    "- Group repeated instances of the same bug pattern into ONE concise finding instead of emitting duplicate comments.\n"
+    "\nReturn ONLY a JSON object with this exact shape (no prose outside JSON):\n"
     '{"findings": [{"file": "path/to/file.py", "line": 42, "severity": "P1|P2|P3", '
     '"title": "Short crisp title", "body": "Concrete trigger + impact", '
     '"suggestion": "Optional concise code/fix suggestion"}]}\n'
@@ -81,8 +84,8 @@ _VERIFIER_SYSTEM = (
     "produced by specialist lenses. You have ZERO loyalty to the Stage-1 reviewer.\n"
     "For each candidate finding:\n"
     "1. Check the actual diff and numbered source context carefully.\n"
-    "2. REJECT any false positive (already guarded elsewhere, misread line, speculative nit, or suggestion that breaks callers).\n"
-    "3. DEDUPLICATE overlapping findings across lenses (keep the sharpest single finding).\n"
+    "2. REJECT any false positive (already guarded elsewhere, pre-existing untouched code unrelated to the diff, misread line, speculative nit, or suggestion that breaks callers).\n"
+    "3. DEDUPLICATE overlapping findings across lenses and GROUP repeated instances of the same bug pattern into ONE sharp finding.\n"
     "4. Calibrate severity strictly:\n"
     "   - P1: proven bug, security vulnerability, data corruption, or CI failure (blocking).\n"
     "   - P2: proven edge-case defect or genuinely hollow/missing test assertion (non-blocking advisory).\n"
