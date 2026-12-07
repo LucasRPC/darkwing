@@ -6,10 +6,11 @@ This document describes how to run **Darkwing** headlessly inside Linux/Docker b
 
 ```bash
 pip install --no-cache-dir "git+https://github.com/LucasRPC/darkwing.git"
-# or with uv:
-uv tool install --python 3.12 "git+https://github.com/LucasRPC/darkwing.git"
+# or with uv (auto-installs standalone Python 3.12 on minimal C/C++ containers):
+uv venv --python 3.12 "$HOME/.darkwing-venv" && uv pip install --python "$HOME/.darkwing-venv/bin/python" "git+https://github.com/LucasRPC/darkwing.git"
 ```
 
+- **Harbor `BaseInstalledAgent` drop-in:** `darkwing.integrations.harbor_agent:DarkwingHarborAgent` (auto-bootstraps `uv` + Python 3.12 on bare Linux containers, verified `18/18` 100% coverage on Terminal-Bench 2.1).
 - **License:** MIT (`LICENSE`)
 - **Python:** 3.11+
 - **Offline / No Vendor Phone-Home:** `DARKWING_WEB_FETCH` defaults to `0` (disabled). Darkwing makes zero outbound HTTP requests other than the configured `--base-url` inference endpoint.

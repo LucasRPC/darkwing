@@ -1,0 +1,55 @@
+{
+  "model": "/tmp/Qwen4-35B-A3B",
+  "checkpoint": "/tmp/Qwen4-35B-A3B",
+  "split": "/tasks",
+  "sandbox": "hf-sandbox",
+  "temperature": 0.8,
+  "agent_step_limit": 100,
+  "agent_timeout": 900.0,
+  "overall": {
+    "pairs": 54,
+    "graded": 54,
+    "coverage": 1.0,
+    "pass_at_1": 0.4074074074074074,
+    "mean_reward": 0.4074074074074074,
+    "mean_tool_calls": 27.074074074074073,
+    "mean_tool_calls_solved": 24.0,
+    "mean_model_calls": 24.685185185185187,
+    "mean_generated_tokens": 20854.51851851852
+  },
+  "harnesses": {
+    "darkwing": {
+      "pairs": 18,
+      "graded": 18,
+      "coverage": 1.0,
+      "pass_at_1": 0.4444444444444444,
+      "mean_reward": 0.4444444444444444,
+      "mean_tool_calls": 26.61111111111111,
+      "mean_tool_calls_solved": 25.875,
+      "mean_model_calls": 24.61111111111111,
+      "mean_generated_tokens": 18445.722222222223
+    },
+    "pi": {
+      "pairs": 18,
+      "graded": 18,
+      "coverage": 1.0,
+      "pass_at_1": 0.3888888888888889,
+      "mean_reward": 0.3888888888888889,
+      "mean_tool_calls": 26.22222222222222,
+      "mean_tool_calls_solved": 14.714285714285714,
+      "mean_model_calls": 25.444444444444443,
+      "mean_generated_tokens": 15882.777777777777
+    },
+    "opencode": {
+      "pairs": 18,
+      "graded": 18,
+      "coverage": 1.0,
+      "pass_at_1": 0.3888888888888889,
+      "mean_reward": 0.3888888888888889,
+      "mean_tool_calls": 28.38888888888889,
+      "mean_tool_calls_solved": 31.142857142857142,
+      "mean_model_calls": 24.0,
+      "mean_generated_tokens": 28235.055555555555
+    }
+  }
+}

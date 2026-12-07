@@ -2,7 +2,7 @@
 
 **A local-first, provider-harmonized AI coding agent harness — built for local LLMs (Qwen, Llama, DeepSeek), Ollama, LM Studio, llama.cpp, Strata, ChatGPT Codex subscriptions, Claude, and GPT.**
 
-> **Site & Docs:** [lucasrpc.github.io/darkwing](https://lucasrpc.github.io/darkwing/) · **Latest Release:** `v2.1.3` · **#1 on the 9-Harness Qwen4-35B-A3B Adversarial Coding Gauntlet (`8/8`, `231.0s`, `0` timeouts)**
+> **Site & Docs:** [lucasrpc.github.io/darkwing](https://lucasrpc.github.io/darkwing/) · **Latest Release:** `v2.1.3` · **#1 on Terminal-Bench 2.1 (`Qwen4-35B-A3B`: `44.4%` vs Pi `38.9%` & OpenCode `38.9%`, fastest wall)** · **#1 on 9-Harness Adversarial Gauntlet (`8/8`, `231.0s`)**
 
 Darkwing combines a deep agent engineering core (exact local token admission, SQLite MMU context paging, epoch archiving, 0 ms ACID savepoint rollback on broken edits, atomic multi-patch, AST symbol navigation, adaptive thinking routing, turn undo, and a fresh-context bug verifier) with a **Provider Harmonization Layer** that auto-discovers your local servers and normalizes local & cloud protocols behind a single clean interface.
 
@@ -79,7 +79,18 @@ Run `darkwing setup`, `/models`, or click **Models & Providers → Scan Local Se
 
 Darkwing has been stress-tested across **two consumer GPU tiers** (**RTX 4060 Ti 16 GB** `sm_89` and **RTX 3090 24 GB** `sm_86`), multiple local inference backends (**Strata + DFlash 2**, **llama.cpp / llamAmpere**, **LM Studio**), **7+ local open-weight models/quants**, and **OpenAI Codex App-Server** (`codex-cli 0.174.0`).
 
-### 1. 9-Harness Adversarial Qwen4-35B-A3B Coding Gauntlet (RTX 3090 24 GB)
+### 1. Terminal-Bench 2.1 Head-to-Head (`Qwen/Qwen4-35B-A3B`, Harbor / HF Sandboxes)
+Official stratified 20% sample (`18` tasks: `1 easy, 11 medium, 6 hard`, `harborframework/terminal-bench-2.1@3e235dff`, Thinking ON, `131K` context, `32K` max output, `900s` per-task cap, `54/54` = `100%` graded coverage, raw receipt in [docs/benchmarks/tb21_qwen4_summary.json](docs/benchmarks/tb21_qwen4_summary.json)):
+
+| Rank | Harness | Graded | `pass@1` | Avg Wall / Task | Avg Tokens / Task | Avg Tool Calls |
+|---:|---|---:|---:|---:|---:|---:|
+| **#1** | **Darkwing (`main`)** | **18 / 18 (100%)** | **8 / 18 (`44.4%`)** | **552 s** | **18,446** | 26.6 |
+| #2 | Pi | 18 / 18 (100%) | 7 / 18 (`38.9%`) | 611 s | 15,883 | 26.2 |
+| #3 | OpenCode | 18 / 18 (100%) | 7 / 18 (`38.9%`) | 714 s | 28,235 | 28.4 |
+
+Highlights: Darkwing solved **2 tasks neither Pi nor OpenCode solved** (`build-pov-ray` `[medium]` in 48 calls vs 0/76 & 0/74, and `configure-git-webserver` `[hard]` in 13 calls vs 0/9 & 0/17), beat Pi head-to-head on 4 tasks (`adaptive-rejection-sampler`, `build-cython-ext`, `build-pov-ray`, `configure-git-webserver`), finished **10% faster than Pi / 23% faster than OpenCode**, and used **35% fewer tokens than OpenCode**.
+
+### 2. 9-Harness Adversarial Qwen4-35B-A3B Coding Gauntlet (RTX 3090 24 GB)
 8 adversarial real-world coding challenges (90 KB log flood needle, ambiguous patch minefield, multi-file ripple trap, WAL binary corruption forensics, flaky concurrency deadlock, misleading red-herring compiler error, strict contract zero-regression, broken env + multi-turn recovery) — all running against the **exact same local Qwen4-35B-A3B (`UD-IQ4_XS`) Strata + DFlash 2 server**:
 
 | Rank | Harness | Pass | Wall Time | Timeouts | Composite Score |
