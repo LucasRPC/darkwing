@@ -12,6 +12,7 @@ from typing import Optional
 
 from darkwing.config import env_flag
 from darkwing.core.epoch_archive import EpochArchiveStore
+from darkwing.tools.file_safety import redact_secrets
 
 DEFAULT_DISTILL_MIN_CHARS = 3_500
 DEFAULT_CLEAN_OUTPUT_MAX_CHARS = 24_000
@@ -98,7 +99,10 @@ def distill_terminal_output(
     ``min_chars`` (3.5 KB) use two-pass priority error distillation.
     """
     if not distill_enabled() or not raw_output:
-        return raw_output, None
+        clean_raw, _ = redact_secrets(raw_output) if raw_output else (raw_output, 0)
+        return clean_raw, None
+
+    raw_output, _ = redact_secrets(raw_output)
 
     effective_clean_cap = (
         int(clean_max_chars)

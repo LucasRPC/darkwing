@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from darkwing.config import env_flag
-from darkwing.tools.file_safety import get_read_block_error, resolve_safe_path
+from darkwing.tools.file_safety import get_read_block_error, redact_secrets, resolve_safe_path
 from darkwing.tools.patch_publication import publish_patch
 from darkwing.tools.post_edit_diagnostics import collect_diagnostics, compute_post_edit_delta, diagnostics_enabled
 from darkwing.tools.turn_undo import TurnUndoManager
@@ -127,6 +127,7 @@ def read_file_tool(
     except OSError as exc:
         return json.dumps({"error": f"Could not read {path}: {exc}"})
 
+    raw, redacted_count = redact_secrets(raw, path=resolved)
     lines = raw.splitlines()
     total = len(lines)
     start_idx = max(0, int(offset or 1) - 1)
@@ -157,6 +158,8 @@ def read_file_tool(
         "truncated": truncated or end_idx < total,
         "content": "\n".join(out_lines),
     }
+    if redacted_count:
+        result["secrets_redacted"] = redacted_count
     if partial_line is not None:
         result["partial_line"] = partial_line
         result["hint"] = "Only the prefix of this line is shown. Use dw.read(path, start=line, end=line) in Code Mode to slice its full text."

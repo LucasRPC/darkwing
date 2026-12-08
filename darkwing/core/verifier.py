@@ -233,6 +233,29 @@ _TEST_FAIL_OUT_RE = re.compile(
 )
 
 
+_PYTEST_FAIL_CNT_RE = re.compile(r"\b(\d+)\s+failed\b", re.IGNORECASE)
+_PYTEST_ERR_CNT_RE = re.compile(r"\b(\d+)\s+errors?\b", re.IGNORECASE)
+_UNITTEST_FAIL_CNT_RE = re.compile(r"FAILED\s*\((?:failures=(\d+))?(?:,\s*)?(?:errors=(\d+))?\)", re.IGNORECASE)
+_GO_FAIL_LINE_RE = re.compile(r"^---\s*FAIL:\s", re.MULTILINE)
+
+
+def extract_failed_test_count(output: str) -> int:
+    """Deterministically parse total failing/errored test count from test runner output (0 if unknown/clean)."""
+    if not output:
+        return 0
+    # Scan last 30 lines first (summary footer is authoritative)
+    tail = "\n".join(output.splitlines()[-30:])
+    m_uni = _UNITTEST_FAIL_CNT_RE.search(tail)
+    if m_uni and (m_uni.group(1) or m_uni.group(2)):
+        return int(m_uni.group(1) or 0) + int(m_uni.group(2) or 0)
+    fails = [int(x) for x in _PYTEST_FAIL_CNT_RE.findall(tail)]
+    errs = [int(x) for x in _PYTEST_ERR_CNT_RE.findall(tail)]
+    if fails or errs:
+        return (fails[-1] if fails else 0) + (errs[-1] if errs else 0)
+    go_fails = len(_GO_FAIL_LINE_RE.findall(output))
+    return go_fails
+
+
 def output_shows_test_failure(output: str) -> bool:
     """True if captured command output explicitly reports failing tests/errors despite rc=0."""
     if not output:
@@ -517,6 +540,7 @@ class TurnEvidenceTracker:
     _scratch_rewrite_counts: dict[str, int] = field(default_factory=dict)
     _sdk_probe_streak: int = 0
     _code_mode_err_streak: int = 0
+    _test_fail_history: list[int] = field(default_factory=list)
     gate_fired: bool = False
 
     def __post_init__(self) -> None:
@@ -763,6 +787,7 @@ class TurnEvidenceTracker:
 
         elif tool_name == "terminal":
             cmd = str(args.get("command") or "").strip()
+            stall_note: Optional[str] = None
             if "exit_code" in data:
                 rc = int(data["exit_code"])
                 raw_out = str(data.get("output") or data.get("tail") or "")
@@ -770,6 +795,27 @@ class TurnEvidenceTracker:
                 failed_in_out = rc == 0 and (data.get("reported_test_failure") or output_shows_test_failure(raw_out))
                 eff_rc = 1 if failed_in_out else rc
                 self._record_command(cmd, eff_rc, out_tail)
+                if _TEST_SUITE_CMD_RE.search(cmd):
+                    if eff_rc == 0:
+                        self._test_fail_history.clear()
+                    else:
+                        fc = extract_failed_test_count(raw_out)
+                        if fc > 0:
+                            self._test_fail_history.append(fc)
+                            if (
+                                len(self._test_fail_history) >= 3
+                                and self._test_fail_history[-1] >= self._test_fail_history[-2] >= self._test_fail_history[-3]
+                            ):
+                                hist_s = " -> ".join(str(x) for x in self._test_fail_history[-3:])
+                                # Keep only latest count so it doesn't spam every turn unless stalled again
+                                self._test_fail_history = [self._test_fail_history[-1]]
+                                stall_note = (
+                                    f"[loop_guard: test-convergence stall ({hist_s} failing tests across 3 consecutive runs) — "
+                                    "STOP micro-tweaking the same approach! Step back, re-read the exact failing assertion & root contract, "
+                                    "and switch to a genuinely different design/fix.]"
+                                )
+            if stall_note:
+                return stall_note
             if _SYS_HEADER_PROBE_RE.search(cmd):
                 self._sdk_probe_streak += 1
                 if self._sdk_probe_streak >= 5:

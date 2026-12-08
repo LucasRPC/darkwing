@@ -4,11 +4,63 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 from typing import Optional
+
+from darkwing.config import env_flag
 
 _BLOCKED_BASENAMES = frozenset({
     "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
 })
+
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "PRIVATE_KEY",
+        re.compile(
+            r"-----BEGIN (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----[\s\S]+?-----END (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----"
+        ),
+    ),
+    ("OPENAI_KEY", re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{24,}\b")),
+    ("GH_TOKEN", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{30,}\b")),
+    ("HF_TOKEN", re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")),
+    ("AWS_KEY", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("SLACK_TOKEN", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b")),
+)
+_ENV_SECRET_LINE_RE = re.compile(
+    r"^(\s*(?:export\s+)?[A-Z0-9_]*(?:TOKEN|SECRET|API_KEY|ACCESS_KEY|PRIVATE_KEY|PASSWORD|PASSWD|AUTH_KEY|CREDENTIAL|DATABASE_URL|DSN)[A-Z0-9_]*\s*=\s*)(.+?)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def is_sensitive_env_file(path: str | Path) -> bool:
+    """True for live .env secret files (excludes .env.example / .env.sample / .env.template)."""
+    name = os.path.basename(str(path)).lower()
+    if name in (".env.example", ".env.sample", ".env.template", ".env.dist"):
+        return False
+    return name == ".env" or name.startswith(".env.")
+
+
+def redact_secrets(text: str, *, path: str | Path | None = None) -> tuple[str, int]:
+    """Deterministically scrub high-confidence API keys / private keys (and .env secret values) before LLM context."""
+    if not text or not env_flag("DARKWING_REDACT_SECRETS", default=True):
+        return text, 0
+    out = text
+    total = 0
+    for kind, rx in _SECRET_PATTERNS:
+        out, n = rx.subn(f"[REDACTED:{kind}]", out)
+        total += n
+    if path is not None and is_sensitive_env_file(path):
+        def _mask_env(m: re.Match[str]) -> str:
+            val = m.group(2).strip().strip("\"'")
+            if not val or val.startswith("[REDACTED:") or val.lower() in ("changeme", "your_key_here", "example", "todo"):
+                return m.group(0)
+            return f"{m.group(1)}[REDACTED:ENV_SECRET]"
+
+        new_out, n_env = _ENV_SECRET_LINE_RE.subn(_mask_env, out)
+        if new_out != out:
+            out = new_out
+            total += n_env
+    return out, total
 
 
 def is_nt_namespace_path(raw: str) -> bool:

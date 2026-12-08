@@ -1067,6 +1067,8 @@ class DarkwingAgent:
         *,
         image_paths: Optional[list[str | Path]] = None,
         max_iterations: Optional[int] = None,
+        trajectory_out: Optional[str | Path] = None,
+        wall_budget_s: Optional[float] = None,
     ) -> dict[str, Any]:
         """Run one user turn to completion (including multi-step tool loops & reactive wakeups)."""
         t0 = time.monotonic()
@@ -1148,8 +1150,60 @@ class DarkwingAgent:
         no_write_streak = 0
         next_explore_nudge_at = explore_nudge_step
         landing_gear_fired = False
+        try:
+            eff_wall_budget_s = (
+                float(wall_budget_s)
+                if wall_budget_s is not None
+                else float(os.environ.get("DARKWING_WALL_BUDGET_S", "0") or 0)
+            )
+        except (TypeError, ValueError):
+            eff_wall_budget_s = 0.0
+        traj_checkpoint_path = Path(trajectory_out).expanduser() if trajectory_out else None
         wait_credits = 0
         max_wait_credits = max(20, limit_iters // 2) if limit_iters > 0 else 0
+
+        def _flush_trajectory_checkpoint() -> None:
+            if traj_checkpoint_path is None:
+                return
+            try:
+                traj_checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_tp = traj_checkpoint_path.with_name(traj_checkpoint_path.name + ".tmp")
+                tools_used_now = stats.get("tools_used") or []
+                tmp_tp.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": "darkwing-trajectory-v1",
+                            "session_id": turn_session_id,
+                            "model": self.settings.model,
+                            "provider": self.settings.provider,
+                            "thinking_effort": self.settings.thinking_effort,
+                            "temperature": self.settings.temperature,
+                            "context_length": self.settings.context_length,
+                            "max_output_tokens": self.settings.max_output_tokens,
+                            "supports_vision": self.settings.supports_vision,
+                            "finish_reason": "in_progress",
+                            "elapsed_s": round(time.monotonic() - t0, 2),
+                            "api_calls": stats.get("api_calls"),
+                            "tool_call_count": len(tools_used_now),
+                            "prompt_tokens": stats.get("prompt_tokens"),
+                            "completion_tokens": stats.get("completion_tokens"),
+                            "cached_tokens": stats.get("cached_tokens"),
+                            "wait_iterations_refunded": stats.get("wait_iterations_refunded", 0),
+                            "landing_gear_triggered": bool(stats.get("landing_gear_triggered")),
+                            "tools_used": tools_used_now,
+                            "effort_route": stats.get("effort_route"),
+                            "error": None,
+                            "final_response": None,
+                            "messages": turn_msgs,
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                os.replace(tmp_tp, traj_checkpoint_path)
+            except OSError:
+                pass
         turn_pinned_effort: Optional[str] = None
         effort_sink: list[str] = stats["effort_route"]
         next_recovery_effort: Optional[str] = None
@@ -1713,21 +1767,26 @@ class DarkwingAgent:
                             stats["exploration_nudges"] += 1
                             content_out = content_out + _format_exploration_nudge(no_write_streak)
                             next_explore_nudge_at = no_write_streak + explore_nudge_step
-                        if (
-                            limit_iters >= 20
-                            and not landing_gear_fired
-                            and iteration >= int(limit_iters * 0.75)
-                        ):
-                            missing_delivs = missing_prompt_deliverables(tracker)
-                            if missing_delivs:
-                                landing_gear_fired = True
-                                stats["landing_gear_triggered"] = True
-                                content_out = (
-                                    content_out
-                                    + f"\n[budget_checkpoint: {iteration}/{limit_iters} work iterations used and required deliverable(s) "
-                                    f"are still missing on disk: {', '.join(missing_delivs)}. "
-                                    "Stop exploratory micro-refinements now — materialize your best working deliverable to disk and verify it end-to-end.]"
-                                )
+                        if not landing_gear_fired:
+                            elapsed_now = time.monotonic() - t0
+                            iter_hit = limit_iters >= 20 and iteration >= int(limit_iters * 0.75)
+                            wall_hit = eff_wall_budget_s >= 60.0 and elapsed_now >= (eff_wall_budget_s * 0.75)
+                            if iter_hit or wall_hit:
+                                missing_delivs = missing_prompt_deliverables(tracker)
+                                if missing_delivs:
+                                    landing_gear_fired = True
+                                    stats["landing_gear_triggered"] = True
+                                    budget_desc = (
+                                        f"{int(elapsed_now)}s/{int(eff_wall_budget_s)}s wall-clock budget"
+                                        if wall_hit
+                                        else f"{iteration}/{limit_iters} work iterations"
+                                    )
+                                    content_out = (
+                                        content_out
+                                        + f"\n[budget_checkpoint: {budget_desc} used and required deliverable(s) "
+                                        f"are still missing on disk: {', '.join(missing_delivs)}. "
+                                        "Stop exploratory micro-refinements now — materialize your best working deliverable to disk and verify it end-to-end.]"
+                                    )
                         hud = format_live_hud_footer(
                             prompt_tokens=last_prompt_tokens,
                             context_length=int(self.settings.context_length or 131072),
@@ -1760,6 +1819,7 @@ class DarkwingAgent:
                             pending_vision_shots.append((str(vrec.get("label") or Path(vpath).name), vpath))
                             pending_vision_sources.add("view_image")
                 if cancelled_mid_batch:
+                    _flush_trajectory_checkpoint()
                     break
                 # Wait-Without-Spinning: pure process_manage wait/status heartbeats do not burn work iterations (bounded by max_wait_credits).
                 if (
@@ -1782,6 +1842,7 @@ class DarkwingAgent:
                     iteration = max(0, iteration - 1)
                     wait_credits += 1
                     stats["wait_iterations_refunded"] = wait_credits
+                _flush_trajectory_checkpoint()
                 if consecutive_loop_guards >= 4:
                     final_response = (
                         "Stopped automatically because the model repeated stuck tool calls 4 times in a row "

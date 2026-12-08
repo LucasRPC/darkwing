@@ -1378,8 +1378,11 @@ def _run_cli_session(
                 prompt, _ = expand_at_mentions(prompt, agent.cwd)
             if args.sharpen:
                 prompt = sharpen_prompt(prompt, cwd=agent.cwd, force=True)
-            res = agent.run(prompt, image_paths=args.image or None)
             traj_out = getattr(args, "trajectory_out", None)
+            run_kw: dict[str, Any] = {"image_paths": args.image or None}
+            if traj_out:
+                run_kw["trajectory_out"] = traj_out
+            res = agent.run(prompt, **run_kw)
             if traj_out:
                 import json as _json
                 tp = Path(traj_out).expanduser()
@@ -1413,6 +1416,8 @@ def _run_cli_session(
                             "prompt_tokens": res.get("prompt_tokens"),
                             "completion_tokens": res.get("completion_tokens"),
                             "cached_tokens": res.get("cached_tokens"),
+                            "wait_iterations_refunded": res.get("wait_iterations_refunded", 0),
+                            "landing_gear_triggered": bool(res.get("landing_gear_triggered")),
                             "tools_used": tools_used,
                             "effort_route": res.get("effort_route"),
                             "error": res.get("error"),
