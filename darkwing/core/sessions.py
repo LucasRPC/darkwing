@@ -16,6 +16,7 @@ import psutil
 
 from darkwing.config import get_darkwing_home
 from darkwing.core.epoch_archive import EpochArchiveStore
+from darkwing.tools.file_safety import redact_secrets
 
 
 class SessionConflictError(RuntimeError):
@@ -29,6 +30,86 @@ class SessionConflictError(RuntimeError):
             f"Session {session_id} changed concurrently (expected revision {expected_revision}, stored revision {actual_revision}); "
             "refused to overwrite newer transcript."
         )
+
+
+def _extract_text_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+        return "\n".join(p for p in parts if p)
+    return ""
+
+
+def extract_session_digest(
+    messages: list[dict[str, Any]],
+    *,
+    title: str = "",
+    cwd: str = "",
+    max_chars: int = 1200,
+) -> tuple[str, str]:
+    """Deterministically distill a session transcript into a compact, secret-redacted retrieval digest (<1ms, 0 LLM calls)."""
+    goals: list[str] = []
+    outcomes: list[str] = []
+    edited_files: list[str] = []
+    seen_files: set[str] = set()
+
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        txt = _extract_text_content(m.get("content")).strip()
+        if role == "user" and txt:
+            # Skip internal system nudges, background notifications, and ambient repo maps
+            if txt.startswith(("[system_nudge:", "[Background job", "[Pre-Finish", "[Fresh-Context", "[Host Provenance")):
+                continue
+            clean = txt.split("<workspace_files", 1)[0].split("[Execution Protocol", 1)[0].strip()
+            if clean.startswith("[Compacted session context]"):
+                clean = clean[len("[Compacted session context]"):].strip()
+            first_chunk = " ".join(clean.splitlines()[:4]).strip()[:260]
+            if first_chunk and first_chunk not in goals:
+                goals.append(first_chunk)
+        elif role == "assistant":
+            for tc in (m.get("tool_calls") or []):
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                if not isinstance(fn, dict):
+                    continue
+                tname = str(fn.get("name") or "")
+                if tname in ("write_file", "patch"):
+                    raw_args = fn.get("arguments")
+                    try:
+                        args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                    except Exception:
+                        args = {}
+                    if isinstance(args, dict):
+                        fp = str(args.get("path") or args.get("file_path") or "").strip()
+                        if fp and fp not in seen_files:
+                            seen_files.add(fp)
+                            edited_files.append(fp)
+            if txt and not m.get("tool_calls"):
+                concise = " ".join(txt.splitlines()[:6]).strip()[:360]
+                if concise and concise not in outcomes:
+                    outcomes.append(concise)
+
+    parts: list[str] = []
+    if title.strip():
+        parts.append(f"Title: {title.strip()[:140]}")
+    if goals:
+        parts.append("Goals: " + " | ".join(goals[:3]))
+    if edited_files:
+        parts.append("Files: " + ", ".join(edited_files[:12]))
+    if outcomes:
+        # Prioritize most recent conclusions/decisions
+        parts.append("Outcomes: " + " | ".join(outcomes[-2:]))
+    if not parts:
+        return "", ""
+
+    summary = "\n".join(parts)
+    summary, _ = redact_secrets(summary)
+    if len(summary) > max_chars:
+        summary = summary[: max_chars - 3].rstrip() + "..."
+    files_str = ", ".join(edited_files[:20])
+    return summary, files_str
 
 
 def _is_compacted_transcript(msgs: list[dict[str, Any]]) -> bool:
@@ -126,6 +207,16 @@ class SessionStore:
                     FOREIGN KEY(session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
                 );
                 CREATE INDEX IF NOT EXISTS idx_call_traces_sid_seq ON call_trace_snapshots(session_id, call_seq);
+                CREATE TABLE IF NOT EXISTS session_digests (
+                    session_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    cwd TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL DEFAULT '',
+                    edited_files TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL,
+                    FOREIGN KEY(session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_session_digests_updated ON session_digests(updated_at DESC);
                 """
             )
             cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
@@ -409,6 +500,25 @@ class SessionStore:
                 [(session_id, i, json.dumps(m, ensure_ascii=False))
                  for i, m in enumerate(to_save[append_from:], start=append_from)],
             )
+            digest_summary, digest_files = extract_session_digest(
+                to_save,
+                title=resolved_title[:160],
+                cwd=cwd,
+            )
+            if digest_summary:
+                conn.execute(
+                    """
+                    INSERT INTO session_digests (session_id, title, cwd, summary, edited_files, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(session_id) DO UPDATE SET
+                        title = excluded.title,
+                        cwd = COALESCE(NULLIF(excluded.cwd, ''), session_digests.cwd),
+                        summary = excluded.summary,
+                        edited_files = excluded.edited_files,
+                        updated_at = excluded.updated_at
+                    """,
+                    (session_id, resolved_title[:160], cwd, digest_summary, digest_files, now),
+                )
             conn.execute("COMMIT")
             return to_save, new_rev
         except Exception:
@@ -448,6 +558,66 @@ class SessionStore:
             rows = conn.execute(
                 "SELECT session_id, title, model, cwd, revision, created_at, updated_at FROM sessions ORDER BY updated_at DESC LIMIT ?",
                 (max(1, min(int(limit), 100)),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_session_digests(self, *, limit: int = 2000, backfill_legacy: bool = True) -> list[dict[str, Any]]:
+        """Return deterministic session digests for cross-session FTS5 retrieval (lazily backfilling legacy rows)."""
+        cap = max(1, min(int(limit), 5000))
+        with closing(self._connect()) as conn:
+            if backfill_legacy:
+                missing = conn.execute(
+                    """
+                    SELECT s.session_id, s.title, s.cwd, s.updated_at
+                    FROM sessions s
+                    LEFT JOIN session_digests d ON d.session_id = s.session_id
+                    WHERE d.session_id IS NULL
+                    ORDER BY s.updated_at DESC
+                    LIMIT 100
+                    """
+                ).fetchall()
+                if missing:
+                    inserts: list[tuple[str, str, str, str, str, float]] = []
+                    for srow in missing:
+                        sid = str(srow["session_id"])
+                        mrows = conn.execute(
+                            "SELECT payload FROM messages WHERE session_id = ? ORDER BY seq ASC",
+                            (sid,),
+                        ).fetchall()
+                        msgs: list[dict[str, Any]] = []
+                        for mr in mrows:
+                            try:
+                                val = json.loads(mr["payload"])
+                                if isinstance(val, dict):
+                                    msgs.append(val)
+                            except Exception:
+                                continue
+                        if not msgs:
+                            continue
+                        summ, files = extract_session_digest(msgs, title=str(srow["title"] or ""), cwd=str(srow["cwd"] or ""))
+                        if summ:
+                            inserts.append((
+                                sid,
+                                str(srow["title"] or "")[:160],
+                                str(srow["cwd"] or ""),
+                                summ,
+                                files,
+                                float(srow["updated_at"] or time.time()),
+                            ))
+                    if inserts:
+                        with conn:
+                            conn.executemany(
+                                """
+                                INSERT OR IGNORE INTO session_digests
+                                    (session_id, title, cwd, summary, edited_files, updated_at)
+                                VALUES (?, ?, ?, ?, ?, ?)
+                                """,
+                                inserts,
+                            )
+            rows = conn.execute(
+                "SELECT session_id, title, cwd, summary, edited_files, updated_at "
+                "FROM session_digests ORDER BY updated_at DESC LIMIT ?",
+                (cap,),
             ).fetchall()
         return [dict(r) for r in rows]
 

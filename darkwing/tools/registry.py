@@ -153,10 +153,10 @@ ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     ),
     "memory": _tool_def(
         "memory",
-        "Read, search (BM25 across active + archived), or update persistent cross-session MEMORY.md / USER.md notes.",
+        "Read, search (BM25 across MEMORY.md, archives, and past session summaries), or update persistent cross-session notes.",
         {
             "action": {"type": "string", "enum": ["read", "search", "add", "replace", "remove"]},
-            "target": {"type": "string", "enum": ["memory", "user", "all"], "description": "Default 'memory'."},
+            "target": {"type": "string", "enum": ["memory", "user", "sessions", "all"], "description": "Default 'all' for search, 'memory' for writes."},
             "content": {"type": "string", "description": "Note text for add/replace, or query string for search."},
             "old_text": {"type": "string", "description": "Unique substring for replace/remove."},
         },
@@ -635,12 +635,15 @@ class ToolRegistry:
                 timeout=args.get("timeout"),
             )
         if name == "memory":
+            act = str(args.get("action") or "read").strip().lower()
+            default_tgt = "all" if act == "search" else "memory"
             return memory_tool(
                 self.memory_store,
-                action=str(args.get("action") or "read"),
-                target=str(args.get("target") or "memory"),
+                action=act,
+                target=str(args.get("target") or default_tgt),
                 content=str(args.get("content") or ""),
                 old_text=str(args.get("old_text") or ""),
+                cwd=self.cwd,
             )
         if name == "read_archive":
             sl = args.get("start_line")
