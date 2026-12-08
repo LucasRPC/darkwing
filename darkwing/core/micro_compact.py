@@ -165,6 +165,7 @@ def build_working_state_brief(messages: Sequence[dict[str, Any]], *, max_chars: 
     user_goals: list[str] = []
     edited_files: list[str] = []
     term_runs: list[str] = []
+    failed_attempts: list[str] = []
     digests: list[str] = []
     memory_notes: list[str] = []
 
@@ -174,7 +175,15 @@ def build_working_state_brief(messages: Sequence[dict[str, Any]], *, max_chars: 
         role = msg.get("role")
         if role == "user":
             txt = _extract_text(msg.get("content")).strip()
-            if txt and not txt.startswith("[Compacted session context]"):
+            if txt.startswith("[Fresh-Context Bug Audit — FAIL") or txt.startswith("[Pre-Finish Verification Gate]"):
+                first_issue = next(
+                    (ln.strip()[:140] for ln in txt.splitlines()[1:] if ln.strip().startswith("-")),
+                    txt[:140].replace("\n", " "),
+                )
+                entry = f"gate/audit rejected: {first_issue}"
+                if entry not in failed_attempts:
+                    failed_attempts.append(entry)
+            elif txt and not txt.startswith("[Compacted session context]"):
                 user_goals.append(txt[:220].replace("\n", " "))
         elif role == "tool":
             tid = str(msg.get("tool_call_id") or "")
@@ -210,6 +219,28 @@ def build_working_state_brief(messages: Sequence[dict[str, Any]], *, max_chars: 
                 rc = rc_m.group(1) if rc_m else "?"
                 if cmd:
                     term_runs.append(f"`{cmd}` -> exit={rc}")
+                    if rc not in ("0", "?"):
+                        err_snip = ""
+                        try:
+                            td = json.loads(txt) if txt.strip().startswith("{") else {}
+                            raw_o = str(td.get("error") or td.get("output") or "").strip()
+                            err_line = next((ln.strip() for ln in raw_o.splitlines() if ln.strip()), "")
+                            if err_line:
+                                err_snip = f" ({err_line[:90]})"
+                        except Exception:
+                            pass
+                        f_entry = f"`{cmd[:60]}` exit={rc}{err_snip}"
+                        if f_entry not in failed_attempts:
+                            failed_attempts.append(f_entry)
+            elif tname in ("patch", "write_file") and '"error"' in txt:
+                try:
+                    pd = json.loads(txt) if txt.strip().startswith("{") else {}
+                    if pd.get("error"):
+                        f_entry = f"{tname}({args.get('path', '?')}): {str(pd['error'])[:90]}"
+                        if f_entry not in failed_attempts:
+                            failed_attempts.append(f_entry)
+                except Exception:
+                    pass
             elif tname == "memory" and str(args.get("action") or "") in ("add", "replace"):
                 note = str(args.get("content") or "").strip()[:120]
                 if note and note not in memory_notes:
@@ -222,6 +253,8 @@ def build_working_state_brief(messages: Sequence[dict[str, Any]], *, max_chars: 
         lines.append("- Edited files: " + ", ".join(edited_files[-12:]))
     if term_runs:
         lines.append("- Recent commands: " + "; ".join(term_runs[-5:]))
+    if failed_attempts:
+        lines.append("- Failed / rejected (do not repeat): " + "; ".join(failed_attempts[-6:]))
     if digests:
         lines.append("- Archived outputs (exact bytes via read_archive): " + ", ".join(digests[-8:]))
     if memory_notes:

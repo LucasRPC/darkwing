@@ -181,3 +181,74 @@ def test_landing_gear_checkpoint_and_wait_iteration_refund(tmp_path: Path) -> No
         assert res.get("final_response") == "Wrote answer.txt."
     finally:
         agent.close()
+
+
+def test_working_state_brief_preserves_failed_and_rejected_approaches() -> None:
+    from darkwing.core.micro_compact import build_working_state_brief
+
+    msgs = [
+        {"role": "user", "content": "Build CompCert cleanly."},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "t1", "type": "function", "function": {"name": "terminal", "arguments": json.dumps({"command": "./configure bad-arch"})}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "t1", "name": "terminal", "content": json.dumps({"exit_code": 2, "output": "Unsupported architecture bad-arch"})},
+        {"role": "user", "content": "[Fresh-Context Bug Audit — FAIL (strike 1/3)]\n- [BUG] Missing CPU_ONLY:BOOL=ON in CMakeCache.txt"},
+    ]
+    brief = build_working_state_brief(msgs)
+    assert "Failed / rejected (do not repeat):" in brief
+    assert "./configure bad-arch" in brief
+    assert "CPU_ONLY:BOOL=ON" in brief
+
+
+def test_trace_audit_dedupe_and_summary(tmp_path: Path) -> None:
+    import sys as _sys
+
+    _sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from benchmarks.trace_audit import classify_trial, dedupe_messages, summarize_suite
+
+    d = dedupe_messages([
+        {"role": "user", "content": "same"},
+        {"role": "user", "content": "same"},
+        {"role": "assistant", "content": "ok"},
+    ])
+    assert d["total_messages"] == 3
+    assert d["unique_messages"] == 2
+    assert d["compression_ratio"] > 1.0
+
+    tdir = tmp_path / "trial1"
+    (tdir / "agent").mkdir(parents=True)
+    (tdir / "verifier").mkdir(parents=True)
+    (tdir / "agent" / "darkwing-trajectory.json").write_text(
+        json.dumps({
+            "api_calls": 10,
+            "completion_tokens": 5000,
+            "prompt_tokens": 10000,
+            "cached_tokens": 8000,
+            "finish_reason": "max_iterations",
+            "messages": [
+                {"role": "assistant", "tool_calls": [{"function": {"name": "terminal", "arguments": '{"command": "sleep 30"}'}}]},
+                {"role": "assistant", "tool_calls": [{"function": {"name": "tool_call", "arguments": '{"name": "process_manage"}'}}]},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    (tdir / "verifier" / "test-stdout.txt").write_text(
+        "FAILED test_x - AssertionError: File /app/solution.txt does not exist\n1 failed, 3 passed in 0.2s\n",
+        encoding="utf-8",
+    )
+    row = classify_trial(tdir, task_name="demo", reward=0.0, exc="NonZeroAgentExitCodeError", wall_s=120.0)
+    assert "polling_tax" in row["tags"]
+    assert "iter_cap_hit" in row["tags"]
+    assert "missing_deliverable" in row["tags"]
+    assert "single_assertion_near_miss(3/4)" in row["tags"]
+    assert row["kv_hit_pct"] == 80.0
+
+    summ = summarize_suite([row, {**row, "task_name": "demo_pass", "passed": True, "reward": 1.0, "wall_s": 60.0}])
+    assert summ["passed"] == 1 and summ["total"] == 2
+    assert summ["amortized_wall_per_pass_s"] == 180.0
+    assert summ["avg_pass_wall_s"] == 60.0
+
