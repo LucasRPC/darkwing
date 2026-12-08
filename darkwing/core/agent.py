@@ -899,6 +899,16 @@ class DarkwingAgent:
                 api_kwargs["presence_penalty"] = 1.5
         if self.settings.temperature is not None:
             api_kwargs["temperature"] = float(self.settings.temperature)
+        raw_min_p = (os.environ.get("DARKWING_MIN_P") or "").strip()
+        if raw_min_p:
+            try:
+                mp = float(raw_min_p)
+                if 0.0 <= mp <= 1.0:
+                    eb = dict(api_kwargs.get("extra_body") or {})
+                    eb["min_p"] = mp
+                    api_kwargs["extra_body"] = eb
+            except ValueError:
+                pass
 
         # Strictly opt-in hybrid Luna route check (enforces inherited/turn local-only unconditionally!)
         if self._force_local_only or force_local_only:

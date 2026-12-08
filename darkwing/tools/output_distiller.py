@@ -73,10 +73,12 @@ def _page_clean_output(
     )
     head_str = "\n".join(head_lines) if head_lines else raw_output[:head_budget]
     tail_str = "\n".join(tail_lines) if tail_lines else raw_output[-tail_budget:]
+    omitted_chars = max(0, len(raw_output) - len(head_str) - len(tail_str))
+    omitted_tok = (omitted_chars + 3) // 4
     return (
         f"{head_str}\n"
-        f"[... Paged clean terminal output: {len(raw_output):,} chars -> lines {cut_start}-{cut_end} of {total_lines} omitted"
-        f" | exit_code={exit_code}{recall} ...]\n"
+        f"[... Paged clean terminal output: {len(raw_output):,} chars -> lines {cut_start}-{cut_end} of {total_lines} "
+        f"(~{omitted_tok:,} tokens) omitted | exit_code={exit_code}{recall} ...]\n"
         f"{tail_str}"
     )
 

@@ -65,12 +65,14 @@ class DarkwingSDK:
         undo_mgr: Optional[TurnUndoManager],
         emit_buf: list[str],
         ns_getter: Callable[[], dict[str, Any]],
+        store_dict: Optional[dict[str, Any]] = None,
     ) -> None:
         self._cwd = str(Path(cwd).resolve())
         self._terminal_mgr = terminal_mgr
         self._undo_mgr = undo_mgr
         self._emit_buf = emit_buf
         self._ns_getter = ns_getter
+        self._store = store_dict if store_dict is not None else {}
         self._files_modified: list[str] = []
         self._files_read: list[str] = []
         self._write_receipts: list[dict[str, Any]] = []
@@ -127,6 +129,22 @@ class DarkwingSDK:
         """Emit concise text directly into the tool result (survives later exceptions as partial output)."""
         line = sep.join(str(a) for a in args)
         self._emit_buf.append(line + "\n")
+
+    def store(self, key: str, value: Any) -> str:
+        """Stash a structured value in persistent session RAM across code_mode turns without printing it."""
+        k = str(key or "").strip()
+        if not k:
+            raise ValueError("store key must be non-empty")
+        self._store[k] = value
+        return k
+
+    def load(self, key: str, default: Any = None) -> Any:
+        """Retrieve a value previously saved with dw.store(key, value)."""
+        return self._store.get(str(key or "").strip(), default)
+
+    def store_keys(self) -> list[str]:
+        """List keys currently saved in dw.store()."""
+        return sorted(self._store.keys())
 
     def read(self, path: str, start: int = 1, end: Optional[int] = None) -> str:
         """Read a UTF-8 text file cleanly (raw text, no line-number prefixes or silent truncation)."""
@@ -369,9 +387,11 @@ class CodeModeKernel:
         self.undo_mgr = undo_mgr
         self.archive_store = archive_store
         self._ns: _TrackedNamespace = _TrackedNamespace()
+        self._store: dict[str, Any] = {}
         self._reset_ns()
 
     def _reset_ns(self) -> None:
+        self._store.clear()
         self._ns = _TrackedNamespace(
             {
                 "__builtins__": __builtins__,
@@ -394,6 +414,22 @@ class CodeModeKernel:
         if reset:
             self._reset_ns()
         src = (code or "").strip()
+        # Optional first-line budget pragma: `# @exec: {"max_output_tokens": 1000}` or `// @exec: {...}`
+        if src:
+            first_ln = src.splitlines()[0].strip()
+            m_pragma = re.match(r"^(?:#|//)\s*@exec:\s*(\{.*\})\s*$", first_ln)
+            if m_pragma:
+                try:
+                    p_obj = json.loads(m_pragma.group(1))
+                    if isinstance(p_obj, dict):
+                        if isinstance(p_obj.get("max_output_chars"), int) and p_obj["max_output_chars"] >= 200:
+                            max_output_chars = min(max_output_chars, int(p_obj["max_output_chars"]))
+                        elif isinstance(p_obj.get("max_output_tokens"), int) and p_obj["max_output_tokens"] >= 50:
+                            max_output_chars = min(max_output_chars, int(p_obj["max_output_tokens"]) * 4)
+                except Exception:
+                    pass
+                if first_ln.startswith("//"):
+                    src = "\n".join(src.splitlines()[1:]).strip()
         emit_buf: list[str] = []
         sdk = DarkwingSDK(
             cwd=self.cwd,
@@ -401,6 +437,7 @@ class CodeModeKernel:
             undo_mgr=self.undo_mgr,
             emit_buf=emit_buf,
             ns_getter=lambda: self._ns,
+            store_dict=self._store,
         )
         if not src:
             return json.dumps({"ok": True, "output": "", "live_vars": sdk.vars()})
@@ -464,16 +501,19 @@ class CodeModeKernel:
             combined = (combined + "\n[stderr]\n" + err_stream).strip()
 
         digest: Optional[str] = None
-        cap = max(1000, int(max_output_chars or 24_000))
+        cap = max(200, int(max_output_chars or 24_000))
         truncated = False
         if len(combined) > cap:
             truncated = True
             if self.archive_store is not None:
                 digest = self.archive_store.put("code_mode", combined)
-            head = combined[: cap - 400]
-            tail = combined[-300:]
+            half = max(80, cap // 2)
+            head = combined[:half]
+            tail = combined[-half:]
+            omitted = max(0, len(combined) - len(head) - len(tail))
+            omitted_tok = (omitted + 3) // 4
             hint = f" [full output archived: read_archive(digest='{digest[:12]}', mode='search'|'read')]" if digest else ""
-            combined = f"{head}\n... [truncated {len(combined) - cap:,} chars{hint}] ...\n{tail}"
+            combined = f"{head}\n... [truncated {omitted:,} chars (~{omitted_tok:,} tokens){hint}] ...\n{tail}"
 
         if err_text is not None:
             # Error-focused layout: surface the exact exception first and omit noisy live_vars

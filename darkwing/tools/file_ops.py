@@ -380,6 +380,20 @@ def _splice_ranges(raw: str, spans: Iterable[tuple[int, int]], replacement: str)
     return "".join(pieces)
 
 
+_UNICODE_PUNCT_TABLE = str.maketrans({
+    "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2015": "-", "\u2212": "-",
+    "\u2018": "'", "\u2019": "'", "\u201a": "'", "\u201b": "'",
+    "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u201f": '"',
+    "\u00a0": " ", "\u2002": " ", "\u2003": " ", "\u2004": " ", "\u2005": " ",
+    "\u2006": " ", "\u2007": " ", "\u2008": " ", "\u2009": " ", "\u200a": " ",
+    "\u202f": " ", "\u205f": " ", "\u3000": " ",
+})
+
+
+def _norm_unicode_punct(s: str) -> str:
+    return s.translate(_UNICODE_PUNCT_TABLE).strip()
+
+
 def _apply_single_replace(raw: str, old_s: str, new_s: str, *, replace_all: bool = False) -> tuple[Optional[str], Optional[str]]:
     work = _norm_nl(raw)
     norm_old = _norm_nl(old_s)
@@ -405,28 +419,36 @@ def _apply_single_replace(raw: str, old_s: str, new_s: str, *, replace_all: bool
         ctx = _smart_recovery_context(work, norm_old)
         return None, f"Found {count} matches for old_string. Provide more surrounding context or set replace_all=true.{ctx}"
 
-    # Line-trimmed tolerant fallback (uniqueness enforced!)
+    # Strictly ordered 3-tier fallback (passes 2-4): rstrip -> strip -> unicode punct/space normalized (uniqueness enforced!)
     work_lines = work.splitlines(keepends=True)
-    old_lines = [ln.strip() for ln in norm_old.splitlines()]
-    n = len(old_lines)
-    matches = []
+    raw_old_lines = norm_old.splitlines()
+    n = len(raw_old_lines)
     if n > 0:
-        for i in range(0, len(work_lines) - n + 1):
-            if [work_lines[i + k].strip() for k in range(n)] == old_lines:
-                matches.append(i)
-    if len(matches) == 1:
-        idx = matches[0]
-        new_lines = norm_new.splitlines()
-        trailing_nl = "\n" if work_lines[idx + n - 1].endswith("\n") else ""
-        replacement = "\n".join(new_lines) + trailing_nl
-        start = sum(map(len, work_lines[:idx]))
-        end = start + sum(map(len, work_lines[idx:idx + n]))
-        if "\r" not in raw:
-            return raw[:start] + replacement + raw[end:], None
-        return _splice_ranges(raw, [(start, end)], replacement), None
-    if len(matches) > 1:
-        ctx = _smart_recovery_context(work, norm_old)
-        return None, f"Found {len(matches)} whitespace-tolerant matches for old_string. Provide more surrounding context.{ctx}"
+        passes: tuple[tuple[str, Any], ...] = (
+            ("trailing-whitespace", lambda s: s.rstrip("\r\n").rstrip()),
+            ("whitespace-tolerant", lambda s: s.strip()),
+            ("unicode-normalized", _norm_unicode_punct),
+        )
+        for pass_label, norm_fn in passes:
+            target_norm = [norm_fn(ln) for ln in raw_old_lines]
+            work_norm = [norm_fn(ln) for ln in work_lines]
+            found = [
+                i for i in range(0, len(work_lines) - n + 1)
+                if work_norm[i : i + n] == target_norm
+            ]
+            if len(found) == 1:
+                idx = found[0]
+                new_lines = norm_new.splitlines()
+                trailing_nl = "\n" if work_lines[idx + n - 1].endswith("\n") else ""
+                replacement = "\n".join(new_lines) + trailing_nl
+                start = sum(map(len, work_lines[:idx]))
+                end = start + sum(map(len, work_lines[idx : idx + n]))
+                if "\r" not in raw:
+                    return raw[:start] + replacement + raw[end:], None
+                return _splice_ranges(raw, [(start, end)], replacement), None
+            if len(found) > 1:
+                ctx = _smart_recovery_context(work, norm_old)
+                return None, f"Found {len(found)} {pass_label} matches for old_string. Provide more surrounding context.{ctx}"
 
     ctx = _smart_recovery_context(work, norm_old)
     return None, f"old_string not found in file.{ctx}"

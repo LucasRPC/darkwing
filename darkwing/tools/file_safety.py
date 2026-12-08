@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
-from typing import Optional
+from typing import Any, Optional
 
 from darkwing.config import env_flag
 
@@ -61,6 +61,31 @@ def redact_secrets(text: str, *, path: str | Path | None = None) -> tuple[str, i
             out = new_out
             total += n_env
     return out, total
+
+
+def scan_added_diff_lines_for_secrets(diff_text: str) -> list[dict[str, Any]]:
+    """Scan ONLY newly added (`+`) lines of a unified diff for real secrets or accidental symlink creation.
+
+    Ignores `+++ ` file headers and untouched context lines to avoid false positives on pre-existing files.
+    """
+    if not diff_text:
+        return []
+    findings: list[dict[str, Any]] = []
+    cur_file = ""
+    for line_no, raw_ln in enumerate(diff_text.splitlines(), 1):
+        if raw_ln.startswith("+++ "):
+            cur_file = raw_ln[4:].strip().removeprefix("b/")
+            continue
+        if raw_ln.startswith("new file mode 120000"):
+            findings.append({"kind": "SYMLINK_MODE", "file": cur_file, "line": line_no})
+            continue
+        if not raw_ln.startswith("+"):
+            continue
+        added = raw_ln[1:]
+        for kind, rx in _SECRET_PATTERNS:
+            if rx.search(added):
+                findings.append({"kind": kind, "file": cur_file, "line": line_no})
+    return findings
 
 
 def is_nt_namespace_path(raw: str) -> bool:

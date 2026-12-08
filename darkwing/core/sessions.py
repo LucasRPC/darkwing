@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -112,6 +113,19 @@ class SessionStore:
                 CREATE INDEX IF NOT EXISTS idx_prepared_turn ON pending_in_place_writes(turn_id,id);
                 CREATE TRIGGER IF NOT EXISTS clear_prepared_writes AFTER DELETE ON pending_turns
                 BEGIN DELETE FROM pending_in_place_writes WHERE turn_id=OLD.turn_id; END;
+                CREATE TABLE IF NOT EXISTS message_blobs (
+                    sha256 TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS call_trace_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    call_seq INTEGER NOT NULL,
+                    hashes_json TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    FOREIGN KEY(session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_call_traces_sid_seq ON call_trace_snapshots(session_id, call_seq);
                 """
             )
             cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
@@ -436,3 +450,91 @@ class SessionStore:
                 (max(1, min(int(limit), 100)),),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def record_call_trace(
+        self,
+        session_id: str,
+        call_seq: int,
+        messages: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """TrajectoryStore-style content-addressed per-call snapshot (stores each unique message once by SHA-256)."""
+        now = time.time()
+        hashes: list[str] = []
+        blobs: list[tuple[str, str]] = []
+        raw_bytes = 0
+        for m in messages:
+            ser = json.dumps(m, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            raw_bytes += len(ser.encode("utf-8"))
+            h = hashlib.sha256(ser.encode("utf-8")).hexdigest()[:32]
+            hashes.append(h)
+            blobs.append((h, ser))
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO sessions (session_id, title, model, cwd, created_at, updated_at) VALUES (?, '', '', '', ?, ?)",
+                (session_id, now, now),
+            )
+            conn.executemany(
+                "INSERT OR IGNORE INTO message_blobs (sha256, payload) VALUES (?, ?)",
+                blobs,
+            )
+            conn.execute(
+                "INSERT INTO call_trace_snapshots (session_id, call_seq, hashes_json, created_at) VALUES (?, ?, ?, ?)",
+                (session_id, int(call_seq), json.dumps(hashes, separators=(",", ":")), now),
+            )
+        return {"call_seq": int(call_seq), "message_count": len(hashes), "raw_bytes": raw_bytes}
+
+    def load_call_trace(self, session_id: str, call_seq: int) -> list[dict[str, Any]]:
+        """Reconstruct the exact message list observed by the model on a given call (even across compactions)."""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT hashes_json FROM call_trace_snapshots WHERE session_id = ? AND call_seq = ? ORDER BY id DESC LIMIT 1",
+                (session_id, int(call_seq)),
+            ).fetchone()
+            if row is None:
+                return []
+            hashes = json.loads(row["hashes_json"])
+            if not hashes:
+                return []
+            uniq = list(dict.fromkeys(hashes))
+            placeholders = ",".join("?" for _ in uniq)
+            blob_rows = conn.execute(
+                f"SELECT sha256, payload FROM message_blobs WHERE sha256 IN ({placeholders})",
+                uniq,
+            ).fetchall()
+            by_hash = {r["sha256"]: json.loads(r["payload"]) for r in blob_rows}
+        return [by_hash[h] for h in hashes if h in by_hash]
+
+    def trace_storage_stats(self, session_id: str) -> dict[str, Any]:
+        """Compare deduplicated content-addressed storage vs naive per-call full history storage."""
+        with closing(self._connect()) as conn:
+            snaps = conn.execute(
+                "SELECT hashes_json FROM call_trace_snapshots WHERE session_id = ?",
+                (session_id,),
+            ).fetchall()
+            if not snaps:
+                return {"calls": 0, "unique_blobs": 0, "stored_bytes": 0, "naive_bytes": 0, "compression_ratio": 1.0}
+            all_hashes: list[str] = []
+            snap_overhead = 0
+            for s in snaps:
+                hj = s["hashes_json"]
+                snap_overhead += len(hj.encode("utf-8"))
+                all_hashes.extend(json.loads(hj))
+            uniq = list(dict.fromkeys(all_hashes))
+            placeholders = ",".join("?" for _ in uniq)
+            sizes = {
+                r["sha256"]: int(r["sz"])
+                for r in conn.execute(
+                    f"SELECT sha256, LENGTH(CAST(payload AS BLOB)) AS sz FROM message_blobs WHERE sha256 IN ({placeholders})",
+                    uniq,
+                ).fetchall()
+            }
+        unique_bytes = sum(sizes.get(h, 0) for h in uniq)
+        naive_bytes = sum(sizes.get(h, 0) for h in all_hashes)
+        stored_bytes = unique_bytes + snap_overhead
+        return {
+            "calls": len(snaps),
+            "unique_blobs": len(uniq),
+            "stored_bytes": stored_bytes,
+            "naive_bytes": naive_bytes,
+            "compression_ratio": round(naive_bytes / max(1, stored_bytes), 2),
+        }

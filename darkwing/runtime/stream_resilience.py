@@ -118,6 +118,61 @@ def extract_available_reply_tokens(error_text: str, *, safety_margin: int = 64) 
     return None
 
 
+def _json_literal_type(val: Any) -> Optional[str]:
+    if val is None:
+        return "null"
+    if isinstance(val, bool):
+        return "boolean"
+    if isinstance(val, int):
+        return "integer"
+    if isinstance(val, float):
+        return "number"
+    if isinstance(val, str):
+        return "string"
+    if isinstance(val, list):
+        return "array"
+    if isinstance(val, dict):
+        return "object"
+    return None
+
+
+def make_literal_types_explicit(schema: Any) -> Any:
+    """Inject explicit JSON Schema ``type`` on untyped ``const``/``enum`` nodes (prevents local string-coercion errors)."""
+    if not isinstance(schema, dict):
+        return schema
+    out: dict[str, Any] = {}
+    for k, v in schema.items():
+        if k in ("default", "examples", "const", "enum"):
+            out[k] = v
+        elif k in ("properties", "$defs", "definitions", "patternProperties") and isinstance(v, dict):
+            out[k] = {pk: make_literal_types_explicit(pv) for pk, pv in v.items()}
+        elif k in ("anyOf", "oneOf", "allOf", "prefixItems") and isinstance(v, list):
+            out[k] = [make_literal_types_explicit(item) for item in v]
+        elif k in ("items", "additionalProperties", "not", "if", "then", "else") and isinstance(v, dict):
+            out[k] = make_literal_types_explicit(v)
+        elif k == "function" and isinstance(v, dict):
+            fn_cp = dict(v)
+            if isinstance(fn_cp.get("parameters"), dict):
+                fn_cp["parameters"] = make_literal_types_explicit(fn_cp["parameters"])
+            out[k] = fn_cp
+        else:
+            out[k] = v
+
+    if "type" not in out:
+        if "const" in out:
+            t = _json_literal_type(out["const"])
+            if t is not None:
+                out["type"] = t
+        elif isinstance(out.get("enum"), list) and out["enum"]:
+            types = {_json_literal_type(x) for x in out["enum"]}
+            types.discard(None)
+            if len(types) == 1:
+                out["type"] = next(iter(types))
+            elif types == {"integer", "number"}:
+                out["type"] = "number"
+    return out
+
+
 def _canon_obj(value: Any) -> Any:
     if isinstance(value, dict):
         return {k: _canon_obj(value[k]) for k in sorted(value.keys())}
@@ -127,10 +182,10 @@ def _canon_obj(value: Any) -> Any:
 
 
 def canonicalize_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Return tool schemas with recursively sorted dict keys while preserving tool list order."""
+    """Return tool schemas with explicit literal types and recursively sorted dict keys while preserving tool list order."""
     if not tools:
         return tools
-    return [_canon_obj(t) for t in tools]
+    return [_canon_obj(make_literal_types_explicit(t)) for t in tools]
 
 
 def canonicalize_messages_for_kv(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
