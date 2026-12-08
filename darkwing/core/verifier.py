@@ -378,6 +378,56 @@ def classify_command(cmd: str) -> dict[str, Any]:
     return {"verification": verification, "deliverables": sorted(labels)}
 
 
+_SSH_TARGET_RE = re.compile(
+    r"(?:git\s+clone|scp|rsync|sftp|ssh(?:\s+-[^\s]+)*)\s+(?:[^\s@]+@)?([A-Za-z_][A-Za-z0-9_.-]{0,31})@([A-Za-z0-9._-]+)(?::|\s|$)",
+    re.IGNORECASE,
+)
+_USER_FLAG_RE = re.compile(
+    r"(?:\bsudo\s+-u|\bsu\s+(?:-\s+)?|\bpsql\s+[^\n]*?-U)\s+([A-Za-z_][A-Za-z0-9_.-]{0,31})\b",
+    re.IGNORECASE,
+)
+_SERVICE_INTENT_RE = re.compile(
+    r"\b(?:configure|setup|set\s+up|serve|server|webserver|daemon|service|listen|port|deploy|endpoint|proxy|api)\b",
+    re.IGNORECASE,
+)
+_HTTP_PORT_RE = re.compile(r"\b(https?)://[A-Za-z0-9._-]+:(\d{2,5})\b", re.IGNORECASE)
+_PLACEHOLDER_PRINCIPALS = frozenset({"root", "youruser", "your_user", "username", "example", "you"})
+
+
+def extract_prompt_boundary_contracts(prompt: str) -> dict[str, list[str]]:
+    """Extract generic external host boundaries (OS principals, protocols, listening ports) from a prompt.
+
+    Never matches plain email addresses or passive documentation URLs without server/service intent.
+    """
+    text = prompt or ""
+    principals: list[str] = []
+    protocols: list[str] = []
+    ports: list[str] = []
+
+    for m in _SSH_TARGET_RE.finditer(text):
+        u = m.group(1).strip()
+        if u and u.lower() not in _PLACEHOLDER_PRINCIPALS and u not in principals:
+            principals.append(u)
+        if "ssh" not in protocols:
+            protocols.append("ssh")
+
+    for m in _USER_FLAG_RE.finditer(text):
+        u = m.group(1).strip()
+        if u and u.lower() not in _PLACEHOLDER_PRINCIPALS and u not in principals:
+            principals.append(u)
+
+    if _SERVICE_INTENT_RE.search(text):
+        for m in _HTTP_PORT_RE.finditer(text):
+            scheme = m.group(1).lower()
+            port = m.group(2)
+            if port not in ports:
+                ports.append(port)
+            if scheme == "https" and "https" not in protocols:
+                protocols.append("https")
+
+    return {"principals": principals, "protocols": protocols, "ports": ports}
+
+
 _TRIVIAL_SMOKE_RE = re.compile(
     r"^\s*(?:"
     r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?\s+(?:-[A-Za-z]+\s+)*-m\s+py_compile\b"
@@ -418,6 +468,12 @@ class TurnEvidenceTracker:
     prompt_file_deliverables: list[str] = field(default_factory=list)
     prompt_cmd_deliverables: list[str] = field(default_factory=list)
     completed_cmd_deliverables: set[str] = field(default_factory=set)
+    prompt_boundary_principals: list[str] = field(default_factory=list)
+    prompt_boundary_protocols: list[str] = field(default_factory=list)
+    prompt_boundary_ports: list[str] = field(default_factory=list)
+    verified_boundary_principals: set[str] = field(default_factory=set)
+    verified_boundary_protocols: set[str] = field(default_factory=set)
+    verified_boundary_ports: set[str] = field(default_factory=set)
     _failure_counts: dict[str, int] = field(default_factory=dict)
     _call_counts: dict[str, int] = field(default_factory=dict)
     _output_counts: dict[str, int] = field(default_factory=dict)
@@ -431,6 +487,10 @@ class TurnEvidenceTracker:
         files, cmds = extract_prompt_deliverables(self.user_prompt)
         self.prompt_file_deliverables = files
         self.prompt_cmd_deliverables = cmds
+        bc = extract_prompt_boundary_contracts(self.user_prompt)
+        self.prompt_boundary_principals = bc["principals"]
+        self.prompt_boundary_protocols = bc["protocols"]
+        self.prompt_boundary_ports = bc["ports"]
 
     def evidence_summary(self) -> str:
         """Truthful one-line summary distinguishing browser inspections from executed test/shell commands."""
@@ -472,6 +532,37 @@ class TurnEvidenceTracker:
             # Custom runtime binaries / test harnesses (e.g. `./run_check`, `make test`) in testless repos
             if any(tok in cmd.lower() for tok in ("assert", "test", "verify", "check", "bench", "pytest", "unittest")):
                 self.behavioral_verified_after_last_edit = True
+        if rc == 0:
+            self._record_boundary_evidence(cmd)
+
+    def _record_boundary_evidence(self, cmd: str) -> None:
+        """Mark prompt-declared host boundaries verified only when the real principal/protocol/port was exercised."""
+        low = (cmd or "").lower()
+        for principal in self.prompt_boundary_principals:
+            p_re = re.escape(principal.lower())
+            if re.search(
+                rf"(?:\b(?:id|useradd|adduser|usermod|passwd|chown|su)\b[^\n]*\b{p_re}\b"
+                rf"|\bsudo\s+-u\s+{p_re}\b"
+                rf"|\bgetent\s+passwd\s+{p_re}\b"
+                rf"|/home/{p_re}\b"
+                rf"|\b{p_re}@(?:localhost|127\.0\.0\.1)\b)",
+                low,
+            ):
+                self.verified_boundary_principals.add(principal)
+        if "ssh" in self.prompt_boundary_protocols:
+            if re.search(
+                r"(?:\bsshd\b|\bopenssh-server\b|\bservice\s+ssh\b|\bsystemctl\s+(?:start|restart|status)\s+ssh"
+                r"|\bssh\b[^\n]*\b(?:localhost|127\.0\.0\.1)\b"
+                r"|@(?:localhost|127\.0\.0\.1):)",
+                low,
+            ):
+                self.verified_boundary_protocols.add("ssh")
+        if "https" in self.prompt_boundary_protocols:
+            if re.search(r"https://(?:localhost|127\.0\.0\.1)", low):
+                self.verified_boundary_protocols.add("https")
+        for port in self.prompt_boundary_ports:
+            if re.search(rf"(?:curl|wget|nc|ss|netstat|lsof|http|urllib|requests)[^\n]*:{re.escape(port)}\b", low):
+                self.verified_boundary_ports.add(port)
 
     def record_tool_result(self, tool_name: str, args: dict[str, Any], result_str: str) -> Optional[str]:
         """Update evidence state and return an optional semantic loop-breaker warning."""
@@ -726,10 +817,13 @@ def format_live_hud_footer(
 
 
 def check_pre_finish_gate(tracker: TurnEvidenceTracker) -> Optional[str]:
-    """Return a one-time verification nudge if the agent tries to finish with unverified/broken edits."""
+    """Return a one-time verification nudge if the agent tries to finish with unverified/broken edits or host boundaries."""
     if not prefinish_gate_enabled() or tracker.gate_fired:
         return None
-    if not tracker.edited_files:
+    has_boundary_contracts = bool(
+        tracker.prompt_boundary_principals or tracker.prompt_boundary_protocols or tracker.prompt_boundary_ports
+    )
+    if not tracker.edited_files and not (has_boundary_contracts and tracker.terminal_runs):
         return None
 
     reasons: list[str] = []
@@ -789,6 +883,26 @@ def check_pre_finish_gate(tracker: TurnEvidenceTracker) -> Optional[str]:
             reasons.append(
                 f"Explicit prompt verification/build command(s) not yet passed after your latest code edit: {', '.join(missing_cmds)}. Run them now."
             )
+
+    # External Boundary Fidelity Check: catch transport/principal shortcuts (e.g. local-path/root checks skipping real OS user/daemon/port).
+    missing_boundaries: list[str] = []
+    for p in tracker.prompt_boundary_principals:
+        if p not in tracker.verified_boundary_principals:
+            missing_boundaries.append(f"OS user `{p}`")
+    for proto in tracker.prompt_boundary_protocols:
+        if proto not in tracker.verified_boundary_protocols:
+            missing_boundaries.append(f"protocol `{proto}` daemon/localhost transport")
+    for port in tracker.prompt_boundary_ports:
+        if port not in tracker.verified_boundary_ports:
+            missing_boundaries.append(f"listening port `:{port}`")
+    if missing_boundaries and (tracker.edited_files or tracker.terminal_runs):
+        reasons.append(
+            f"Boundary fidelity check: the prompt's client workflow crosses external host boundaries not yet verified "
+            f"end-to-end ({', '.join(missing_boundaries)}). Do not rely on local-path or root-only shortcuts: "
+            "verify on this host that every required server-side prerequisite actually exists and is running "
+            "(OS user account & permissions, server daemon/listener such as sshd/web server, and an end-to-end "
+            "localhost test over the real transport/port — even if the user said they will handle their own client login/keys)."
+        )
 
     if not reasons:
         return None

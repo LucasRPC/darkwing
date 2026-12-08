@@ -500,3 +500,35 @@ def test_cleanup_preserves_persistent_web_server_daemons(tmp_path):
             proc.kill()
         except Exception:
             pass
+
+
+def test_boundary_fidelity_gate_catches_shell_only_transport_shortcut_and_has_zero_false_positives(tmp_path):
+    from darkwing.core.verifier import extract_prompt_boundary_contracts
+
+    # 1. Normal coding prompts & emails extract ZERO boundary contracts
+    bc_plain = extract_prompt_boundary_contracts("Fix parser bug reported by alice@example.com and run pytest.")
+    assert bc_plain == {"principals": [], "protocols": [], "ports": []}
+
+    # 2. Pure-shell infra prompt with SSH principal + HTTP port
+    prompt = (
+        "Configure a git server so I can run `git clone user@server:/git/server` and push to a webserver "
+        "running on port 8080 so `curl http://server:8080/hello.html` returns hello world."
+    )
+    tracker = TurnEvidenceTracker(cwd=str(tmp_path), user_prompt=prompt)
+    assert tracker.prompt_boundary_principals == ["user"]
+    assert "ssh" in tracker.prompt_boundary_protocols
+    assert "8080" in tracker.prompt_boundary_ports
+
+    # Agent only ran local-path/root shortcut + curl (NO edited_files, NO OS user check, NO sshd/SSH test!)
+    tracker.record_tool_result("terminal", {"command": "git clone /git/server /tmp/test && curl -s http://localhost:8080/hello.html"}, '{"exit_code": 0}')
+    nudge = check_pre_finish_gate(tracker)
+    assert nudge is not None
+    assert "Boundary fidelity check" in nudge
+    assert "OS user `user`" in nudge
+    assert "protocol `ssh`" in nudge
+    assert "port `:8080`" not in nudge  # 8080 WAS verified via curl!
+
+    # 3. Once agent verifies OS user + sshd/SSH localhost transport, gate clears cleanly
+    tracker.gate_fired = False
+    tracker.record_tool_result("terminal", {"command": "id user || useradd -m user && service ssh start"}, '{"exit_code": 0}')
+    assert check_pre_finish_gate(tracker) is None
