@@ -1379,7 +1379,7 @@ def _run_cli_session(
             if args.sharpen:
                 prompt = sharpen_prompt(prompt, cwd=agent.cwd, force=True)
             traj_out = getattr(args, "trajectory_out", None)
-            run_kw: dict[str, Any] = {"image_paths": args.image or None}
+            run_kw: dict[str, object] = {"image_paths": args.image or None}
             if traj_out:
                 run_kw["trajectory_out"] = traj_out
             res = agent.run(prompt, **run_kw)

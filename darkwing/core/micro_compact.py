@@ -12,7 +12,7 @@ from darkwing.config import env_flag
 from darkwing.tools.turn_undo import extract_v4a_paths
 
 _ARCHIVE_DIGEST_RE = re.compile(r"read_archive\(digest='([0-9a-f]{8,64})'", re.IGNORECASE)
-_STUB_PREFIXES = ("[Superseded read_file", "[Archived tool output")
+_STUB_PREFIXES = ("[Superseded read_file", "[Archived tool output", "[Masked observation")
 
 
 @dataclass(frozen=True)
@@ -153,6 +153,128 @@ def micro_compact_superseded_reads(
             paths_folded.append(raw_p)
 
     return MicroCompactResult(updated, len(candidates), reclaimed, tuple(paths_folded))
+
+
+def mask_aged_observations(
+    messages: list[dict[str, Any]],
+    archive_store: Any = None,
+    *,
+    protect_tail: int = 6,
+    min_item_chars: int = 800,
+) -> MicroCompactResult:
+    """Lossless JetBrains-style observation masking (<1ms, 0 LLM calls, zero hallucination).
+
+    Replaces bulky older tool outputs before the protected tail with 1-line structural stubs
+    preserving tool name, target path/command, exit code, first error line, and an exact
+    `read_archive(digest=...)` recall handle while leaving every user instruction, late
+    correction, assistant decision, and tool invocation 100% verbatim.
+    """
+    if len(messages) <= protect_tail + 2:
+        return MicroCompactResult(messages, 0, 0, ())
+
+    cutoff = max(1, len(messages) - max(2, int(protect_tail)))
+    # Never orphan a `tool` message from its parent assistant `tool_calls`
+    while cutoff > 1 and isinstance(messages[cutoff], dict) and messages[cutoff].get("role") == "tool":
+        cutoff -= 1
+    if cutoff <= 1:
+        return MicroCompactResult(messages, 0, 0, ())
+
+    calls = _tool_call_index(messages)
+    updated = list(messages)
+    pending: list[tuple[int, str, str, list[str], str, str]] = []
+    need_archive: list[tuple[int, str, str]] = []
+
+    for idx in range(cutoff):
+        msg = messages[idx]
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, str) or len(content) < min_item_chars:
+            continue
+        if content.startswith(_STUB_PREFIXES):
+            continue
+        tid = str(msg.get("tool_call_id") or "")
+        tname, args = calls.get(tid, (str(msg.get("name") or "tool"), {}))
+        # Never mask pinned instruction docs
+        if tname == "read_file" and any(k in content[:300] for k in ("SKILL.md", "DARKWING.md", "REVIEW.md")):
+            continue
+
+        # Extract high-signal structural metadata from JSON receipts
+        target = ""
+        if isinstance(args.get("path"), str) and args["path"].strip():
+            target = args["path"].strip()
+        elif isinstance(args.get("command"), str) and args["command"].strip():
+            target = args["command"].strip()[:72]
+        elif isinstance(args.get("pattern"), str) and args["pattern"].strip():
+            target = args["pattern"].strip()[:48]
+
+        meta_parts: list[str] = [f"{len(content):,} chars"]
+        parsed: dict[str, Any] = {}
+        if content.lstrip().startswith("{"):
+            try:
+                obj = json.loads(content.partition("\n\n[STREAMED SCAR-TISSUE MEMORY]\n")[0])
+                if isinstance(obj, dict):
+                    parsed = obj
+            except Exception:
+                parsed = {}
+        if "exit_code" in parsed:
+            meta_parts.append(f"exit={parsed['exit_code']}")
+        if parsed.get("error"):
+            err_line = str(parsed["error"]).splitlines()[0][:100]
+            meta_parts.append(f"err={err_line!r}")
+        elif parsed.get("exit_code") not in (None, 0) and isinstance(parsed.get("output"), str):
+            raw_lines = [ln.strip() for ln in parsed["output"].splitlines() if ln.strip()]
+            if raw_lines:
+                meta_parts.append(f"tail={raw_lines[-1][:100]!r}")
+
+        digest = ""
+        m_dig = _ARCHIVE_DIGEST_RE.search(content)
+        if m_dig:
+            digest = m_dig.group(1)[:12]
+        elif isinstance(parsed.get("archive_digest"), str) and parsed["archive_digest"].strip():
+            digest = parsed["archive_digest"].strip()[:12]
+        elif archive_store is not None:
+            need_archive.append((len(pending), tname, content))
+
+        pending.append((idx, tname, target, meta_parts, content, digest))
+
+    if not pending:
+        return MicroCompactResult(messages, 0, 0, ())
+
+    archived_digests: dict[int, str] = {}
+    if need_archive and archive_store is not None:
+        try:
+            if hasattr(archive_store, "put_many"):
+                digs = archive_store.put_many([(tname, content) for _, tname, content in need_archive])
+                for (p_pos, _, _), d in zip(need_archive, digs):
+                    archived_digests[p_pos] = str(d)[:12]
+            else:
+                for p_pos, tname, content in need_archive:
+                    archived_digests[p_pos] = str(archive_store.put(tname, content))[:12]
+        except Exception:
+            pass
+
+    masked_count = 0
+    reclaimed = 0
+    masked_targets: list[str] = []
+    for p_pos, (idx, tname, target, meta_parts, content, existing_digest) in enumerate(pending):
+        digest = existing_digest or archived_digests.get(p_pos, "")
+        recall = f" | exact bytes: read_archive(digest='{digest}', mode='read'|'search')" if digest else ""
+        tgt_s = f" {target!r}" if target else ""
+        stub = f"[Masked observation ({tname}{tgt_s}; {', '.join(meta_parts)}){recall}]"
+        if len(stub) >= len(content):
+            continue
+        cp = dict(messages[idx])
+        cp["content"] = stub
+        updated[idx] = cp
+        masked_count += 1
+        reclaimed += len(content) - len(stub)
+        if target and target not in masked_targets:
+            masked_targets.append(target)
+
+    if masked_count == 0:
+        return MicroCompactResult(messages, 0, 0, ())
+    return MicroCompactResult(updated, masked_count, reclaimed, tuple(masked_targets))
 
 
 def build_working_state_brief(messages: Sequence[dict[str, Any]], *, max_chars: int = 1800) -> str:

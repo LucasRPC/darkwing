@@ -46,10 +46,12 @@ class EpochArchiveStore:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA synchronous=NORMAL")
         return conn
 
     def _init_schema(self) -> None:
         with closing(self._connect()) as conn, conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS entries (
@@ -71,6 +73,25 @@ class EpochArchiveStore:
                 (digest, str(tool_name or "tool"), text, len(text), time.time()),
             )
         return digest
+
+    def put_many(self, items: list[tuple[str, str]]) -> list[str]:
+        """Batch-archive multiple tool outputs in a single WAL transaction."""
+        if not items:
+            return []
+        now = time.time()
+        rows: list[tuple[str, str, str, int, float]] = []
+        digests: list[str] = []
+        for tool_name, content in items:
+            text = str(content)
+            digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+            digests.append(digest)
+            rows.append((digest, str(tool_name or "tool"), text, len(text), now))
+        with closing(self._connect()) as conn, conn:
+            conn.executemany(
+                "INSERT OR IGNORE INTO entries (digest, tool_name, content, total_chars, created_at) VALUES (?, ?, ?, ?, ?)",
+                rows,
+            )
+        return digests
 
     @staticmethod
     def _resolve_digest(conn: sqlite3.Connection, digest: str) -> Optional[str]:

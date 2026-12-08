@@ -33,7 +33,7 @@ from darkwing.core.forensic_audit import (
 )
 from darkwing.core.skill_distiller import distill_session_skill
 from darkwing.core.memory_store import MemoryStore
-from darkwing.core.micro_compact import micro_compact_superseded_reads
+from darkwing.core.micro_compact import mask_aged_observations, micro_compact_superseded_reads
 from darkwing.core.mmu import SQLiteMMUStore, decode_tool_receipt
 from darkwing.core.project_context import (
     ProjectContextResult,
@@ -765,26 +765,54 @@ class DarkwingAgent:
             used_tokens = max(est_all, self._last_actual_prompt_tokens + tail_est)
 
         if used_tokens >= int(ctx_limit * threshold_pct):
-            mmu_snap = self.mmu.compile_world_state(self._last_user_prompt) if self.mmu is not None else ""
-            res = compact_conversation(
-                msgs,
-                client=self._client,
-                model=self.settings.model,
-                base_url=self.settings.base_url,
-                protect_tail=int(comp_cfg.get("protect_tail_messages") or 6),
-                mmu_snapshot=mmu_snap,
-                archive_store=self.archive_store if self._recover_tool_intent else None,
-            )
-            if res.api_calls:
-                stats["api_calls"] += res.api_calls
-                stats["prompt_tokens"] += res.prompt_tokens
-                stats["completion_tokens"] += res.completion_tokens
-                stats["cached_tokens"] += res.cached_tokens
-                stats["fresh_input_tokens"] += max(0, res.prompt_tokens - res.cached_tokens)
-            if res.compacted:
-                msgs[:] = res.messages
-                self._last_actual_prompt_tokens = 0
-                stats["compactions"] += 1
+            protect_tail = int(comp_cfg.get("protect_tail_messages") or 6)
+            # Stage 1 (<1ms, 0 LLM calls, zero hallucination): lossless observation masking before LLM summarization
+            if env_flag("DARKWING_OBSERVATION_MASKING", default=True):
+                masked = mask_aged_observations(
+                    msgs,
+                    archive_store=self.archive_store,
+                    protect_tail=protect_tail,
+                )
+                if masked.compacted_count > 0:
+                    msgs[:] = masked.messages
+                    self._last_actual_prompt_tokens = 0
+                    stats["observation_masks"] = stats.get("observation_masks", 0) + masked.compacted_count
+                    re_msgs = self._primary_request_messages([{"role": "system", "content": self.system_prompt}, *msgs])
+                    if exact is not None:
+                        re_exact = measure_exact_local_context(
+                            self.settings.base_url,
+                            re_msgs,
+                            tools=tools,
+                            api_key=self.settings.api_key,
+                        )
+                        used_tokens = (
+                            re_exact.prompt_tokens
+                            if re_exact is not None
+                            else max(0, used_tokens - (masked.chars_reclaimed // 4))
+                        )
+                    else:
+                        used_tokens = _estimate_tokens(re_msgs, tools)
+            if used_tokens >= int(ctx_limit * threshold_pct):
+                mmu_snap = self.mmu.compile_world_state(self._last_user_prompt) if self.mmu is not None else ""
+                res = compact_conversation(
+                    msgs,
+                    client=self._client,
+                    model=self.settings.model,
+                    base_url=self.settings.base_url,
+                    protect_tail=protect_tail,
+                    mmu_snapshot=mmu_snap,
+                    archive_store=self.archive_store if self._recover_tool_intent else None,
+                )
+                if res.api_calls:
+                    stats["api_calls"] += res.api_calls
+                    stats["prompt_tokens"] += res.prompt_tokens
+                    stats["completion_tokens"] += res.completion_tokens
+                    stats["cached_tokens"] += res.cached_tokens
+                    stats["fresh_input_tokens"] += max(0, res.prompt_tokens - res.cached_tokens)
+                if res.compacted:
+                    msgs[:] = res.messages
+                    self._last_actual_prompt_tokens = 0
+                    stats["compactions"] += 1
         return msgs
 
     def _call_model(

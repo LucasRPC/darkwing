@@ -153,11 +153,11 @@ ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     ),
     "memory": _tool_def(
         "memory",
-        "Read or update persistent cross-session MEMORY.md / USER.md notes.",
+        "Read, search (BM25 across active + archived), or update persistent cross-session MEMORY.md / USER.md notes.",
         {
-            "action": {"type": "string", "enum": ["read", "add", "replace", "remove"]},
+            "action": {"type": "string", "enum": ["read", "search", "add", "replace", "remove"]},
             "target": {"type": "string", "enum": ["memory", "user", "all"], "description": "Default 'memory'."},
-            "content": {"type": "string", "description": "Note text for add/replace."},
+            "content": {"type": "string", "description": "Note text for add/replace, or query string for search."},
             "old_text": {"type": "string", "description": "Unique substring for replace/remove."},
         },
         required=["action"],

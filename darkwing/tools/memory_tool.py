@@ -27,4 +27,6 @@ def memory_tool(
         return json.dumps(store.remove(target, old_text), ensure_ascii=False)
     if act == "read":
         return json.dumps(store.read(target), ensure_ascii=False)
+    if act == "search":
+        return json.dumps(store.search(content, target=target), ensure_ascii=False)
     return json.dumps({"error": f"Unknown memory action: {action}"})
