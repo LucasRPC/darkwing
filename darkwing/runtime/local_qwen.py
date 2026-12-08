@@ -574,11 +574,20 @@ class StrataControl(_BaseLocalControl):
 
 
 QWEN4_PORT = int(os.environ.get("DARKWING_QWEN4_PORT", "8084") or 8084)
+_QWEN4_V0229_DIR = LAB_ROOT / "Strata-v0.2.29"
+_QWEN4_V0229_DF2_CFG = _QWEN4_V0229_DIR / "strata-v0229-q4kxl-dflash2.json"
+_QWEN4_V0229_MTP_CFG = _QWEN4_V0229_DIR / "strata-v0229-q4kxl-mtp1207.json"
 _QWEN4_V0228_DIR = LAB_ROOT / "Strata-v0.2.28"
 _QWEN4_V0228_Q4KXL_CFG = _QWEN4_V0228_DIR / "strata-qwen4-35b-a3b-abliterated-q4kxl.json"
 _QWEN4_V0226_DIR = LAB_ROOT / "Strata-v0.2.26"
 _QWEN4_LEGACY_DIR = LAB_ROOT / "Strata-qwen4"
-if _QWEN4_V0228_Q4KXL_CFG.is_file():
+if _QWEN4_V0229_DF2_CFG.is_file():
+    QWEN4_DIR = _QWEN4_V0229_DIR
+    QWEN4_CONFIG = _QWEN4_V0229_DF2_CFG
+elif _QWEN4_V0229_MTP_CFG.is_file():
+    QWEN4_DIR = _QWEN4_V0229_DIR
+    QWEN4_CONFIG = _QWEN4_V0229_MTP_CFG
+elif _QWEN4_V0228_Q4KXL_CFG.is_file():
     QWEN4_DIR = _QWEN4_V0228_DIR
     QWEN4_CONFIG = _QWEN4_V0228_Q4KXL_CFG
 elif (_QWEN4_V0226_DIR / "strata-qwen4-35b-a3b.json").is_file():
@@ -596,6 +605,7 @@ QWEN4_MODEL = (
 )
 QWEN4_PYTHON = LAB_ROOT / ".venv" / "Scripts" / "python.exe"
 _QWEN4_SERVER_CANDIDATES = (
+    QWEN4_DIR / "control" / "serve" / "server.py",
     QWEN4_DIR / "repo" / "terminal" / "serve" / "server.py",
     QWEN4_DIR / "terminal" / "serve" / "server.py",
     _QWEN4_V0226_DIR / "repo" / "terminal" / "serve" / "server.py",
@@ -646,7 +656,8 @@ class Qwen4Control(_BaseLocalControl):
         super().__init__(port=port, state_root=state_root or _qwen4_state_root())
 
     def _is_healthy(self) -> bool:
-        return _strata_healthy(self.port, expected_model=QWEN4_MODEL)
+        expected = os.environ.get("DARKWING_QWEN4_MODEL", "").strip() or QWEN4_MODEL
+        return _strata_healthy(self.port, expected_model=expected)
 
     def _build_command(self) -> list[str]:
         return build_qwen4_command(self.port)
@@ -665,15 +676,15 @@ class Qwen4Control(_BaseLocalControl):
 
     def _extra_env(self) -> dict[str, str]:
         srv = Path(os.environ.get("DARKWING_QWEN4_SERVER", "").strip() or str(QWEN4_SERVER))
-        term_dir = srv.parent.parent  # .../terminal
-        bin_dir = QWEN4_DIR / "bin"
+        term_dir = srv.parent.parent  # .../terminal or .../control
+        path_dirs = [str(d) for d in (QWEN4_DIR, QWEN4_DIR / "bin") if d.is_dir()]
         extra: dict[str, str] = {
             "PYTHONPATH": str(term_dir),
             "CUDA_VISIBLE_DEVICES": "0",
             "STRATA_ARENA_RAM_WAIT_S": os.environ.get("STRATA_ARENA_RAM_WAIT_S", "0"),
         }
-        if bin_dir.is_dir():
-            extra["PATH"] = os.pathsep.join((str(bin_dir), os.environ.get("PATH", "")))
+        if path_dirs:
+            extra["PATH"] = os.pathsep.join((*path_dirs, os.environ.get("PATH", "")))
         return extra
 
     def _enrich_ready(self, out: dict, cmd: list[str]) -> dict:
@@ -697,7 +708,7 @@ ENGINE_SPECS: dict[str, dict[str, object]] = {
         "max_output_tokens": 32768,
         "kv": "int8",
         "speed": "~260–308 tok/s",
-        "note": "256K int8 KV · Native MTP · CPU Vision · Best daily driver",
+        "note": "256K int8 KV · Strata v0.2.29 DFlash2 · CPU Vision · Best daily driver",
     },
     "qwen": {
         "key": "qwen",
