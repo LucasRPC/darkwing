@@ -277,7 +277,9 @@ def write_file_tool(
         "bytes_written": len(data),
         "lines": content.count("\n") + (1 if content else 0),
     }
-    if publication.startswith("in_place_"):
+    if publication == "created":
+        res["created"] = True
+    elif publication.startswith("in_place_"):
         res["publication"] = publication
     return _finish_file_edit(res, resolved, content, before_issues, previous, data, undo_mgr)
 

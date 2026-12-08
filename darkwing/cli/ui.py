@@ -361,6 +361,7 @@ class DarkwingUI:
         self._stream_chars: int = 0
         self._reasoning_chars: int = 0
         self._phase: str = "idle"  # reason | tools | write | idle
+        self._live_kind: str = ""  # "" | "activity" | "stream"
         self._last_stream_render_ts: float = 0.0
         self._last_reason_render_ts: float = 0.0
         self._stream_dirty: bool = False
@@ -663,6 +664,7 @@ class DarkwingUI:
         self._reasoning_buf = []
         self._tool_steps = []
         self._phase = "reason"
+        self._live_kind = ""
         self._last_stream_render_ts = 0.0
         self._last_reason_render_ts = 0.0
         self._stream_dirty = False
@@ -744,9 +746,13 @@ class DarkwingUI:
                     row.append(f"  ({st['elapsed_s']:.2f}s)", style="dim #64748b")
                 body.add_row(row)
 
-        if self._live is None or not self._live.transient:
+        if self._stream_buf:
+            self.flush_assistant_block()
+
+        if self._live is None or self._live_kind != "activity":
             self.stop_live()
             self._live = Live(body, console=self.console, refresh_per_second=14, transient=True)
+            self._live_kind = "activity"
             self._live.start()
         else:
             self._live.update(body)
@@ -766,24 +772,16 @@ class DarkwingUI:
     def _render_stream_markdown(self) -> None:
         text = "".join(self._stream_buf)
         md = Markdown(text, code_theme="monokai")
-        if self._live is None:
+        if self._live is None or self._live_kind != "stream":
+            self.stop_live()
             self._live = Live(
                 md,
                 console=self.console,
                 refresh_per_second=14,
-                transient=False,
-                vertical_overflow="visible",
+                transient=True,
+                vertical_overflow="crop",
             )
-            self._live.start()
-        elif self._live.transient:
-            self._live.stop()
-            self._live = Live(
-                md,
-                console=self.console,
-                refresh_per_second=14,
-                transient=False,
-                vertical_overflow="visible",
-            )
+            self._live_kind = "stream"
             self._live.start()
         else:
             self._live.update(md)
@@ -797,29 +795,27 @@ class DarkwingUI:
         self._stream_buf.append(tok)
         self._stream_chars += len(tok)
         self._stream_dirty = True
-        if self._live is None or self._live.transient or (now - self._last_stream_render_ts) >= 0.05:
+        if self._live is None or self._live_kind != "stream" or (now - self._last_stream_render_ts) >= 0.05:
             self._last_stream_render_ts = now
             self._render_stream_markdown()
 
     def stop_live(self) -> None:
         if self._live is not None:
-            if self._stream_dirty and self._stream_buf and not self._live.transient:
-                try:
-                    self._render_stream_markdown()
-                except Exception:
-                    pass
             try:
                 self._live.stop()
             except Exception:
                 pass
             self._live = None
+        self._live_kind = ""
 
     def flush_assistant_block(self) -> None:
-        was_streaming = self._live is not None and not self._live.transient
-        self.stop_live()
+        text = "".join(self._stream_buf)
+        if self._live_kind == "stream":
+            self.stop_live()
         self._stream_buf = []
         self._stream_dirty = False
-        if was_streaming:
+        if text.strip():
+            self.console.print(Markdown(text, code_theme="monokai"))
             self.console.print()
 
     @staticmethod
@@ -828,7 +824,7 @@ class DarkwingUI:
         return (one_line[: limit - 1] + "…") if len(one_line) > limit else one_line
 
     def show_tool_call(self, name: str, args: dict[str, Any]) -> None:
-        if self._live is not None and not self._live.transient:
+        if self._stream_buf:
             self.flush_assistant_block()
         self._phase = "tools"
         icon, color = _TOOL_ICONS.get(name, ("▸", "#c084fc"))
@@ -930,7 +926,7 @@ class DarkwingUI:
         touched_files: Optional[list[str]] = None,
         undo_depth: int = 0,
     ) -> None:
-        was_streamed = bool(self._stream_buf)
+        streamed_text = "".join(self._stream_buf)
         if self._reasoning_buf:
             self.last_reasoning = (
                 (self.last_reasoning + "\n\n" if self.last_reasoning else "") + "".join(self._reasoning_buf)
@@ -963,12 +959,17 @@ class DarkwingUI:
         self._tool_steps = []
 
         if res.get("cancelled"):
+            if streamed_text.strip():
+                self.console.print(Markdown(streamed_text, code_theme="monokai"))
             self.console.print("\n[#fbbf24]■ Cancelled active turn — session intact.[/#fbbf24]\n")
             return
         if res.get("error"):
             self.console.print(Panel(Text(str(res["error"]), style="#f87171"), title="Error", border_style="#f87171"))
-        elif not was_streamed and res.get("final_response"):
-            self.console.print(Markdown(str(res["final_response"]), code_theme="monokai"))
+        else:
+            final_txt = str(res.get("final_response") or "")
+            to_render = final_txt if final_txt.strip() else streamed_text
+            if to_render.strip():
+                self.console.print(Markdown(to_render, code_theme="monokai"))
 
         # Automatic Changed-Files Delta Ribbon if edits touched workspace files
         if touched_files:

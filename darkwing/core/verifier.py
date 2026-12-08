@@ -457,6 +457,7 @@ class TurnEvidenceTracker:
     last_write_paths: list[str] = field(default_factory=list, init=False)
     edited_code_files: list[str] = field(default_factory=list)
     modified_test_files: list[str] = field(default_factory=list)
+    created_test_files: set[str] = field(default_factory=set)
     unresolved_diagnostics: dict[str, list[str]] = field(default_factory=dict)
     verified_after_last_edit: bool = True
     test_suite_verified_after_last_edit: bool = False
@@ -598,7 +599,9 @@ class TurnEvidenceTracker:
                 if rel not in self.edited_files:
                     self.edited_files.append(rel)
                 if _is_test_path(rel):
-                    if rel not in self.modified_test_files:
+                    if tool_name == "write_file" and data.get("created") is True:
+                        self.created_test_files.add(rel)
+                    elif rel not in self.created_test_files and rel not in self.modified_test_files:
                         self.modified_test_files.append(rel)
                 elif _is_code_path(rel):
                     if rel not in self.edited_code_files:
