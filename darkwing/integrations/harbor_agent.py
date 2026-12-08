@@ -304,7 +304,8 @@ class DarkwingHarborAgent(BaseInstalledAgent):
         environment: BaseEnvironment,
         context: AgentContext,
     ) -> None:
-        logs = str(getattr(self, "logs_dir", None) or "/logs/agent").rstrip("/")
+        # Harbor mounts host `self.logs_dir` inside the container at EnvironmentPaths.agent_dir (/logs/agent).
+        logs = "/logs/agent"
         command, env = self.build_run_command(instruction, logs_dir=logs)
         try:
             await self.exec_as_agent(environment, command=command, env=env)
