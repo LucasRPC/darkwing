@@ -358,7 +358,8 @@ def test_bundled_skills_discoverable_with_empty_home(tmp_path):
 
 
 def test_built_wheel_ships_bundled_skills_and_discovers_outside_repo(tmp_path):
-    """Build a real wheel, extract to an isolated dir, and verify skills discover from an unrelated cwd + empty home."""
+    """E2E: build a real wheel, extract to an isolated dir, boot DarkwingAgent from an unrelated cwd + empty home,
+    and prove bundled skills (including system-harmonization) are injected into system_prompt and readable via read_file."""
     import importlib.util
     import os
     import subprocess
@@ -385,9 +386,11 @@ def test_built_wheel_ships_bundled_skills_and_discovers_outside_repo(tmp_path):
     assert len(whls) == 1
     with zipfile.ZipFile(whls[0]) as zf:
         skill_entries = sorted(n for n in zf.namelist() if n.endswith("SKILL.md"))
-        assert len(skill_entries) >= 6
+        assert len(skill_entries) >= 7
         assert any("verify/SKILL.md" in n for n in skill_entries)
         assert any("systematic-debugging/SKILL.md" in n for n in skill_entries)
+        assert any("system-harmonization/SKILL.md" in n for n in skill_entries)
+        assert not any("harness-harmonization/SKILL.md" in n for n in skill_entries)
         site_dir = tmp_path / "isolated_site"
         zf.extractall(site_dir)
 
@@ -395,30 +398,56 @@ def test_built_wheel_ships_bundled_skills_and_discovers_outside_repo(tmp_path):
     unrelated_cwd.mkdir()
     empty_home = tmp_path / "empty_darkwing_home"
     empty_home.mkdir()
-    probe_code = (
-        f"import sys; sys.path.insert(0, {str(site_dir)!r}); "
-        "from pathlib import Path; "
-        "from darkwing.core.skills import discover_skills; "
-        f"found = {{s.name: str(s.path) for s in discover_skills(home=Path({str(empty_home)!r}))}}; "
-        "assert 'verify' in found and 'systematic-debugging' in found, found; "
-        "assert 'isolated_site' in found['verify'] and 'isolated_site' in found['systematic-debugging'], found; "
-        "print('OK', sorted(found.keys()))"
+    probe_script = tmp_path / "e2e_probe.py"
+    probe_script.write_text(
+        "\n".join([
+            "import json, sys",
+            f"sys.path.insert(0, {str(site_dir)!r})",
+            "from pathlib import Path",
+            "from types import SimpleNamespace",
+            "from darkwing.core.skills import discover_skills",
+            "from darkwing.core.agent import DarkwingAgent",
+            f"home = Path({str(empty_home)!r})",
+            f"cwd = Path({str(unrelated_cwd)!r})",
+            "found = {s.name: str(s.path) for s in discover_skills(home=home)}",
+            "for req in ('verify', 'systematic-debugging', 'system-harmonization'):",
+            "    assert req in found and 'isolated_site' in found[req], (req, found)",
+            "assert 'harness-harmonization' not in found, found",
+            "fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kw: None)))",
+            "agent = DarkwingAgent(home=home, cwd=str(cwd), client=fake_client, model='fake', "
+            "base_url='https://api.example.test/v1', enable_memory=False, enable_sessions=False)",
+            "try:",
+            "    assert '**system-harmonization**' in agent.system_prompt, 'missing from system_prompt'",
+            "    skill_path = found['system-harmonization']",
+            "    assert skill_path in agent.system_prompt, 'skill path missing from system_prompt'",
+            "    raw = agent.registry.dispatch('read_file', json.dumps({'path': skill_path}))",
+            "    rec = json.loads(raw)",
+            "    assert 'error' not in rec, rec",
+            "    assert 'System & Workflow Harmonization' in rec.get('content', ''), rec",
+            "    print('E2E_OK', sorted(found.keys()))",
+            "finally:",
+            "    agent.close()",
+        ]) + "\n",
+        encoding="utf-8",
     )
     env = os.environ.copy()
     env["DARKWING_HOME"] = str(empty_home)
     env["USERPROFILE"] = str(tmp_path / "clean_user")
     env["HOME"] = str(tmp_path / "clean_user")
+    env["PYTHONUTF8"] = "1"
     probe = subprocess.run(
-        [sys.executable, "-I", "-c", probe_code],
+        [sys.executable, "-I", str(probe_script)],
         cwd=str(unrelated_cwd),
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
         check=False,
     )
-    assert probe.returncode == 0, f"isolated wheel probe failed:\n{probe.stdout}\n{probe.stderr}"
-    assert "OK" in probe.stdout
+    assert probe.returncode == 0, f"isolated wheel E2E probe failed:\n{probe.stdout}\n{probe.stderr}"
+    assert "E2E_OK" in probe.stdout
 
 
 def test_memory_store_archived_count_distinguishes_archived_notes(tmp_path):

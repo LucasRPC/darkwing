@@ -82,7 +82,7 @@ DEFAULT_SCARS: tuple[tuple[str, str, str], ...] = (
     ),
 )
 
-_CODE_EXTS = (".py", ".cpp", ".cc", ".c", ".h", ".hpp", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".java")
+_CODE_EXTS = (".py", ".cpp", ".cc", ".c", ".h", ".hpp", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".java", ".md")
 
 
 def _summarize_json_structure(obj: Any) -> Optional[dict[str, str]]:
