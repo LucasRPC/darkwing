@@ -290,7 +290,7 @@ def _run_repl(
         nonlocal cached_engine_key
         sts = hub.statuses()
         cached_engine_key = None
-        for key in ("qwen4", "qwen", "strata"):
+        for key in ("qwen4", "qwen35", "qwen", "strata"):
             if (sts.get(key) or {}).get("state") == "ready":
                 cached_engine_key = key
                 break
@@ -311,7 +311,8 @@ def _run_repl(
         cur_sts = sts if sts is not None else _refresh_engine_state()
         from darkwing.runtime.local_qwen import has_managed_local_engines
 
-        managed_avail = bool(cached_engine_key) or has_managed_local_engines(cur_sts)
+        cur_catalog = hub.catalog(cur_sts)
+        managed_avail = bool(cached_engine_key) or bool(cur_catalog) or has_managed_local_engines(cur_sts)
         ui.render_banner(
             model=agent.settings.model,
             cwd=agent.cwd,
@@ -329,6 +330,7 @@ def _run_repl(
             web_on=_env_on("DARKWING_WEB_FETCH"),
             local_only=_env_on("DARKWING_LOCAL_ONLY") or bool(getattr(agent, "_force_local_only", False)),
             managed_engines_available=managed_avail,
+            engine_catalog=cur_catalog,
         )
 
     def _set_thinking_effort(mode: str) -> str:
@@ -599,15 +601,22 @@ def _run_repl(
                     ui.info("Usage: /profile list | /profile save <name> | /profile use <name> | /profile delete <name>", "dim #94a3b8")
                 continue
 
-            # Unified switcher: /use <saved-profile | qwen4 | qwen | flash | off> (or /engine)
-            if low.startswith("/use") or low.startswith("/engine"):
+            # Universal model/engine switcher: /load [name], /unload, /use <name|off>
+            if low == "/unload":
+                hub.stop_all()
+                cached_engine_key = None
+                ui.success("All local GPU engines stopped (VRAM freed).")
+                continue
+
+            if low.startswith("/load") or low.startswith("/use") or low.startswith("/engine"):
                 arg = line.split(None, 1)[1].strip() if len(line.split(None, 1)) > 1 else ""
                 arg_low = arg.lower()
-                if not arg or arg_low == "status":
-                    ui.render_engines(_refresh_engine_state(), agent.settings.model)
+                if not arg or arg_low in ("status", "list"):
+                    cur_sts = _refresh_engine_state()
+                    ui.render_engines(cur_sts, agent.settings.model, catalog=hub.catalog(cur_sts))
                     saved_profiles = list_profiles(home=agent.home)
                     if saved_profiles:
-                        ui.info(f"Saved profiles: {', '.join(saved_profiles.keys())} (use /use <profile> or /models)", "dim #94a3b8")
+                        ui.info(f"Saved profiles: {', '.join(saved_profiles.keys())} (use /load <profile> or /models)", "dim #94a3b8")
                     continue
                 if arg_low in ("off", "unload", "stop", "none"):
                     hub.stop_all()
@@ -635,7 +644,9 @@ def _run_repl(
                     continue
                 resolved = resolve_engine_key(arg_low)
                 if resolved is None:
-                    ui.error(f"Unknown profile or engine '{arg}'. Use /models, /setup, or /use qwen4 | qwen | flash | off")
+                    avail = [item["key"] for item in hub.catalog()]
+                    avail_hint = " | ".join(avail) if avail else "<profile>"
+                    ui.error(f"Unknown model or profile '{arg}'. Use /models, /setup, or /load {avail_hint}")
                     continue
                 _switch_local_engine(resolved)
                 continue

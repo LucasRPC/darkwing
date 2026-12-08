@@ -112,6 +112,16 @@ def extract_session_digest(
     return summary, files_str
 
 
+def _transcript_is_local_only(messages: list[dict[str, Any]]) -> bool:
+    """True if any user/system message in the transcript carries the [local-only] privacy marker."""
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        if "[local-only]" in _extract_text_content(m.get("content")).lower():
+            return True
+    return False
+
+
 def _is_compacted_transcript(msgs: list[dict[str, Any]]) -> bool:
     for m in msgs:
         if not isinstance(m, dict):
@@ -213,6 +223,7 @@ class SessionStore:
                     cwd TEXT NOT NULL DEFAULT '',
                     summary TEXT NOT NULL DEFAULT '',
                     edited_files TEXT NOT NULL DEFAULT '',
+                    local_only INTEGER NOT NULL DEFAULT 0,
                     updated_at REAL NOT NULL,
                     FOREIGN KEY(session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
                 );
@@ -222,6 +233,9 @@ class SessionStore:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
             if "revision" not in cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+            dcols = {r[1] for r in conn.execute("PRAGMA table_info(session_digests)").fetchall()}
+            if "local_only" not in dcols:
+                conn.execute("ALTER TABLE session_digests ADD COLUMN local_only INTEGER NOT NULL DEFAULT 0")
 
     def create_session(self, *, session_id: Optional[str] = None, title: str = "", model: str = "", cwd: str = "") -> str:
         sid = session_id or f"dw_{uuid.uuid4().hex[:12]}"
@@ -377,10 +391,11 @@ class SessionStore:
         expected_revision: Optional[int] = None,
         base_message_count: Optional[int] = None,
         pending_turn_id: Optional[str] = None,
+        local_only: bool = False,
     ) -> list[dict[str, Any]]:
         saved, _ = self.save_messages_with_revision(
             session_id, messages, title=title, model=model, cwd=cwd, expected_revision=expected_revision,
-            base_message_count=base_message_count, pending_turn_id=pending_turn_id,
+            base_message_count=base_message_count, pending_turn_id=pending_turn_id, local_only=local_only,
         )
         return saved
 
@@ -395,6 +410,7 @@ class SessionStore:
         expected_revision: Optional[int] = None,
         base_message_count: Optional[int] = None,
         pending_turn_id: Optional[str] = None,
+        local_only: bool = False,
     ) -> tuple[list[dict[str, Any]], int]:
         """Return the transcript and revision from the same committed transaction."""
         now = time.time()
@@ -505,19 +521,21 @@ class SessionStore:
                 title=resolved_title[:160],
                 cwd=cwd,
             )
+            digest_local_only = 1 if (local_only or _transcript_is_local_only(to_save)) else 0
             if digest_summary:
                 conn.execute(
                     """
-                    INSERT INTO session_digests (session_id, title, cwd, summary, edited_files, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO session_digests (session_id, title, cwd, summary, edited_files, local_only, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(session_id) DO UPDATE SET
                         title = excluded.title,
                         cwd = COALESCE(NULLIF(excluded.cwd, ''), session_digests.cwd),
                         summary = excluded.summary,
                         edited_files = excluded.edited_files,
+                        local_only = MAX(session_digests.local_only, excluded.local_only),
                         updated_at = excluded.updated_at
                     """,
-                    (session_id, resolved_title[:160], cwd, digest_summary, digest_files, now),
+                    (session_id, resolved_title[:160], cwd, digest_summary, digest_files, digest_local_only, now),
                 )
             conn.execute("COMMIT")
             return to_save, new_rev
@@ -577,7 +595,7 @@ class SessionStore:
                     """
                 ).fetchall()
                 if missing:
-                    inserts: list[tuple[str, str, str, str, str, float]] = []
+                    inserts: list[tuple[str, str, str, str, str, int, float]] = []
                     for srow in missing:
                         sid = str(srow["session_id"])
                         mrows = conn.execute(
@@ -602,6 +620,7 @@ class SessionStore:
                                 str(srow["cwd"] or ""),
                                 summ,
                                 files,
+                                1 if _transcript_is_local_only(msgs) else 0,
                                 float(srow["updated_at"] or time.time()),
                             ))
                     if inserts:
@@ -609,17 +628,22 @@ class SessionStore:
                             conn.executemany(
                                 """
                                 INSERT OR IGNORE INTO session_digests
-                                    (session_id, title, cwd, summary, edited_files, updated_at)
-                                VALUES (?, ?, ?, ?, ?, ?)
+                                    (session_id, title, cwd, summary, edited_files, local_only, updated_at)
+                                VALUES (?, ?, ?, ?, ?, ?, ?)
                                 """,
                                 inserts,
                             )
             rows = conn.execute(
-                "SELECT session_id, title, cwd, summary, edited_files, updated_at "
+                "SELECT session_id, title, cwd, summary, edited_files, local_only, updated_at "
                 "FROM session_digests ORDER BY updated_at DESC LIMIT ?",
                 (cap,),
             ).fetchall()
-        return [dict(r) for r in rows]
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["local_only"] = bool(d.get("local_only"))
+            out.append(d)
+        return out
 
     def record_call_trace(
         self,

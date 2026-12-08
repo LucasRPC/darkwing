@@ -233,10 +233,11 @@ def test_strata_and_qwen_web_switcher(tmp_path):
     app = create_app(cwd=str(tmp_path), home=tmp_path / ".dw", qwen=fq, strata=fs)
     cli = TestClient(app)
 
-    # 1) HTML includes Load Strata Flash button
+    # 1) HTML includes dynamic engine switcher (no hardcoded engine buttons)
     html = cli.get("/").text
-    assert "Load Strata Flash (125B)" in html
-    assert "Load Qwen (27B)" in html
+    assert 'id="engineSelect"' in html
+    assert "/api/engines/load" in html
+    assert "/api/engines/unload" in html
 
     # 2) Load Strata Flash switches agent to port 8080 / 65536
     r1 = cli.post("/api/strata/load")

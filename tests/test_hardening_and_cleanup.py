@@ -311,7 +311,8 @@ def test_web_ui_xss_thinking_sync_busy_409_and_vram_cache(tmp_path: Path, monkey
     # 1. Zero dynamic innerHTML interpolation for tool rows or thumbs
     assert "row.innerHTML" not in _INDEX_HTML
     assert "d.innerHTML" not in _INDEX_HTML
-    assert "Load Strata Flash (125B)" in _INDEX_HTML
+    assert 'id="engineSelect"' in _INDEX_HTML
+    assert "/api/engines/load" in _INDEX_HTML
 
     # 2. VRAM cache deduplicates rapid nvidia-smi calls
     clear_vram_cache()

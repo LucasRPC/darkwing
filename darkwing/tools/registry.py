@@ -416,6 +416,7 @@ class ToolRegistry:
             self.deferred_names.discard("code_mode")
         self.active_user_prompt: str = ""
         self.force_local_only: bool = False
+        self.allow_local_only_memory: bool = False
         self.supports_vision: bool = True
         self.todo_tracker = TodoTracker()
         self.code_kernel = CodeModeKernel(
@@ -647,6 +648,7 @@ class ToolRegistry:
                 content=str(args.get("content") or ""),
                 old_text=str(args.get("old_text") or ""),
                 cwd=self.cwd,
+                include_local_only=bool(self.allow_local_only_memory or self.force_local_only),
             )
         if name == "read_archive":
             sl = args.get("start_line")

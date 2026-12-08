@@ -1163,6 +1163,11 @@ class DarkwingAgent:
         turn_local_only = self._requires_local(turn_msgs, user_message)
         self.registry.active_user_prompt = user_message
         self.registry.force_local_only = turn_local_only
+        # Privacy boundary: local-only digests may ONLY be retrieved when this turn cannot send data to a cloud endpoint.
+        is_loopback_primary = parse_loopback_base(self.settings.base_url) is not None
+        self.registry.allow_local_only_memory = bool(
+            turn_local_only or (is_loopback_primary and not hybrid_router_enabled())
+        )
         self.registry.supports_vision = bool(self.settings.supports_vision)
         self._turn_counter += 1
         self.undo_mgr.begin_turn(f"turn-{self._turn_counter}", label=user_message[:100])
@@ -2015,6 +2020,7 @@ class DarkwingAgent:
                     expected_revision=turn_expected_rev,
                     base_message_count=turn_base_len,
                     pending_turn_id=pending_turn_id,
+                    local_only=turn_local_only,
                 )
                 if self._session_epoch == turn_epoch:
                     turn_msgs[:] = merged_msgs

@@ -247,10 +247,14 @@ def mask_aged_observations(
             if hasattr(archive_store, "put_many"):
                 digs = archive_store.put_many([(tname, content) for _, tname, content in need_archive])
                 for (p_pos, _, _), d in zip(need_archive, digs):
-                    archived_digests[p_pos] = str(d)[:12]
+                    d_str = str(d or "").strip()[:12]
+                    if d_str:
+                        archived_digests[p_pos] = d_str
             else:
                 for p_pos, tname, content in need_archive:
-                    archived_digests[p_pos] = str(archive_store.put(tname, content))[:12]
+                    d_str = str(archive_store.put(tname, content) or "").strip()[:12]
+                    if d_str:
+                        archived_digests[p_pos] = d_str
         except Exception:
             pass
 
@@ -259,7 +263,10 @@ def mask_aged_observations(
     masked_targets: list[str] = []
     for p_pos, (idx, tname, target, meta_parts, content, existing_digest) in enumerate(pending):
         digest = existing_digest or archived_digests.get(p_pos, "")
-        recall = f" | exact bytes: read_archive(digest='{digest}', mode='read'|'search')" if digest else ""
+        # Strict lossless invariant: never mask an observation without a confirmed archive recall handle.
+        if not digest:
+            continue
+        recall = f" | exact bytes: read_archive(digest='{digest}', mode='read'|'search')"
         tgt_s = f" {target!r}" if target else ""
         stub = f"[Masked observation ({tname}{tgt_s}; {', '.join(meta_parts)}){recall}]"
         if len(stub) >= len(content):

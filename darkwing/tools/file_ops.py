@@ -254,8 +254,7 @@ def write_file_tool(
             return json.dumps({"error": f"Could not snapshot {path}: {exc}"})
     before_issues = (collect_diagnostics(resolved, text=previous.decode("utf-8", errors="replace") if previous is not None else None)
                      if initial is not None and resolved.is_file() and diagnostics_enabled() else [])
-    if undo_mgr is not None:
-        undo_mgr.record_before_write(resolved)
+    newly_tracked = undo_mgr.record_before_write(resolved) if undo_mgr is not None else False
 
     try:
         resolved.parent.mkdir(parents=True, exist_ok=True)
@@ -270,6 +269,8 @@ def write_file_tool(
             # Match the native newline translation used by open(..., "w").
             publication = publish_patch(resolved, data, initial)
     except OSError as exc:
+        if undo_mgr is not None and newly_tracked:
+            undo_mgr.discard_uncommitted_write(resolved)
         return json.dumps({"error": f"Failed to write {path}: {exc}"})
     if undo_mgr is not None:
         undo_mgr.record_after_write(resolved, written=data)
@@ -438,9 +439,18 @@ def _apply_single_replace(raw: str, old_s: str, new_s: str, *, replace_all: bool
             ]
             if len(found) == 1:
                 idx = found[0]
+                orig_slice = [ln.rstrip("\r\n") for ln in work_lines[idx : idx + n]]
                 new_lines = norm_new.splitlines()
+                # Preserve the file's real untouched lines on every equal/context span; write ONLY changed lines!
+                merged_lines: list[str] = []
+                sm = difflib.SequenceMatcher(None, raw_old_lines, new_lines, autojunk=False)
+                for tag, i1, i2, j1, j2 in sm.get_opcodes():
+                    if tag == "equal":
+                        merged_lines.extend(orig_slice[i1:i2])
+                    elif tag in ("replace", "insert"):
+                        merged_lines.extend(new_lines[j1:j2])
                 trailing_nl = "\n" if work_lines[idx + n - 1].endswith("\n") else ""
-                replacement = "\n".join(new_lines) + trailing_nl
+                replacement = "\n".join(merged_lines) + trailing_nl
                 start = sum(map(len, work_lines[:idx]))
                 end = start + sum(map(len, work_lines[idx : idx + n]))
                 if "\r" not in raw:
@@ -472,6 +482,62 @@ def _publish_v4a_bytes(path: Path, expected: Optional[bytes], desired: Optional[
         path.unlink()
     elif desired != expected:
         publish_patch(path, desired, initial)
+
+
+def _apply_v4a_hunk(raw: str, hlines: list[str]) -> tuple[Optional[str], Optional[str]]:
+    """Apply a single V4A hunk with tolerant matching while preserving untouched ' ' context lines verbatim."""
+    old_lines = [hl[1:] for hl in hlines if hl.startswith((" ", "-"))]
+    new_lines = [hl[1:] for hl in hlines if hl.startswith((" ", "+"))]
+    if not old_lines:
+        return None, "old_string must be non-empty"
+    old_block = "\n".join(old_lines)
+    new_block = "\n".join(new_lines)
+
+    work = _norm_nl(raw)
+    if work.count(old_block) > 0:
+        # Exact match: every ' ' context line is already byte-identical to the file.
+        return _apply_single_replace(raw, old_block, new_block)
+
+    work_lines = work.splitlines(keepends=True)
+    n = len(old_lines)
+    passes: tuple[tuple[str, Any], ...] = (
+        ("trailing-whitespace", lambda s: s.rstrip("\r\n").rstrip()),
+        ("whitespace-tolerant", lambda s: s.strip()),
+        ("unicode-normalized", _norm_unicode_punct),
+    )
+    for pass_label, norm_fn in passes:
+        target_norm = [norm_fn(ln) for ln in old_lines]
+        work_norm = [norm_fn(ln) for ln in work_lines]
+        found = [
+            i for i in range(0, len(work_lines) - n + 1)
+            if work_norm[i : i + n] == target_norm
+        ]
+        if len(found) == 1:
+            idx = found[0]
+            orig_slice = [ln.rstrip("\r\n") for ln in work_lines[idx : idx + n]]
+            merged_lines: list[str] = []
+            oi = 0
+            for hl in hlines:
+                if hl.startswith(" "):
+                    merged_lines.append(orig_slice[oi])
+                    oi += 1
+                elif hl.startswith("-"):
+                    oi += 1
+                elif hl.startswith("+"):
+                    merged_lines.append(hl[1:])
+            trailing_nl = "\n" if work_lines[idx + n - 1].endswith("\n") else ""
+            replacement = "\n".join(merged_lines) + trailing_nl
+            start = sum(map(len, work_lines[:idx]))
+            end = start + sum(map(len, work_lines[idx : idx + n]))
+            if "\r" not in raw:
+                return raw[:start] + replacement + raw[end:], None
+            return _splice_ranges(raw, [(start, end)], replacement), None
+        if len(found) > 1:
+            ctx = _smart_recovery_context(work, old_block)
+            return None, f"Found {len(found)} {pass_label} matches for hunk. Provide more surrounding context.{ctx}"
+
+    ctx = _smart_recovery_context(work, old_block)
+    return None, f"old_string not found in file.{ctx}"
 
 
 def _apply_v4a_patch(patch_text: str, cwd: str, undo_mgr: Optional[TurnUndoManager] = None) -> dict[str, Any]:
@@ -541,9 +607,7 @@ def _apply_v4a_patch(patch_text: str, cwd: str, undo_mgr: Optional[TurnUndoManag
                 original_text, _ = _decode_text_preserve(originals[resolved])
                 before_issues[resolved] = collect_diagnostics(resolved, text=_norm_nl(original_text))
             for h_idx, hlines in enumerate(op["hunks"], 1):
-                old_block = "\n".join(hl[1:] for hl in hlines if hl.startswith((" ", "-")))
-                new_block = "\n".join(hl[1:] for hl in hlines if hl.startswith((" ", "+")))
-                work_next, err = _apply_single_replace(work, old_block, new_block)
+                work_next, err = _apply_v4a_hunk(work, hlines)
                 if err is not None:
                     return {"error": f"V4A patch aborted atomically (no files modified): {op['path']} hunk #{h_idx}: {err}"}
                 if work_next is not None:
@@ -557,11 +621,12 @@ def _apply_v4a_patch(patch_text: str, cwd: str, undo_mgr: Optional[TurnUndoManag
 
     # Phase 2: snapshot originals and write with rollback guard
     published: list[Path] = []
+    newly_tracked_paths: list[Path] = []
     all_diags: dict[str, list[str]] = {}
     try:
         for resolved, desired in staged.items():
-            if undo_mgr is not None:
-                undo_mgr.record_before_write(resolved)
+            if undo_mgr is not None and undo_mgr.record_before_write(resolved):
+                newly_tracked_paths.append(resolved)
             _publish_v4a_bytes(resolved, originals[resolved], desired)
             if undo_mgr is not None:
                 undo_mgr.record_after_write(resolved, written=desired)
@@ -571,6 +636,10 @@ def _apply_v4a_patch(patch_text: str, cwd: str, undo_mgr: Optional[TurnUndoManag
                 if d:
                     all_diags[str(resolved)] = d
     except Exception as exc:
+        if undo_mgr is not None:
+            for untracked_p in newly_tracked_paths:
+                if untracked_p not in published:
+                    undo_mgr.discard_uncommitted_write(untracked_p)
         # Never undo someone else's edit, including changes to the target of the failure.
         errors: dict[str, str] = {}
         for path in reversed(published):
@@ -664,11 +733,12 @@ def patch_tool(
         written = work.encode(file_enc)
     except UnicodeEncodeError:
         return json.dumps({"error": f"Replacement cannot be represented in {file_enc} for {path}; file unchanged"})
-    if undo_mgr is not None:
-        undo_mgr.record_before_write(resolved)
+    newly_tracked = undo_mgr.record_before_write(resolved) if undo_mgr is not None else False
     try:
         publication = publish_patch(resolved, written, initial)
     except OSError as exc:
+        if undo_mgr is not None and newly_tracked:
+            undo_mgr.discard_uncommitted_write(resolved)
         return json.dumps({"error": f"Could not publish patch for {path}: {exc}"})
     if undo_mgr is not None:
         undo_mgr.record_after_write(resolved, written=written)

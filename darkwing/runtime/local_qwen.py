@@ -697,6 +697,106 @@ class Qwen4Control(_BaseLocalControl):
         return out
 
 
+QWEN35_PORT = 8086
+QWEN35_ALIAS = "qwen3.5-9b-ud-q4_k_xl"
+QWEN35_SERVER = (
+    LAB_ROOT
+    / "llamAmpere-v0.8.1.2"
+    / "llamampere-v0.8.1.2-windows-x86_64-cuda12-server"
+    / "llama-server.exe"
+)
+QWEN35_MODEL = LAB_ROOT / "models" / "qwen3.5-9b" / "Qwen3.5-9B-UD-Q4_K_XL.gguf"
+QWEN35_MMPROJ = LAB_ROOT / "models" / "qwen3.5-9b" / "mmproj-F16.gguf"
+
+
+def _resolve_qwen35_server() -> Path:
+    env_bin = os.environ.get("DARKWING_QWEN35_SERVER", "").strip()
+    if env_bin:
+        return Path(env_bin)
+    if QWEN35_SERVER.is_file():
+        return QWEN35_SERVER
+    return SERVER
+
+
+def _resolve_qwen35_model() -> Path:
+    env_m = os.environ.get("DARKWING_QWEN35_MODEL_PATH", "").strip()
+    if env_m:
+        return Path(env_m)
+    return QWEN35_MODEL
+
+
+def _resolve_qwen35_mmproj() -> Path | None:
+    if os.environ.get("DARKWING_QWEN35_NO_VISION", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    env_mm = os.environ.get("DARKWING_QWEN35_MMPROJ_PATH", "").strip()
+    p = Path(env_mm) if env_mm else QWEN35_MMPROJ
+    return p if p.is_file() else None
+
+
+class Qwen35Control(_BaseLocalControl):
+    """Lightweight local Qwen3.5-9B (UD-Q4_K_XL + mmproj-F16, ~8 GB VRAM, 32K q8_0 KV) controller."""
+
+    backend_name = "qwen35"
+    display_name = "Qwen3.5-9B (32K + Vision)"
+    exit_label = "llama-server (Qwen3.5-9B)"
+    log_filename = "llama-qwen35.log"
+    default_timeout = 90.0
+
+    def __init__(self, port: int = QWEN35_PORT, state_root: Path | None = None) -> None:
+        super().__init__(port, state_root or (get_darkwing_home() / "qwen35-server"))
+
+    def is_installed(self) -> bool:
+        return _resolve_qwen35_server().is_file() and _resolve_qwen35_model().is_file()
+
+    def _is_healthy(self) -> bool:
+        served = _query_served_models(self.port, timeout=1.0)
+        if not served:
+            return False
+        want = os.environ.get("DARKWING_QWEN35_ALIAS", QWEN35_ALIAS).strip() or QWEN35_ALIAS
+        return want in served or any("qwen3.5" in m.lower() for m in served)
+
+    def _build_command(self) -> list[str]:
+        srv = _resolve_qwen35_server()
+        mdl = _resolve_qwen35_model()
+        mmproj = _resolve_qwen35_mmproj()
+        alias = os.environ.get("DARKWING_QWEN35_ALIAS", QWEN35_ALIAS).strip() or QWEN35_ALIAS
+        ctx = _env_int("DARKWING_QWEN35_CTX", 32768, minimum=4096)
+        cmd = [
+            str(srv),
+            "-m", str(mdl),
+            "--alias", alias,
+            "--host", "127.0.0.1",
+            "--port", str(self.port),
+            "-ngl", "99",
+            "-c", ctx,
+            "-ctk", "q8_0",
+            "-ctv", "q8_0",
+            "-fa", "on",
+            "--jinja",
+            "-np", "1",
+        ]
+        if mmproj is not None:
+            cmd.extend(["--mmproj", str(mmproj)])
+        return cmd
+
+    def _validate_command(self, cmd: list[str]) -> str | None:
+        srv = _resolve_qwen35_server()
+        mdl = _resolve_qwen35_model()
+        if not srv.is_file():
+            return f"Missing llama-server binary: {srv}"
+        if not mdl.is_file():
+            return f"Missing Qwen3.5-9B GGUF: {mdl}"
+        return None
+
+    def _enrich_ready(self, out: dict, cmd: list[str]) -> dict:
+        out["model"] = os.environ.get("DARKWING_QWEN35_ALIAS", QWEN35_ALIAS).strip() or QWEN35_ALIAS
+        out["n_ctx"] = int(_env_int("DARKWING_QWEN35_CTX", 32768, minimum=4096))
+        out["kv_cache"] = "q8_0"
+        out["max_output_tokens"] = 8192
+        out["vision_enabled"] = _resolve_qwen35_mmproj() is not None
+        return out
+
+
 ENGINE_SPECS: dict[str, dict[str, object]] = {
     "qwen4": {
         "key": "qwen4",
@@ -708,7 +808,19 @@ ENGINE_SPECS: dict[str, dict[str, object]] = {
         "max_output_tokens": 32768,
         "kv": "int8",
         "speed": "~260–308 tok/s",
-        "note": "256K int8 KV · Strata v0.2.29 DFlash2 · CPU Vision · Best daily driver",
+        "note": "256K int8 KV · Strata v0.2.29 DFlash2 · Vision · Flagship coder",
+    },
+    "qwen35": {
+        "key": "qwen35",
+        "label": "Qwen3.5 9B",
+        "short": "Qwen3.5 9B",
+        "model": QWEN35_ALIAS,
+        "port": QWEN35_PORT,
+        "context_length": 32768,
+        "max_output_tokens": 8192,
+        "kv": "q8_0",
+        "speed": "~118 tok/s",
+        "note": "32K q8_0 KV · ~8 GB VRAM · Native Vision · Gaming-friendly",
     },
     "qwen": {
         "key": "qwen",
@@ -742,6 +854,13 @@ ENGINE_ALIASES: dict[str, str] = {
     "35b": "qwen4",
     "qwen4-35b": "qwen4",
     "qwen4-35b-a3b": "qwen4",
+    "qwen35": "qwen35",
+    "qwen3.5": "qwen35",
+    "qwen3.5-9b": "qwen35",
+    "q35": "qwen35",
+    "9b": "qwen35",
+    "small": "qwen35",
+    "light": "qwen35",
     "qwen": "qwen",
     "huihui": "qwen",
     "qwen27": "qwen",
@@ -753,6 +872,8 @@ ENGINE_ALIASES: dict[str, str] = {
     "125b": "strata",
     "flash-next": "strata",
 }
+
+ENGINE_ORDER: tuple[str, ...] = ("qwen4", "qwen35", "qwen", "strata")
 
 
 def resolve_engine_key(name: str) -> str | None:
@@ -767,7 +888,7 @@ def has_managed_local_engines(statuses: dict[str, dict] | None = None) -> bool:
                 return True
     return any(
         p.is_file()
-        for p in (QWEN4_CONFIG, QWEN4_SERVER, STRATA_CONFIG, STRATA_SERVER, SERVER)
+        for p in (QWEN4_CONFIG, QWEN4_SERVER, QWEN35_MODEL, STRATA_CONFIG, STRATA_SERVER, SERVER)
     )
 
 
@@ -775,56 +896,94 @@ _GPU_SWITCH_LOCK = threading.Lock()
 
 
 class LocalEngineHub:
-    """Single-GPU coordinator over Qwen4-35B-A3B, Qwen3.8-27B, and Strata Flash-Next 125B.
-
-    Enforces VRAM mutual exclusion across all three 24 GB models on RTX 3090 (both
-    across threads in-process and across separate CLI/Web processes via a lock file).
-    """
+    """Single-GPU coordinator over installed local managed runtimes (VRAM mutually exclusive)."""
 
     def __init__(
         self,
         *,
         qwen4: Qwen4Control | None = None,
+        qwen35: Qwen35Control | None = None,
         qwen: QwenControl | None = None,
         strata: StrataControl | None = None,
         lock_root: Path | None = None,
     ) -> None:
         self.qwen4 = qwen4 or Qwen4Control()
+        self.qwen35 = qwen35 or Qwen35Control()
         self.qwen = qwen or QwenControl()
         self.strata = strata or StrataControl()
         self._lock_root = lock_root or (get_darkwing_home() / "gpu-switch")
 
-    def controller(self, key: str) -> Qwen4Control | QwenControl | StrataControl:
+    def controller(self, key: str) -> _BaseLocalControl:
         resolved = resolve_engine_key(key)
         if resolved == "qwen4":
             return self.qwen4
+        if resolved == "qwen35":
+            return self.qwen35
         if resolved == "qwen":
             return self.qwen
         if resolved == "strata":
             return self.strata
-        raise ValueError(f"Unknown local engine: {key!r} (expected qwen4, qwen, or strata)")
+        raise ValueError(f"Unknown local engine: {key!r} (expected one of: {', '.join(ENGINE_ORDER)})")
+
+    def is_installed(self, key: str) -> bool:
+        ctrl = self.controller(key)
+        if hasattr(ctrl, "is_installed"):
+            try:
+                return bool(ctrl.is_installed())
+            except Exception:
+                return False
+        try:
+            return ctrl._validate_command(ctrl._build_command()) is None
+        except Exception:
+            return False
 
     def statuses(self) -> dict[str, dict]:
         from concurrent.futures import ThreadPoolExecutor
 
-        ctrls = {"qwen4": self.qwen4, "qwen": self.qwen, "strata": self.strata}
-        with ThreadPoolExecutor(max_workers=3) as ex:
+        ctrls = {k: self.controller(k) for k in ENGINE_ORDER}
+        with ThreadPoolExecutor(max_workers=len(ENGINE_ORDER)) as ex:
             futs = {k: ex.submit(c.status) for k, c in ctrls.items()}
             return {k: fut.result() for k, fut in futs.items()}
 
+    def catalog(self, statuses: dict[str, dict] | None = None) -> list[dict[str, object]]:
+        """Return only locally installed or currently active managed engines (clean, zero phantom entries)."""
+        sts = statuses if statuses is not None else self.statuses()
+        items: list[dict[str, object]] = []
+        for key in ENGINE_ORDER:
+            st = dict(sts.get(key) or {"state": "off"})
+            installed = self.is_installed(key)
+            if not installed and st.get("state") not in ("ready", "loading"):
+                continue
+            spec = ENGINE_SPECS[key]
+            items.append({
+                "key": key,
+                "label": str(spec["label"]),
+                "short": str(spec["short"]),
+                "model": str(st.get("model") or spec["model"]),
+                "port": int(getattr(self.controller(key), "port", spec["port"])),
+                "context_length": int(st.get("n_ctx") or spec["context_length"]),
+                "kv": str(spec["kv"]),
+                "speed": str(spec["speed"]),
+                "note": str(spec["note"]),
+                "state": str(st.get("state") or "off"),
+                "owned": bool(st.get("owned", False)),
+                "installed": installed,
+            })
+        return items
+
     def active_engine(self) -> tuple[str | None, dict | None]:
         sts = self.statuses()
-        for key in ("qwen4", "qwen", "strata"):
+        for key in ENGINE_ORDER:
             if sts[key].get("state") == "ready":
                 return key, sts[key]
-        for key in ("qwen4", "qwen", "strata"):
+        for key in ENGINE_ORDER:
             if sts[key].get("state") == "loading":
                 return key, sts[key]
         return None, None
 
     def stop_others(self, keep_key: str) -> None:
         keep = resolve_engine_key(keep_key)
-        for key in ("qwen4", "qwen", "strata"):
+        for key in ENGINE_ORDER:
             if key == keep:
                 continue
             ctrl = self.controller(key)
@@ -863,8 +1022,4 @@ class LocalEngineHub:
 
     def stop_all(self) -> dict[str, dict]:
         with _GPU_SWITCH_LOCK, _start_lock(self._lock_root):
-            return {
-                "qwen4": self.qwen4.stop(),
-                "qwen": self.qwen.stop(),
-                "strata": self.strata.stop(),
-            }
+            return {k: self.controller(k).stop() for k in ENGINE_ORDER}

@@ -62,6 +62,10 @@ class UndoRequest(BaseModel):
     turns: int = 1
 
 
+class EngineLoadRequest(BaseModel):
+    engine: str
+
+
 class ResumeRequest(BaseModel):
     session_id: str
 
@@ -267,18 +271,17 @@ _INDEX_HTML = r"""<!doctype html>
 <main id="dropzone">
   <header>
     <button id="menuBtn" aria-controls="sessionMenu" aria-expanded="false" onclick="setMenu(!document.body.classList.contains('menu-open'))">Sessions &amp; tools</button>
-    <span class="badge" id="qwenBadge">Qwen: checking...</span>
+    <span class="badge" id="qwenBadge">Model: checking...</span>
     <span class="badge" id="gpuBadge">GPU: --</span>
     <span class="badge" id="ctxBadge">CTX: 0 / 131k (0%)</span>
     <span class="badge" id="mdBadge">DARKWING.md: --</span>
     <span class="badge" id="cwdBadge">cwd</span>
-    <div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">
+    <div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
       <button class="primary" onclick="openProviderModal()">Models &amp; Providers</button>
-      <span id="managedEngineBtns" style="display:none;gap:6px;flex-wrap:wrap">
-        <button onclick="modelAction('qwen4','load')">Load Qwen4 35B (256K)</button>
-        <button onclick="modelAction('strata','load')">Load Strata Flash (125B)</button>
-        <button onclick="modelAction('qwen','load')">Load Qwen (27B)</button>
-        <button onclick="modelAction('model','unload')">Unload</button>
+      <span id="managedEngineBtns" style="display:none;gap:6px;flex-wrap:wrap;align-items:center">
+        <select id="engineSelect" aria-label="Local model" style="max-width:220px"></select>
+        <button id="engineLoadBtn" onclick="loadSelectedEngine()">Load</button>
+        <button id="engineUnloadBtn" onclick="unloadLocalEngines()" style="display:none">Unload</button>
       </span>
     </div>
   </header>
@@ -693,20 +696,37 @@ async function toggleWebFetch(on) {
   await fetch('/api/web-fetch?enabled=' + (on ? 'true' : 'false'), { method: 'POST' });
 }
 
-async function modelAction(backend, act) {
+async function loadSelectedEngine() {
+  const sel = document.getElementById('engineSelect');
+  const key = sel && sel.value ? sel.value : '';
+  if (!key) return;
+  const label = (sel.options[sel.selectedIndex] && sel.options[sel.selectedIndex].dataset.label) || key;
   const b = document.getElementById('qwenBadge');
-  const label = backend === 'qwen4' ? 'Qwen4 35B-A3B' : (backend === 'strata' ? 'Strata Flash 125B' : (backend === 'qwen' ? 'Qwen 27B' : 'Model'));
-  b.textContent = act === 'load' ? `${label}: loading...` : 'Model: stopping...';
+  b.textContent = `${label}: loading...`;
   b.className = 'badge';
   try {
-    const endpoint = act === 'unload' ? '/api/model/unload' : `/api/${backend}/load`;
-    const r = await fetch(endpoint, { method: 'POST' });
+    const r = await fetch('/api/engines/load', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ engine: key }),
+    });
     if (!r.ok) {
       const err = await r.json().catch(() => ({ detail: r.statusText }));
-      appendMsg('assistant', `[${label} ${act} failed] ${err.detail || r.statusText}`);
+      appendMsg('assistant', `[${label} load failed] ${err.detail || r.statusText}`);
     }
   } catch (e) {
-    appendMsg('assistant', `[${label} ${act} error] ${e}`);
+    appendMsg('assistant', `[${label} load error] ${e}`);
+  }
+  refreshStatus();
+}
+async function unloadLocalEngines() {
+  const b = document.getElementById('qwenBadge');
+  b.textContent = 'Model: stopping...';
+  b.className = 'badge';
+  try {
+    await fetch('/api/engines/unload', { method: 'POST' });
+  } catch (e) {
+    appendMsg('assistant', `[Unload error] ${e}`);
   }
   refreshStatus();
 }
@@ -770,38 +790,48 @@ async function refreshStatus() {
     document.getElementById('ver').textContent = 'v' + s.version;
     document.getElementById('cwdBadge').textContent = s.cwd;
     const qb = document.getElementById('qwenBadge');
-    const stQwen4 = (s.qwen4 && s.qwen4.state) || 'off';
-    const stStrata = (s.strata && s.strata.state) || 'off';
-    const stQwen = (s.qwen && s.qwen.state) || 'off';
+    const engines = Array.isArray(s.engines) ? s.engines : [];
+    const activeEng = engines.find(e => e.state === 'ready') || engines.find(e => e.state === 'loading');
     const ctxK = Math.round((s.context_length || 65536) / 1024);
-    if (stQwen4 === 'ready') {
-      qb.textContent = `Qwen4 35B: ready (${ctxK}k+Vision)`;
-      qb.className = 'badge ok';
-    } else if (stQwen4 === 'loading') {
-      qb.textContent = 'Qwen4 35B: loading...';
-      qb.className = 'badge';
-    } else if (stStrata === 'ready') {
-      qb.textContent = `Strata Flash 125B: ready (${ctxK}k)`;
-      qb.className = 'badge ok';
-    } else if (stStrata === 'loading') {
-      qb.textContent = 'Strata Flash 125B: loading...';
-      qb.className = 'badge';
-    } else if (stQwen === 'ready') {
-      qb.textContent = `Qwen 27B: ready (${ctxK}k+Vision)`;
-      qb.className = 'badge ok';
-    } else if (stQwen === 'loading') {
-      qb.textContent = 'Qwen 27B: loading...';
-      qb.className = 'badge';
+    if (activeEng) {
+      if (activeEng.state === 'ready') {
+        qb.textContent = `${activeEng.short}: ready (${ctxK}k)`;
+        qb.className = 'badge ok';
+      } else {
+        qb.textContent = `${activeEng.short}: loading...`;
+        qb.className = 'badge';
+      }
     } else if (s.model) {
       const pfx = s.profile ? `${s.profile} · ` : (s.provider ? `${s.provider}: ` : '');
       qb.textContent = `${pfx}${s.model} (${ctxK}k)`;
       qb.className = 'badge ok';
     } else {
-      qb.textContent = `Model: ${stQwen}`;
+      qb.textContent = 'Model: offline';
       qb.className = 'badge off';
     }
     const meb = document.getElementById('managedEngineBtns');
-    if (meb) meb.style.display = s.managed_engines_available ? 'flex' : 'none';
+    const sel = document.getElementById('engineSelect');
+    const unloadBtn = document.getElementById('engineUnloadBtn');
+    if (meb && sel) {
+      if (engines.length > 0) {
+        const prevVal = sel.value;
+        sel.innerHTML = '';
+        for (const eng of engines) {
+          const opt = document.createElement('option');
+          opt.value = eng.key;
+          opt.dataset.label = eng.label;
+          const dot = eng.state === 'ready' ? '● ' : (eng.state === 'loading' ? '◐ ' : '○ ');
+          opt.textContent = `${dot}${eng.label} (${Math.round((eng.context_length || 32768) / 1024)}k)`;
+          sel.appendChild(opt);
+        }
+        if (prevVal && engines.some(e => e.key === prevVal)) sel.value = prevVal;
+        else if (activeEng) sel.value = activeEng.key;
+        meb.style.display = 'flex';
+        if (unloadBtn) unloadBtn.style.display = activeEng ? 'inline-block' : 'none';
+      } else {
+        meb.style.display = 'none';
+      }
+    }
     const gb = document.getElementById('gpuBadge');
     if (s.gpu && s.gpu.total_mib) gb.textContent = `VRAM: ${s.gpu.used_mib}/${s.gpu.total_mib} MiB (${s.gpu.temp_c}°C)`;
     const mb = document.getElementById('mdBadge');
@@ -1064,15 +1094,17 @@ def create_app(
         sessions = dw_agent.session_store.list_sessions(15) if dw_agent.session_store else []
         sts = hub.statuses()
         q4_status = sts["qwen4"]
+        q35_status = sts["qwen35"]
         q_status = sts["qwen"]
         s_status = sts["strata"]
-        if q4_status.get("state") == "off" and q_status.get("state") == "off" and s_status.get("state") == "off":
+        if all(st.get("state") == "off" for st in sts.values()):
             from darkwing.runtime.llamacpp_guard import is_loopback_listening
             if is_loopback_listening(dw_agent.settings.base_url):
                 q_status = {"state": "ready", "owned": False}
         from darkwing.runtime.local_qwen import has_managed_local_engines
 
-        managed_avail = has_managed_local_engines({"qwen4": q4_status, "qwen": q_status, "strata": s_status})
+        engine_catalog = hub.catalog(sts)
+        managed_avail = bool(engine_catalog) or has_managed_local_engines(sts)
         return {
             "version": __version__,
             "cwd": dw_agent.cwd,
@@ -1088,7 +1120,9 @@ def create_app(
             "enable_thinking": bool(dw_agent.settings.enable_thinking),
             "thinking_effort": dw_agent.settings.thinking_effort,
             "managed_engines_available": managed_avail,
+            "engines": engine_catalog,
             "qwen4": q4_status,
+            "qwen35": q35_status,
             "qwen": q_status,
             "strata": s_status,
             "gpu": _query_gpu_vram(),
@@ -1224,8 +1258,18 @@ def create_app(
     def _load_engine(key: str) -> dict[str, Any]:
         try:
             return hub.switch_to(key, agent=dw_agent)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/engines/load")
+    def api_engines_load(req: EngineLoadRequest) -> dict[str, Any]:
+        return _load_engine(req.engine)
+
+    @app.post("/api/engines/unload")
+    def api_engines_unload() -> dict[str, Any]:
+        return hub.stop_all()
 
     @app.post("/api/qwen4/load")
     def api_qwen4_load() -> dict[str, Any]:

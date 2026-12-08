@@ -287,12 +287,12 @@ class MemoryStore:
             conn.execute(
                 "CREATE VIRTUAL TABLE memory_fts USING fts5("
                 "content, target UNINDEXED, tier UNINDEXED, entry_hash UNINDEXED, "
-                "session_id UNINDEXED, cwd UNINDEXED, updated_at UNINDEXED, "
+                "session_id UNINDEXED, cwd UNINDEXED, local_only UNINDEXED, updated_at UNINDEXED, "
                 "tokenize='porter unicode61')"
             )
             self._fts_conn = conn
         conn = self._fts_conn
-        rows_to_insert: list[tuple[str, str, str, str, str, str, float]] = []
+        rows_to_insert: list[tuple[str, str, str, str, str, str, int, float]] = []
         seen_hashes: set[tuple[str, str, str]] = set()
         sources = (
             ("memory", "active", self.memory_path),
@@ -307,26 +307,27 @@ class MemoryStore:
                 if key in seen_hashes:
                     continue
                 seen_hashes.add(key)
-                rows_to_insert.append((entry, tgt, tier, h, "", "", 0.0))
+                rows_to_insert.append((entry, tgt, tier, h, "", "", 0, 0.0))
         for dig in self._load_session_digests():
             summary = str(dig.get("summary") or "").strip()
             if not summary:
                 continue
             sid = str(dig.get("session_id") or "")
             scwd = str(dig.get("cwd") or "")
+            slocal = 1 if dig.get("local_only") else 0
             upd = float(dig.get("updated_at") or 0.0)
             h = hashlib.sha256(f"{sid}|{summary}".encode("utf-8", errors="replace")).hexdigest()[:16]
             key = ("sessions", "session", h)
             if key in seen_hashes:
                 continue
             seen_hashes.add(key)
-            rows_to_insert.append((summary, "sessions", "session", h, sid, scwd, upd))
+            rows_to_insert.append((summary, "sessions", "session", h, sid, scwd, slocal, upd))
         with conn:
             conn.execute("DELETE FROM memory_fts")
             if rows_to_insert:
                 conn.executemany(
-                    "INSERT INTO memory_fts (content, target, tier, entry_hash, session_id, cwd, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO memory_fts (content, target, tier, entry_hash, session_id, cwd, local_only, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     rows_to_insert,
                 )
         self._last_synced_fp = fp
@@ -339,6 +340,7 @@ class MemoryStore:
         target: str = "all",
         include_archived: bool = True,
         include_sessions: bool = True,
+        include_local_only: bool = False,
         cwd: str | None = None,
         limit: int = 5,
     ) -> dict[str, Any]:
@@ -375,9 +377,11 @@ class MemoryStore:
             where_parts.append("tier = 'active'")
         elif not include_sessions and t != "sessions":
             where_parts.append("tier != 'session'")
+        if not include_local_only:
+            where_parts.append("local_only = 0")
         where_sql = " AND ".join(where_parts)
         sql = (
-            f"SELECT content, target, tier, session_id, cwd, updated_at, bm25(memory_fts) AS bm25_score "
+            f"SELECT content, target, tier, session_id, cwd, local_only, updated_at, bm25(memory_fts) AS bm25_score "
             f"FROM memory_fts WHERE {where_sql} ORDER BY bm25_score ASC LIMIT ?"
         )
 
@@ -400,7 +404,7 @@ class MemoryStore:
             except OSError:
                 norm_cwd = str(cwd).replace("\\", "/").rstrip("/").lower()
         ranked: list[tuple[float, dict[str, Any]]] = []
-        for content, rtgt, rtier, rsid, rcwd, rupd, bm25_val in rows:
+        for content, rtgt, rtier, rsid, rcwd, rlocal, rupd, bm25_val in rows:
             # SQLite bm25() returns more negative = stronger match; flip sign to positive relevance
             score = max(0.01, -float(bm25_val or 0.0))
             low_c = str(content).lower()
@@ -427,6 +431,8 @@ class MemoryStore:
                 item["session_id"] = rsid
             if rcwd:
                 item["cwd"] = rcwd
+            if rlocal:
+                item["local_only"] = True
             if rupd:
                 item["updated_at"] = round(float(rupd), 1)
             ranked.append((score, item))

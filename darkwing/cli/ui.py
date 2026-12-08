@@ -53,11 +53,9 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/profile save", "Save active model as a named profile: /profile save <name>"),
     ("/profile use", "Switch to a saved profile: /profile use <name>"),
     ("/profile delete", "Delete a saved profile: /profile delete <name>"),
-    ("/use", "Switch to any saved profile or local engine (/use <profile|qwen4|qwen|flash|off>)"),
-    ("/use qwen4", "Load Qwen4 35B-A3B (256K int8 · ~280 tok/s · Native MTP + Vision)"),
-    ("/use qwen", "Load Qwen3.8 27B (128K turbo4 · GPU Vision · Low RAM)"),
-    ("/use flash", "Load Strata Flash-Next 125B (64K k8v4 · Hard algorithmic ceiling)"),
-    ("/use off", "Stop all local GPU engines and free VRAM"),
+    ("/load", "List or load any installed local model / saved profile (/load [name])"),
+    ("/unload", "Stop any running local managed model and free GPU VRAM"),
+    ("/use", "Switch active model, saved profile, or local engine (/use <name|off>)"),
     ("/status", "Full Flight Deck X-ray: GPU, Context gauge, MMU, Undo & safety flags"),
     ("/thoughts", "Inspect the full <think> reasoning trace from the last turn"),
     ("/trace", "Inspect the full tool-call timeline & timings from the last turn"),
@@ -84,9 +82,7 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/init", "Create or refresh DARKWING.md in project root (/init --force)"),
     ("/sharpen", "Rewrite a terse prompt or toggle auto-sharpen (on|off)"),
     ("/compress", "Compact older conversation turns cleanly"),
-    ("/qwen4 load", "Alias for /use qwen4 (Strata qwen4-opt 256K)"),
-    ("/qwen load", "Alias for /use qwen (Qwen3.8-27B llamAmpere)"),
-    ("/strata load", "Alias for /use flash (Strata Flash-Next 125B)"),
+    ("/refine", "Audit recent traces for recurring friction (/refine [export|<dir>])"),
     ("/model", "Show or switch custom model/endpoint: /model <name> [base_url]"),
     ("/memory", "Inspect persistent MEMORY.md & USER.md"),
     ("/skills", "List discovered Markdown skills"),
@@ -454,6 +450,7 @@ class DarkwingUI:
         web_on: bool = False,
         local_only: bool = False,
         managed_engines_available: bool = True,
+        engine_catalog: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         branch, dirty = _git_info(cwd)
         gpu = _gpu_metrics()
@@ -476,18 +473,29 @@ class DarkwingUI:
         brand.append("  ·  Flight Deck", style="dim #64748b")
         self.console.print(Rule(brand, style="#1e3a5f", align="left"))
 
-        # Local engine fleet strip (hidden cleanly on fresh installs without managed runtimes)
+        # Local engine fleet strip (dynamic — shows ONLY installed or running local models)
         if managed_engines_available:
-            fleet = Text("  Engines   ", style="dim #64748b")
-            engine_pills = [
-                ("qwen4", "Qwen4 35B · 256K", "#38bdf8"),
-                ("qwen", "Qwen 27B · 128K", "#4ade80"),
-                ("strata", "Flash 125B · 64K", "#c084fc"),
-            ]
-            for idx, (ekey, label, accent) in enumerate(engine_pills):
+            fleet = Text("  Models    ", style="dim #64748b")
+            accent_by_key = {"qwen4": "#38bdf8", "qwen35": "#22d3ee", "qwen": "#4ade80", "strata": "#c084fc"}
+            if engine_catalog is not None:
+                engine_pills = [
+                    (
+                        str(item["key"]),
+                        f"{item['short']} · {int(item['context_length']) // 1024}K",
+                        accent_by_key.get(str(item["key"]), "#38bdf8"),
+                        str(item.get("state") or "off"),
+                    )
+                    for item in engine_catalog
+                ]
+            else:
+                engine_pills = [
+                    (k, f"{ENGINE_SPECS[k]['short']} · {int(ENGINE_SPECS[k]['context_length']) // 1024}K", accent_by_key.get(k, "#38bdf8"), str((engine_statuses.get(k) or {}).get("state", "off")))
+                    for k in ("qwen4", "qwen35", "qwen", "strata")
+                    if k in engine_statuses
+                ]
+            for idx, (_ekey, label, accent, st) in enumerate(engine_pills):
                 if idx:
                     fleet.append("   │   ", style="dim #334155")
-                st = str((engine_statuses.get(ekey) or {}).get("state", "off"))
                 if st == "ready":
                     fleet.append("● ", style=f"bold {accent}")
                     fleet.append(label, style=f"bold {accent}")
@@ -497,7 +505,8 @@ class DarkwingUI:
                 else:
                     fleet.append("○ ", style="dim #475569")
                     fleet.append(label, style="dim #64748b")
-            self.console.print(fleet)
+            if engine_pills:
+                self.console.print(fleet)
         else:
             hint = Text("  Providers ", style="dim #64748b")
             hint.append("/setup", style="bold #38bdf8")
@@ -563,7 +572,7 @@ class DarkwingUI:
 
         self.console.print(meta)
         rail = Text(
-            "  /use qwen4  ·  @file  ·  !cmd  ·  /paste  ·  /status  ·  /help   │   ^T think · ^O trace · Esc cancel",
+            "  /load  ·  /models  ·  @file  ·  !cmd  ·  /paste  ·  /status  ·  /help   │   ^T think · ^O trace · Esc cancel",
             style="dim #64748b",
         )
         self.console.print(rail)
@@ -601,6 +610,8 @@ class DarkwingUI:
 
         if active_engine == "qwen4":
             eng_html = "<bottom-toolbar.q4>● Qwen4 35B</bottom-toolbar.q4>"
+        elif active_engine == "qwen35":
+            eng_html = "<bottom-toolbar.ok>● Qwen3.5 9B</bottom-toolbar.ok>"
         elif active_engine == "strata":
             eng_html = "<bottom-toolbar.flash>● Flash 125B</bottom-toolbar.flash>"
         elif active_engine == "qwen" or qwen_ready:
@@ -609,7 +620,7 @@ class DarkwingUI:
             eng_html = (
                 "<bottom-toolbar.off>○ Offline</bottom-toolbar.off>"
                 if cols < 105
-                else "<bottom-toolbar.off>○ Offline (/use qwen4)</bottom-toolbar.off>"
+                else "<bottom-toolbar.off>○ Offline (/load · /models)</bottom-toolbar.off>"
             )
 
         pct = int(round((last_ctx_tokens / max(1, ctx_limit)) * 100.0)) if last_ctx_tokens else 0
@@ -1022,17 +1033,39 @@ class DarkwingUI:
             tbl.add_row(cmd, desc)
         self.console.print(tbl)
 
-    def render_engines(self, statuses: dict[str, dict[str, Any]], active_model: str) -> None:
-        tbl = Table(title="RTX 3090 Local Engine Fleet (VRAM Mutually Exclusive)", border_style="#1e3a5f", header_style="bold #38bdf8")
-        tbl.add_column("Engine", style="bold #e2e8f0", no_wrap=True)
+    def render_engines(
+        self,
+        statuses: dict[str, dict[str, Any]],
+        active_model: str,
+        *,
+        catalog: Optional[list[dict[str, Any]]] = None,
+    ) -> None:
+        tbl = Table(title="Local Managed Models (Auto-Detected)", border_style="#1e3a5f", header_style="bold #38bdf8")
+        tbl.add_column("Model", style="bold #e2e8f0", no_wrap=True)
         tbl.add_column("Command", style="bold #38bdf8", no_wrap=True)
         tbl.add_column("State", no_wrap=True)
         tbl.add_column("Context / KV", style="#cbd5e1", no_wrap=True)
         tbl.add_column("Speed", style="#22d3ee", no_wrap=True)
-        tbl.add_column("Best For", style="#94a3b8")
-        for key in ("qwen4", "qwen", "strata"):
-            spec = ENGINE_SPECS[key]
-            st = str((statuses.get(key) or {}).get("state", "off"))
+        tbl.add_column("Notes", style="#94a3b8")
+        rows = catalog if catalog is not None else [
+            {
+                "key": k,
+                "label": ENGINE_SPECS[k]["label"],
+                "context_length": ENGINE_SPECS[k]["context_length"],
+                "kv": ENGINE_SPECS[k]["kv"],
+                "speed": ENGINE_SPECS[k]["speed"],
+                "note": ENGINE_SPECS[k]["note"],
+                "state": (statuses.get(k) or {}).get("state", "off"),
+            }
+            for k in ("qwen4", "qwen35", "qwen", "strata")
+            if k in statuses
+        ]
+        if not rows:
+            self.info("No locally installed managed runtimes detected. Use /models or /setup to connect Ollama, LM Studio, llama.cpp, or a cloud provider.", "dim #94a3b8")
+            return
+        for item in rows:
+            key = str(item["key"])
+            st = str(item.get("state") or "off")
             if st == "ready":
                 pill = "[bold #4ade80]● READY[/bold #4ade80]"
             elif st == "loading":
@@ -1041,13 +1074,13 @@ class DarkwingUI:
                 pill = "[bold #f87171]⊘ PORT BUSY[/bold #f87171]"
             else:
                 pill = "[dim #64748b]○ off[/dim #64748b]"
-            cmd_lbl = f"/use {'flash' if key == 'strata' else key}"
-            ctx_lbl = f"{int(spec['context_length']) // 1024}K ({spec['kv']})"
-            tbl.add_row(str(spec["label"]), cmd_lbl, pill, ctx_lbl, str(spec["speed"]), str(spec["note"]))
+            cmd_lbl = f"/load {key}"
+            ctx_lbl = f"{int(item['context_length']) // 1024}K ({item['kv']})"
+            tbl.add_row(str(item["label"]), cmd_lbl, pill, ctx_lbl, str(item["speed"]), str(item["note"]))
         self.console.print(tbl)
         gpu = _gpu_brief()
         if gpu:
-            self.info(f"  Active model: {active_model}   │   GPU VRAM: {gpu}   │   /use off to unload", "dim #94a3b8")
+            self.info(f"  Active model: {active_model}   │   GPU VRAM: {gpu}   │   /unload to free VRAM", "dim #94a3b8")
 
     def render_cockpit_status(
         self,
@@ -1078,14 +1111,16 @@ class DarkwingUI:
         if gpu:
             vf, ve, vcol = _fuel_bar_parts(gpu["pct"], width=16)
             tbl.add_row(
-                "GPU RTX 3090",
+                "GPU VRAM",
                 f"[{vcol}]{vf}[/{vcol}][#334155]{ve}[/#334155]  {gpu['used_mib']/1024:.2f}/{gpu['total_mib']/1024:.0f} GB · {gpu['temp_c']}°C · {gpu['power_w']:.0f}W",
             )
         eng_summary = "  ·  ".join(
             f"{ENGINE_SPECS[k]['short']}: {'● READY' if (statuses.get(k) or {}).get('state') == 'ready' else (statuses.get(k) or {}).get('state', 'off')}"
-            for k in ("qwen4", "qwen", "strata")
+            for k in ("qwen4", "qwen35", "qwen", "strata")
+            if k in statuses
         )
-        tbl.add_row("Local Fleet", eng_summary)
+        if eng_summary:
+            tbl.add_row("Local Models", eng_summary)
         ws_str = agent.cwd + (f" ({branch}, {dirty} dirty)" if branch else "")
         tbl.add_row("Workspace", ws_str)
         undo_depth = int(getattr(agent.undo_mgr, "turn_count", 0) or 0)

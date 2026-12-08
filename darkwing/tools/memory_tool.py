@@ -16,6 +16,7 @@ def memory_tool(
     content: str = "",
     old_text: str = "",
     cwd: Optional[str] = None,
+    include_local_only: bool = False,
 ) -> str:
     if store is None:
         return json.dumps({"error": "Memory store is disabled"})
@@ -29,5 +30,8 @@ def memory_tool(
     if act == "read":
         return json.dumps(store.read(target), ensure_ascii=False)
     if act == "search":
-        return json.dumps(store.search(content, target=target, cwd=cwd), ensure_ascii=False)
+        return json.dumps(
+            store.search(content, target=target, cwd=cwd, include_local_only=include_local_only),
+            ensure_ascii=False,
+        )
     return json.dumps({"error": f"Unknown memory action: {action}"})

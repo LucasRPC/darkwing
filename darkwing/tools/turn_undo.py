@@ -173,6 +173,26 @@ class TurnUndoManager:
             snap.expected_after_sha256 = after_sha
             return True
 
+    def discard_uncommitted_write(self, path: str | Path) -> bool:
+        """Remove a pending before-write snapshot if the write failed before committing."""
+        if not self.enabled:
+            return False
+        try:
+            abs_path = str(Path(path).resolve())
+        except OSError:
+            abs_path = os.path.abspath(str(path))
+        key = os.path.normcase(abs_path)
+        with self._lock:
+            if not self._turns:
+                return False
+            rec = self._turns[-1]
+            snap = rec.files.get(key)
+            if snap is None or snap.after_tracked:
+                return False
+            rec.files.pop(key, None)
+            self._prune_stale_file_state_locked({key})
+            return True
+
     def reset(self) -> None:
         """Clear all recorded turns and savepoints (called on /new and session switches)."""
         with self._lock:
@@ -256,6 +276,8 @@ class TurnUndoManager:
     def _check_undo_conflict(p: Path, snap: FileSnapshot) -> Optional[str]:
         """Return a conflict message if the file on disk no longer matches what Darkwing wrote."""
         if not snap.after_tracked:
+            if not snap.existed and p.exists():
+                return f"{snap.path}: write never completed — refused to delete file Darkwing did not create"
             return None
         try:
             exists_now = p.is_file()
