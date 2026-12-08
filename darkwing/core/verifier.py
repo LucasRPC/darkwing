@@ -900,8 +900,10 @@ def check_pre_finish_gate(tracker: TurnEvidenceTracker) -> Optional[str]:
             f"Boundary fidelity check: the prompt's client workflow crosses external host boundaries not yet verified "
             f"end-to-end ({', '.join(missing_boundaries)}). Do not rely on local-path or root-only shortcuts: "
             "verify on this host that every required server-side prerequisite actually exists and is running "
-            "(OS user account & permissions, server daemon/listener such as sshd/web server, and an end-to-end "
-            "localhost test over the real transport/port — even if the user said they will handle their own client login/keys)."
+            "(the exact named OS user account(s) & permissions — do not substitute a different username, "
+            "required server daemon/listener such as sshd/web server, and an end-to-end localhost test over the real "
+            "transport/port — even if the user said they will handle their own client login/keys). "
+            "Keep any temporary verification keys/artifacts under `/tmp` and clean them up afterwards so `~/.ssh` and user home directories stay pristine."
         )
 
     if not reasons:
