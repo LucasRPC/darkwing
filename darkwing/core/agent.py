@@ -54,6 +54,7 @@ from darkwing.core.verifier import (
     auto_verify_enabled,
     check_pre_finish_gate,
     format_live_hud_footer,
+    format_wall_clock_footer,
     is_greenfield_build,
     missing_prompt_deliverables,
     run_fresh_verifier,
@@ -103,7 +104,7 @@ from darkwing.tools.command_guard import ApprovalCallback
 from darkwing.tools.delegate_tool import DelegationManager
 from darkwing.tools.file_ops import patch_receipt_sink
 from darkwing.tools.patch_publication import prepared_write_journal
-from darkwing.tools.registry import DEFAULT_DEFERRED, ToolRegistry
+from darkwing.tools.registry import DEFAULT_DEFERRED, ToolRegistry, unwrap_deferred_tool_call
 from darkwing.tools.terminal_tool import TerminalManager, reactive_wakeup_enabled
 from darkwing.tools.todo_tool import TodoTracker, last_checklist_receipt
 from darkwing.tools.turn_undo import TurnUndoManager
@@ -1686,8 +1687,12 @@ class DarkwingAgent:
                 pending_vision_sources: set[str] = set()
                 for idx, (tc, tname, raw_args, parsed_args) in enumerate(prepared):
                     if not all_read_only and not stopped() and not parsed_args.get("_corrupted_arguments"):
-                        inner_tool = parsed_args.get("name") if tname == "tool_call" else tname
-                        tool_args = parsed_args.get("arguments") if tname == "tool_call" else parsed_args
+                        if tname == "tool_call":
+                            inner_tool, tool_args = unwrap_deferred_tool_call(parsed_args)
+                            inner_tool = inner_tool or tname
+                        else:
+                            inner_tool = tname
+                            tool_args = parsed_args
                         checklist_write = inner_tool == "todo" and isinstance(tool_args, dict) and str(
                             tool_args.get("action", "")
                         ).strip().lower() in {"write", "update", "clear"}
@@ -1748,8 +1753,12 @@ class DarkwingAgent:
                             result_str = self.registry.dispatch(tname, raw_args)
                     stats["tools_used"].append(tname)
                     # Record real evidence + check for semantic repetition loop
-                    inner_name = str(parsed_args.get("name") or tname) if tname == "tool_call" else tname
-                    inner_args = (parsed_args.get("arguments") or {}) if tname == "tool_call" else parsed_args
+                    if tname == "tool_call":
+                        inner_name, inner_args = unwrap_deferred_tool_call(parsed_args)
+                        inner_name = inner_name or tname
+                    else:
+                        inner_name = tname
+                        inner_args = parsed_args
                     if not isinstance(inner_args, dict):
                         inner_args = {}
                     loop_note = tracker.record_tool_result(inner_name, inner_args, result_str)
@@ -1812,8 +1821,8 @@ class DarkwingAgent:
                             stats["exploration_nudges"] += 1
                             content_out = content_out + _format_exploration_nudge(no_write_streak)
                             next_explore_nudge_at = no_write_streak + explore_nudge_step
+                        elapsed_now = time.monotonic() - t0
                         if not landing_gear_fired:
-                            elapsed_now = time.monotonic() - t0
                             iter_hit = limit_iters >= 20 and iteration >= int(limit_iters * 0.75)
                             wall_hit = eff_wall_budget_s >= 60.0 and elapsed_now >= (eff_wall_budget_s * 0.75)
                             if iter_hit or wall_hit:
@@ -1830,8 +1839,24 @@ class DarkwingAgent:
                                         content_out
                                         + f"\n[budget_checkpoint: {budget_desc} used and required deliverable(s) "
                                         f"are still missing on disk: {', '.join(missing_delivs)}. "
-                                        "Stop exploratory micro-refinements now — materialize your best working deliverable to disk and verify it end-to-end.]"
+                                        "Wrap up exploratory refinements now — materialize your best working deliverable to disk and verify it end-to-end.]"
                                     )
+                                elif wall_hit:
+                                    landing_gear_fired = True
+                                    stats["landing_gear_triggered"] = True
+                                    content_out = (
+                                        content_out
+                                        + f"\n[budget_checkpoint: {int(elapsed_now)}s/{int(eff_wall_budget_s)}s wall-clock budget used. "
+                                        "Wrap up open-ended analysis now — finalize and verify your required deliverable(s) on disk before timeout.]"
+                                    )
+                        wall_clock = format_wall_clock_footer(
+                            elapsed_s=elapsed_now,
+                            wall_budget_s=eff_wall_budget_s,
+                            iteration=iteration,
+                            max_iterations=limit_iters,
+                        )
+                        if wall_clock:
+                            content_out = content_out + wall_clock
                         hud = format_live_hud_footer(
                             prompt_tokens=last_prompt_tokens,
                             context_length=int(self.settings.context_length or 131072),
@@ -1876,8 +1901,8 @@ class DarkwingAgent:
                             (tn == "process_manage" and str((pa or {}).get("action") or "").lower() in ("wait", "status", "list", "output"))
                             or (
                                 tn == "tool_call"
-                                and str((pa or {}).get("name") or "") == "process_manage"
-                                and str((((pa or {}).get("arguments") or {}) if isinstance((pa or {}).get("arguments"), dict) else {}).get("action") or "").lower()
+                                and unwrap_deferred_tool_call(pa or {})[0] == "process_manage"
+                                and str(unwrap_deferred_tool_call(pa or {})[1].get("action") or "").lower()
                                 in ("wait", "status", "list", "output")
                             )
                         )

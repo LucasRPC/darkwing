@@ -340,6 +340,40 @@ DEFAULT_DEFERRED = frozenset({
 })
 
 
+def unwrap_deferred_tool_call(args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Normalize `tool_call` payloads, rescuing double-wrapped or flattened inner arguments."""
+    inner_name = str(args.get("name") or "").strip()
+    raw_inner = args.get("arguments")
+    if isinstance(raw_inner, str):
+        try:
+            parsed = json.loads(raw_inner)
+            raw_inner = parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            raw_inner = {}
+    inner_args: dict[str, Any] = dict(raw_inner) if isinstance(raw_inner, dict) else {}
+    for _ in range(3):
+        nested = inner_args.get("arguments")
+        if isinstance(nested, str):
+            try:
+                parsed_nested = json.loads(nested)
+                nested = parsed_nested if isinstance(parsed_nested, dict) else None
+            except json.JSONDecodeError:
+                nested = None
+        if not isinstance(nested, dict):
+            break
+        nested_name = str(inner_args.get("name") or "").strip()
+        extra_keys = set(inner_args.keys()) - {"name", "arguments"}
+        if not extra_keys and (not nested_name or nested_name == inner_name):
+            inner_args = dict(nested)
+            continue
+        break
+    if not inner_args:
+        flat = {k: v for k, v in args.items() if k not in ("name", "arguments")}
+        if flat:
+            inner_args = flat
+    return inner_name, inner_args
+
+
 class ToolRegistry:
     """Binds live workspace/managers to Darkwing tool schemas and executes tool calls."""
 
@@ -476,10 +510,10 @@ class ToolRegistry:
         if name == "tool_search":
             return self._handle_tool_search(str(args.get("query") or ""))
         if name == "tool_call":
-            inner_name = str(args.get("name") or "").strip()
+            inner_name, inner_args = unwrap_deferred_tool_call(args)
             if not inner_name or inner_name in ("tool_call", "tool_search"):
                 return json.dumps({"error": f"Invalid deferred tool name: {inner_name}"})
-            return self.dispatch(inner_name, args.get("arguments") or {})
+            return self.dispatch(inner_name, inner_args)
 
         out = self._dispatch_inner(name, args)
         if self.mmu is not None:

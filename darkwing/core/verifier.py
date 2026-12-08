@@ -101,6 +101,11 @@ _DELIV_FILE_RE = re.compile(
 _DELIV_ABS_APP_RE = re.compile(
     r"(?:^|[\s(\"'`])(/(?:app|workspace)/[A-Za-z0-9_./-]+\.(?:py|rs|ts|tsx|js|jsx|go|c|cc|cpp|h|hpp|lua|md|toml|json|yaml|yml|html|css|sh|txt|csv|tsv|fasta|fa))(?=$|[\s.,;:)\"'`])"
 )
+_DELIV_PROSE_OUTPUT_RE = re.compile(
+    r"(?:\b(?:output|result|solution|target|final)\b[^.\n]{0,45}\b(?:titled|named|called|saved?\s+(?:to|as)|written\s+to|at|as|to)\s+)"
+    r"([A-Za-z0-9_./-]+\.(?:py|rs|ts|tsx|js|jsx|go|c|cc|cpp|h|hpp|lua|md|toml|json|yaml|yml|html|css|sh|ps1|txt|csv|tsv|fasta|fa))(?=$|[\s.,;:)\"'`])",
+    re.IGNORECASE,
+)
 _DELIV_CMD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("cargo test", re.compile(r"\bcargo\s+test\b", re.IGNORECASE)),
     ("cargo build --release", re.compile(r"\bcargo\s+build\s+--release\b", re.IGNORECASE)),
@@ -153,7 +158,7 @@ def extract_prompt_deliverables(user_prompt: str) -> tuple[list[str], list[str]]
     """Deterministically extract explicit file & build/test deliverables from user prompt (<1ms)."""
     files: list[str] = []
     text = user_prompt or ""
-    for rx in (_DELIV_FILE_RE, _DELIV_ABS_APP_RE):
+    for rx in (_DELIV_FILE_RE, _DELIV_ABS_APP_RE, _DELIV_PROSE_OUTPUT_RE):
         for m in rx.finditer(text):
             cand = _normalize_deliverable_path(m.group(1))
             if cand and cand not in files and len(cand) <= 80:
@@ -704,7 +709,7 @@ class TurnEvidenceTracker:
                     self._scratch_write_streak = 0
                     return (
                         f"[loop_guard: scratch-script thrashing — rewrote `{hot_file}` {hot_count}x without fixing the target source. "
-                        "STOP editing probe scripts! Step back, read the FIRST compiler/runtime error line, check exact character-by-character "
+                        "Pause probe-script edits; read the first compiler/runtime error line, check exact character-by-character "
                         "spelling of failing identifiers and working directory (CWD) in your real code, or use `code_mode` in RAM.]"
                     )
                 if self._scratch_write_streak >= 4:
@@ -712,9 +717,9 @@ class TurnEvidenceTracker:
                     self._scratch_write_streak = 0
                     return (
                         f"[loop_guard: scratch-script thrashing — wrote {n} throwaway probe/test scripts without fixing the target source. "
-                        "STOP creating `.bat`/`.ps1`/repro files! Step back and check your actual source file: "
-                        "(1) exact character-by-character spelling of the failing symbol/field (watch for missing underscores!), "
-                        "(2) working directory (CWD) & arguments, (3) FIRST error line. Use `code_mode` in RAM for quick diffs.]"
+                        "Pause creating `.bat`/`.ps1`/repro files and check your actual source file: "
+                        "(1) exact character-by-character spelling of the failing symbol/field (watch for missing underscores), "
+                        "(2) working directory (CWD) & arguments, (3) first error line. Use `code_mode` in RAM for quick diffs.]"
                     )
 
         # Ingest command runs executed inside code_mode (dw.sh) + track consecutive code_mode error streaks
@@ -744,8 +749,8 @@ class TurnEvidenceTracker:
                     n = self._code_mode_err_streak
                     self._code_mode_err_streak = 0
                     return (
-                        f"[loop_guard: code_mode failed {n}x in a row — STOP tweaking broken Python snippets! "
-                        "Pause, inspect the exact exception/line, check `dw.vars()` or use an installed library (e.g. pefile/json/etc.) instead of hand-parsing.]"
+                        f"[loop_guard: code_mode failed {n}x in a row — pause tweaking broken Python snippets; "
+                        "inspect the exact exception/line, check `dw.vars()`, or use an installed library instead of hand-parsing.]"
                     )
             else:
                 self._code_mode_err_streak = 0
@@ -811,7 +816,7 @@ class TurnEvidenceTracker:
                                 self._test_fail_history = [self._test_fail_history[-1]]
                                 stall_note = (
                                     f"[loop_guard: test-convergence stall ({hist_s} failing tests across 3 consecutive runs) — "
-                                    "STOP micro-tweaking the same approach! Step back, re-read the exact failing assertion & root contract, "
+                                    "pause micro-tweaking the same approach; re-read the exact failing assertion & root contract "
                                     "and switch to a genuinely different design/fix.]"
                                 )
             if stall_note:
@@ -823,9 +828,13 @@ class TurnEvidenceTracker:
                     self._sdk_probe_streak = 0
                     return (
                         f"[loop_guard: spent {n} commands inspecting system/SDK headers without editing your source — "
-                        "STOP suspecting the OS/SDK! 99% of the time the bug is a typo (e.g. missing underscore), wrong struct field, "
-                        "or wrong include/flag in YOUR own code. Re-read the EXACT failing line character-by-character against the FIRST compiler error.]"
+                        "recheck your own code first (typo, missing underscore, struct field, or include/flag) "
+                        "character-by-character against the first compiler error.]"
                     )
+
+        # Background wait/status heartbeats legitimately return identical `still_running` receipts.
+        if tool_name == "process_manage" and str(args.get("action") or "").strip().lower() in ("wait", "status", "list", "output"):
+            return None
 
         # Semantic repetition circuit breaker (catches BOTH failing loops AND exit=0 identical loops!)
         is_fail = bool(data.get("error")) or (tool_name == "terminal" and int(data.get("exit_code", 0) or 0) != 0)
@@ -840,17 +849,16 @@ class TurnEvidenceTracker:
             self._failure_counts[sig] = count
             if count >= 2:
                 return (
-                    f"[loop_guard: identical {tool_name} failure repeated {count}x — STOP repeating the same call; "
-                    "think carefully about the root cause, re-read the failing region, or try a genuinely different approach.]"
+                    f"[loop_guard: identical {tool_name} failure repeated {count}x — avoid repeating the same call; "
+                    "diagnose the root cause, re-read the failing region, or switch approach.]"
                 )
         else:
             count = self._call_counts.get(sig, 0) + 1
             self._call_counts[sig] = count
             if count >= 2:
                 return (
-                    f"[loop_guard: identical {tool_name} call repeated {count}x with the EXACT same output — "
-                    "STOP repeating this command immediately! Pause, think through why the output looks this way "
-                    "(e.g., compressed/binary header, wrong offset, wrong parser), and switch strategy.]"
+                    f"[loop_guard: identical {tool_name} call repeated {count}x with the exact same output — "
+                    "pause repeating this command, examine why the output looks this way, and switch strategy.]"
                 )
             # Near-duplicate output detector: catches minor command mutations (e.g. range(6)->range(8))
             # that keep producing the exact same output prefix without making progress.
@@ -862,9 +870,34 @@ class TurnEvidenceTracker:
                 if out_count >= 3:
                     return (
                         f"[loop_guard: near-duplicate {tool_name} output repeated {out_count}x despite minor command edits — "
-                        "STOP tweaking the same snippet! Think through what the raw bytes/output actually mean and use a different method.]"
+                        "pause tweaking the same snippet; examine what the raw bytes/output mean and try a different method.]"
                     )
         return None
+
+
+def _fmt_duration(seconds: float) -> str:
+    s = max(0, int(round(seconds)))
+    m, sec = divmod(s, 60)
+    if m >= 60:
+        h, m = divmod(m, 60)
+        return f"{h}h{m:02d}m{sec:02d}s"
+    return f"{m}m{sec:02d}s"
+
+
+def format_wall_clock_footer(
+    *,
+    elapsed_s: float,
+    wall_budget_s: float,
+    iteration: int,
+    max_iterations: int,
+) -> str:
+    """KV-cache-safe 1-line elapsed-time clock appended to newest tool receipt only when a wall budget is active."""
+    if wall_budget_s < 60.0 or not env_flag("DARKWING_WALL_CLOCK", default=True):
+        return ""
+    pct = min(100, int(round((max(0.0, elapsed_s) / wall_budget_s) * 100.0)))
+    rem = max(0.0, wall_budget_s - elapsed_s)
+    iter_s = f"iter {iteration}/{max_iterations}" if max_iterations > 0 else f"iter {iteration}"
+    return f"\n[clock: {_fmt_duration(elapsed_s)} / {_fmt_duration(wall_budget_s)} ({pct}% used, {_fmt_duration(rem)} left) | {iter_s}]"
 
 
 def format_live_hud_footer(
