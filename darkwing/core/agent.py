@@ -277,10 +277,17 @@ class DarkwingAgent:
         self._recover_tool_intent = env_flag("DARKWING_EXPERIMENTAL_TOOL_RECOVERY")
         feat_cfg = self.config.get("features") or {}
         mmu_enabled = env_flag("DARKWING_MMU_PAGING", bool(feat_cfg.get("mmu_paging", True)))
+        _default_mmu_log_limit = (
+            10000
+            if (int(self.settings.context_length or 0) >= 100000 and is_qwen4_model(self.settings.model))
+            else 2800
+        )
+        _mmu_log_limit = int(os.environ.get("DARKWING_MMU_LOG_PAGE_LIMIT", str(_default_mmu_log_limit)) or _default_mmu_log_limit)
         self.mmu: Optional[SQLiteMMUStore] = (
             SQLiteMMUStore(
                 session_db_path=(self.home / "archives" / f"mmu_{self.settings.session_id}.sqlite3") if enable_sessions else None,
                 scar_db_path=(self.home / "memories" / "scar_tissue.sqlite3") if enable_memory else None,
+                log_page_limit=_mmu_log_limit,
             )
             if mmu_enabled
             else None

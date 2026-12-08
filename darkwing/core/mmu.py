@@ -82,7 +82,10 @@ DEFAULT_SCARS: tuple[tuple[str, str, str], ...] = (
     ),
 )
 
-_CODE_EXTS = (".py", ".cpp", ".cc", ".c", ".h", ".hpp", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".java", ".md")
+_CODE_EXTS = (
+    ".py", ".cpp", ".cc", ".c", ".h", ".hpp", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".java", ".md",
+    ".txt", ".json", ".toml", ".yaml", ".yml", ".csv", ".prototxt", ".ini", ".cfg", ".sh",
+)
 
 
 def _summarize_json_structure(obj: Any) -> Optional[dict[str, str]]:
@@ -736,7 +739,7 @@ class SQLiteMMUStore:
                     "total_lines": parsed["total_lines"] if native_read else len(lines),
                     "head": "\n".join(lines[:6])[:500],
                     "tail": "\n".join(lines[-6:])[-500:],
-                    "hint": f"Full output stored as a `str` in code_mode variable `{paged_handle}` (use `json.loads({paged_handle})` if JSON, or slice `{paged_handle}[:2000]`).",
+                    "hint": f"Full output is stored in RAM (NOT a file on disk) as code_mode variable `{paged_handle}` — call tool_call('code_mode', {{'code': 'print({paged_handle}[:2000])'}}) to slice it.",
                 }
                 if native_read:
                     for field in ("start_line", "end_line", "truncated", "partial_line"):
@@ -756,7 +759,10 @@ class SQLiteMMUStore:
                             preview["archive_digest"] = digest
                             preview["hint"] = f"Search or read the full execution output with read_archive(digest='{digest}')."
                         else:
-                            preview["hint"] = f"Slice json.loads({paged_handle})['output'] in Code Mode to inspect the captured output."
+                            preview["hint"] = (
+                                f"Full output is in RAM (NOT a file on disk) inside code_mode variable `{paged_handle}` — "
+                                f"call tool_call('code_mode', {{'code': 'import json; print(json.loads({paged_handle})[\"output\"][:3000])'}}) to inspect it."
+                            )
                 j_schema = _summarize_json_structure(parsed)
                 if j_schema:
                     preview["json_keys"] = j_schema
