@@ -879,6 +879,32 @@ def _run_repl(
                 line = build_learn_prompt(topic)
                 ui.info("Crystallizing session lessons into reusable skill / DARKWING.md...", "#38bdf8")
 
+            if low.startswith("/refine"):
+                from darkwing.core.trace_refiner import (
+                    export_gym_v2_cases,
+                    format_refine_report,
+                    refine_from_session_store,
+                    refine_from_trajectory_dir,
+                )
+                arg = line[7:].strip()
+                do_export = arg.lower().startswith("export")
+                target_arg = arg[6:].strip() if do_export else arg
+                if target_arg and Path(target_arg).expanduser().exists():
+                    report = refine_from_trajectory_dir(target_arg)
+                elif agent.session_store is not None:
+                    report = refine_from_session_store(agent.session_store, limit=50)
+                else:
+                    ui.warn("Session store is disabled; pass a trajectory directory: /refine <path>")
+                    continue
+                from rich.markdown import Markdown
+                from rich.panel import Panel
+                ui.console.print(Panel(Markdown(format_refine_report(report)), title="Continual Harness /refine", border_style="#38bdf8"))
+                if do_export:
+                    out_p = agent.home / "evals" / "gym_v2_cases.json"
+                    exp = export_gym_v2_cases(report, out_path=out_p)
+                    ui.success(f"Exported {exp['total_cases']} Gym v2 case(s) (+{exp['added']} new) -> {exp['path']}")
+                continue
+
             if low == "/memory":
                 if agent.memory_store is None:
                     ui.info("Memory disabled.", "dim")

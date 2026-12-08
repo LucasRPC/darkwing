@@ -128,8 +128,9 @@ ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         (
             "Execute Python in a persistent session kernel (variables stay alive in RAM across turns!). "
             "Has a typed `dw` SDK: dw.read(path), dw.read_bytes(path), dw.write(path, content), dw.patch(path, old, new), "
-            "dw.ls(path, glob), dw.search(pattern), dw.sh(cmd), dw.emit(...), dw.vars(). "
-            "Use this to batch multi-step file/binary/data/API inspections into 1 turn instead of many separate tool calls."
+            "dw.ls(path, glob), dw.search(pattern), dw.sh(cmd), dw.store(k, v), dw.load(k), "
+            "dw.llm_query(prompt, text_slice), dw.llm_query_batch(items), dw.emit(...), dw.vars(). "
+            "Use this to batch multi-step file/binary/data inspections or map RLM sub-queries over large logs in RAM without bloating context."
         ),
         {
             "code": {"type": "string", "description": "Python code to execute in the persistent kernel."},
@@ -392,6 +393,7 @@ class ToolRegistry:
         on_skill_saved: Optional[Any] = None,
         mmu: Optional[SQLiteMMUStore] = None,
         forensic_runner: Optional[Any] = None,
+        llm_query_fn: Optional[Any] = None,
     ) -> None:
         self.cwd = cwd
         self.terminal_mgr = terminal_mgr
@@ -421,6 +423,7 @@ class ToolRegistry:
             terminal_mgr=terminal_mgr,
             undo_mgr=undo_mgr,
             archive_store=archive_store,
+            llm_query_fn=llm_query_fn,
         )
         if not allow_delegate:
             self.deferred_names.discard("delegate_task")

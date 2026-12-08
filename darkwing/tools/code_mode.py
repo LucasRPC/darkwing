@@ -66,6 +66,8 @@ class DarkwingSDK:
         emit_buf: list[str],
         ns_getter: Callable[[], dict[str, Any]],
         store_dict: Optional[dict[str, Any]] = None,
+        llm_query_fn: Optional[Callable[..., str]] = None,
+        max_llm_subcalls: int = 12,
     ) -> None:
         self._cwd = str(Path(cwd).resolve())
         self._terminal_mgr = terminal_mgr
@@ -73,6 +75,9 @@ class DarkwingSDK:
         self._emit_buf = emit_buf
         self._ns_getter = ns_getter
         self._store = store_dict if store_dict is not None else {}
+        self._llm_query_fn = llm_query_fn
+        self._max_llm_subcalls = max(1, int(max_llm_subcalls))
+        self._llm_subcalls_used: int = 0
         self._files_modified: list[str] = []
         self._files_read: list[str] = []
         self._write_receipts: list[dict[str, Any]] = []
@@ -259,6 +264,53 @@ class DarkwingSDK:
             self._commands_run.append(run)
         return _wrap_result(parsed)
 
+    def llm_query(
+        self,
+        prompt: str,
+        text: str = "",
+        *,
+        max_tokens: int = 1024,
+    ) -> str:
+        """Run a stateless RLM sub-query over a Python text slice without polluting main conversation KV cache."""
+        if self._llm_query_fn is None:
+            raise RuntimeError("dw.llm_query() is unavailable in this kernel (no LLM client configured)")
+        q = str(prompt or "").strip()
+        if not q:
+            raise ValueError("dw.llm_query() requires a non-empty prompt")
+        if self._llm_subcalls_used >= self._max_llm_subcalls:
+            raise RuntimeError(
+                f"dw.llm_query() sub-call cap reached ({self._max_llm_subcalls} per code_mode execution); "
+                "combine chunks or aggregate existing sub-query results."
+            )
+        self._llm_subcalls_used += 1
+        chunk = str(text or "")
+        if len(chunk) > 60_000:
+            chunk = chunk[:60_000] + f"\n... [truncated {len(chunk) - 60_000:,} chars at 60K RLM chunk limit]"
+        capped_tok = max(64, min(int(max_tokens or 1024), 4096))
+        return str(self._llm_query_fn(prompt=q, text=chunk, max_tokens=capped_tok) or "")
+
+    def llm_query_batch(
+        self,
+        items: list[tuple[str, str]] | list[dict[str, str]],
+        *,
+        max_tokens: int = 1024,
+    ) -> list[str]:
+        """Map dw.llm_query() over a bounded list of (prompt, text) pairs or {'prompt', 'text'} dicts."""
+        if not isinstance(items, list):
+            raise TypeError("dw.llm_query_batch() expects a list of (prompt, text) pairs or dicts")
+        results: list[str] = []
+        for item in items:
+            if isinstance(item, dict):
+                p = str(item.get("prompt") or "")
+                t = str(item.get("text") or "")
+            elif isinstance(item, (tuple, list)) and len(item) >= 1:
+                p = str(item[0] or "")
+                t = str(item[1] or "") if len(item) >= 2 else ""
+            else:
+                raise TypeError("Each batch item must be (prompt, text) or {'prompt': ..., 'text': ...}")
+            results.append(self.llm_query(p, t, max_tokens=max_tokens))
+        return results
+
     def vars(self) -> dict[str, str]:
         """Return currently live user variables in the persistent kernel with types & sizes."""
         ns = self._ns_getter()
@@ -381,11 +433,13 @@ class CodeModeKernel:
         terminal_mgr: TerminalManager,
         undo_mgr: Optional[TurnUndoManager] = None,
         archive_store: Optional[EpochArchiveStore] = None,
+        llm_query_fn: Optional[Callable[..., str]] = None,
     ) -> None:
         self.cwd = str(Path(cwd).resolve())
         self.terminal_mgr = terminal_mgr
         self.undo_mgr = undo_mgr
         self.archive_store = archive_store
+        self.llm_query_fn = llm_query_fn
         self._ns: _TrackedNamespace = _TrackedNamespace()
         self._store: dict[str, Any] = {}
         self._reset_ns()
@@ -438,6 +492,7 @@ class CodeModeKernel:
             emit_buf=emit_buf,
             ns_getter=lambda: self._ns,
             store_dict=self._store,
+            llm_query_fn=self.llm_query_fn,
         )
         if not src:
             return json.dumps({"ok": True, "output": "", "live_vars": sdk.vars()})
@@ -554,6 +609,8 @@ class CodeModeKernel:
             payload["commands_run"] = list(sdk._commands_run)
             if sdk._commands_before_last_edit is not None:
                 payload["commands_before_last_edit"] = sdk._commands_before_last_edit
+        if sdk._llm_subcalls_used:
+            payload["llm_subcalls"] = sdk._llm_subcalls_used
         if truncated and digest:
             payload["archive_digest"] = digest[:12]
         return json.dumps(payload, ensure_ascii=False)

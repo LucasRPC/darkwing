@@ -69,6 +69,7 @@ from darkwing.providers import (
 )
 from darkwing.runtime.adaptive_thinking import (
     apply_adaptive_thinking_kwargs,
+    build_auxiliary_thinking_kwargs,
     is_llamacpp_model,
     is_qwen4_model,
     step_down_effort,
@@ -355,6 +356,37 @@ class DarkwingAgent:
                 host_dir=host_dir,
             )
 
+        def _run_rlm_subquery(*, prompt: str, text: str = "", max_tokens: int = 1024) -> str:
+            """Stateless non-thinking auxiliary sub-call for RLM map/extract inside code_mode."""
+            user_body = f"{prompt}\n\n<data>\n{text}\n</data>" if text else prompt
+            req: dict[str, Any] = {
+                "model": self.settings.model,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are a concise, factual data-extraction sub-call invoked from Python code. "
+                            "Answer ONLY based on the provided data slice with no filler."
+                        ),
+                    },
+                    {"role": "user", "content": user_body},
+                ],
+                "temperature": 0.1,
+                "max_tokens": max(64, min(int(max_tokens or 1024), 4096)),
+            }
+            eb = build_auxiliary_thinking_kwargs(
+                self.settings.model,
+                enable_thinking=False,
+                effort="off",
+                reasoning_budget=0,
+            )
+            if eb:
+                req["extra_body"] = eb
+            resp = self._client.chat.completions.create(**req)
+            if resp and getattr(resp, "choices", None):
+                return str(resp.choices[0].message.content or "").strip()
+            return ""
+
         deferred_cfg = self.config.get("deferred_tools")
         deferred_set = set(deferred_cfg) if isinstance(deferred_cfg, list) else set(DEFAULT_DEFERRED)
         self.registry = ToolRegistry(
@@ -370,6 +402,7 @@ class DarkwingAgent:
             on_skill_saved=self.reload_skills,
             mmu=self.mmu,
             forensic_runner=_run_forensic,
+            llm_query_fn=_run_rlm_subquery,
         )
         if self.mmu is not None:
             self.mmu.hydrate_blobs_into(self.registry.code_kernel._ns)
