@@ -96,7 +96,10 @@ def _rel_display(path_str: str, cwd: str) -> str:
 
 
 _DELIV_FILE_RE = re.compile(
-    r"`([A-Za-z0-9_./\\-]+\.(?:py|rs|ts|tsx|js|jsx|go|c|cc|cpp|h|hpp|lua|md|toml|json|yaml|yml|html|css|sh|ps1))`"
+    r"`([A-Za-z0-9_./\\-]+\.(?:py|rs|ts|tsx|js|jsx|go|c|cc|cpp|h|hpp|lua|md|toml|json|yaml|yml|html|css|sh|ps1|txt|csv|tsv|fasta|fa))`"
+)
+_DELIV_ABS_APP_RE = re.compile(
+    r"(?:^|[\s(\"'`])(/(?:app|workspace)/[A-Za-z0-9_./-]+\.(?:py|rs|ts|tsx|js|jsx|go|c|cc|cpp|h|hpp|lua|md|toml|json|yaml|yml|html|css|sh|txt|csv|tsv|fasta|fa))(?=$|[\s.,;:)\"'`])"
 )
 _DELIV_CMD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("cargo test", re.compile(r"\bcargo\s+test\b", re.IGNORECASE)),
@@ -118,21 +121,53 @@ SPEC_FIRST_PROTOCOL_BLOCK = (
 )
 
 
+def _normalize_deliverable_path(raw: str) -> str:
+    s = (raw or "").replace("\\", "/").strip()
+    if s.startswith("/"):
+        return s
+    while s.startswith("./"):
+        s = s[2:]
+    return s
+
+
+def _deliverable_exists_on_disk(cwd: str, path_str: str) -> bool:
+    """Check whether an explicit prompt deliverable (relative OR absolute POSIX path) exists and is non-empty."""
+    p = Path(path_str)
+    if not p.is_absolute():
+        p = Path(cwd) / path_str
+    try:
+        return p.is_file() and p.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def missing_prompt_deliverables(tracker: "TurnEvidenceTracker") -> list[str]:
+    """Return explicit prompt file deliverables still missing or empty on disk."""
+    return [
+        f for f in tracker.prompt_file_deliverables
+        if not _deliverable_exists_on_disk(tracker.cwd, f)
+    ]
+
+
 def extract_prompt_deliverables(user_prompt: str) -> tuple[list[str], list[str]]:
     """Deterministically extract explicit file & build/test deliverables from user prompt (<1ms)."""
     files: list[str] = []
-    for m in _DELIV_FILE_RE.finditer(user_prompt or ""):
-        cand = m.group(1).replace("\\", "/").lstrip("./")
-        if cand and cand not in files and len(cand) <= 60:
-            files.append(cand)
+    text = user_prompt or ""
+    for rx in (_DELIV_FILE_RE, _DELIV_ABS_APP_RE):
+        for m in rx.finditer(text):
+            cand = _normalize_deliverable_path(m.group(1))
+            if cand and cand not in files and len(cand) <= 80:
+                files.append(cand)
+            if len(files) >= 8:
+                break
         if len(files) >= 8:
             break
     cmds: list[str] = []
     for label, rx in _DELIV_CMD_PATTERNS:
-        for match in rx.finditer(user_prompt or ""):
+        for match in rx.finditer(text):
             requested = label
             if label == "pytest":
-                tail = re.split(r"[`\n;&|,]|\.\s|\b(?:and|then|pytest)\b", user_prompt[match.end():], maxsplit=1)[0]
+                tail = re.split(r"[`\n;&|,]|\.\s|\b(?:and|then|pytest)\b", text[match.end():], maxsplit=1)[0]
                 requested = _pytest_label(tail.rstrip(".").split())
             if requested not in cmds:
                 cmds.append(requested)
@@ -858,7 +893,7 @@ def check_pre_finish_gate(tracker: TurnEvidenceTracker) -> Optional[str]:
                 f"You edited {', '.join(tracker.edited_code_files)} in a workspace with no visible test suite "
                 "and have not run a behavioral verification probe after your latest edit (syntax/import smoke checks "
                 "do not prove correctness). Run a targeted multi-assertion runtime test exercising the exact "
-                "requirements and edge cases from the prompt before finishing."
+                "requirements AND boundary/overload cases (e.g. N > limit, empty inputs, interrupts/cancellations, exact config flags) before finishing."
             )
 
     if tracker.modified_test_files and not _TEST_INTENT_RE.search(tracker.user_prompt):
@@ -869,11 +904,7 @@ def check_pre_finish_gate(tracker: TurnEvidenceTracker) -> Optional[str]:
 
     # Exp M: Missing explicit prompt deliverable check (files & build/test commands)
     if env_flag("DARKWING_SPEC_FIRST", default=True):
-        root = Path(tracker.cwd)
-        missing_files = [
-            f for f in tracker.prompt_file_deliverables
-            if not ((root / f).is_file() and (root / f).stat().st_size > 0)
-        ]
+        missing_files = missing_prompt_deliverables(tracker)
         missing_cmds = [
             c for c in tracker.prompt_cmd_deliverables
             if c not in tracker.completed_cmd_deliverables
@@ -1033,6 +1064,7 @@ _VERIFIER_SYSTEM = (
     "- Tag every finding with [CRITICAL], [BUG], or [NIT].\n"
     "- [CRITICAL]: crash, infinite recursion, memory corruption, security/SQLi/auth bypass, hardcoded secret, wrong vtable/API causing silent no-op.\n"
     "- [BUG]: broken logic, wrong execution order, resource/handle leak, missing required setup, hand-rolled fragile parser/decoder where a standard lib/simpler native pattern exists, dead/unused locks, unverified runtime claims, or missing user requirement.\n"
+    "- Check EVERY explicit prompt requirement, config/build flag, and boundary/overload case (e.g. N > limit, interrupts/cancellations) against on-disk code/evidence — NOT just happy-path tests.\n"
     "- [NIT]: minor style/formatting/naming preference only.\n"
     "- ONLY output `VERDICT: FAIL` if there is at least one [CRITICAL] or [BUG] finding. NEVER fail a diff solely for [NIT] items.\n"
     "- Claims in the assistant's reply are NOT proof — trust ONLY the code/diff and command evidence.\n"
@@ -1088,10 +1120,11 @@ def should_run_fresh_audit(
     """
     if tracker is None:
         return True
-    files_for_diff = list(target_files or tracker.edited_code_files)
-    if not files_for_diff:
+    files_for_diff = list(target_files or tracker.edited_code_files or tracker.edited_files)
+    long_horizon_shell = len(tracker.terminal_runs) >= 15 and not tracker.test_suite_verified_after_last_edit
+    if not files_for_diff and not long_horizon_shell:
         return False
-    if len(files_for_diff) > 6:
+    if len(files_for_diff) > 6 or long_horizon_shell:
         return True
     if not (tracker.verified_after_last_edit and tracker.test_suite_verified_after_last_edit):
         return True
@@ -1124,7 +1157,11 @@ def run_fresh_verifier(
     """Run a fresh zero-history Qwen adversarial bug & reliability audit (~5-20s, zero sunk-cost bias)."""
     t0 = time.monotonic()
     rubric_text, rubric_source = read_immutable_review_rubric(cwd)
-    files_for_diff = list(target_files or (tracker.edited_code_files if tracker is not None else []))
+    files_for_diff = list(
+        target_files
+        or (tracker.edited_code_files if tracker is not None else [])
+        or (tracker.edited_files if tracker is not None else [])
+    )
     diff_text = collect_workspace_diff(cwd, undo_mgr=undo_mgr, target_files=files_for_diff)
     matched_checks = select_reliability_checks(diff_text, files_for_diff, home=home, cwd=cwd, max_checks=6)
     checks_block = format_reliability_checks_block(matched_checks)

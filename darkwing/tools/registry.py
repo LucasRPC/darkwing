@@ -178,10 +178,11 @@ ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     ),
     "process_manage": _tool_def(
         "process_manage",
-        "List, inspect, or stop running background terminal jobs.",
+        "List, inspect, wait for, or stop running background terminal jobs.",
         {
-            "action": {"type": "string", "enum": ["list", "status", "output", "kill"]},
+            "action": {"type": "string", "enum": ["list", "status", "output", "wait", "kill"]},
             "job_id": {"type": "string", "description": "Background job ID."},
+            "timeout": {"type": "number", "description": "Max seconds to block when action='wait' (default 90, max 180)."},
         },
         required=["action"],
     ),
@@ -597,6 +598,7 @@ class ToolRegistry:
             return self.terminal_mgr.manage_process(
                 str(args.get("action") or "list"),
                 job_id=args.get("job_id"),
+                timeout=args.get("timeout"),
             )
         if name == "memory":
             return memory_tool(

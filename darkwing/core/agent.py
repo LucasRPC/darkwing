@@ -55,6 +55,7 @@ from darkwing.core.verifier import (
     check_pre_finish_gate,
     format_live_hud_footer,
     is_greenfield_build,
+    missing_prompt_deliverables,
     run_fresh_verifier,
     should_run_fresh_audit,
 )
@@ -1146,6 +1147,9 @@ class DarkwingAgent:
         explore_nudge_step = max(0, int(os.environ.get("DARKWING_EXPLORATION_NUDGE", "28") or 0))
         no_write_streak = 0
         next_explore_nudge_at = explore_nudge_step
+        landing_gear_fired = False
+        wait_credits = 0
+        max_wait_credits = max(20, limit_iters // 2) if limit_iters > 0 else 0
         turn_pinned_effort: Optional[str] = None
         effort_sink: list[str] = stats["effort_route"]
         next_recovery_effort: Optional[str] = None
@@ -1479,22 +1483,23 @@ class DarkwingAgent:
                     if (
                         self._auto_verify_active()
                         and audit_strikes < max_audit_strikes
-                        and tracker.edited_code_files
+                        and (tracker.edited_code_files or tracker.edited_files or len(tracker.terminal_runs) >= 15)
                         and (limit_iters <= 0 or iteration < limit_iters)
                         and should_run_fresh_audit(
                             cwd=self.cwd,
                             tracker=tracker,
                             undo_mgr=self.undo_mgr,
-                            target_files=tracker.edited_code_files,
+                            target_files=tracker.edited_code_files or tracker.edited_files,
                             home=self.home,
                         )
                     ):
                         audit_strikes += 1
                         candidate_reply = str(assistant_msg.get("content") or "").strip()
+                        audit_targets = tracker.edited_code_files or tracker.edited_files
                         if self.on_tool_call is not None:
                             self.on_tool_call(
                                 "fresh_audit",
-                                {"files": ", ".join(tracker.edited_code_files[-4:]), "strike": f"{audit_strikes}/{max_audit_strikes}"},
+                                {"files": ", ".join(audit_targets[-4:]) or "(shell/artifacts)", "strike": f"{audit_strikes}/{max_audit_strikes}"},
                             )
                         vres = run_fresh_verifier(
                             client=self._client,
@@ -1505,7 +1510,7 @@ class DarkwingAgent:
                             assistant_reply=candidate_reply,
                             tracker=tracker,
                             undo_mgr=self.undo_mgr,
-                            target_files=tracker.edited_code_files,
+                            target_files=audit_targets,
                             home=self.home,
                         )
                         if self.on_tool_result is not None:
@@ -1708,6 +1713,21 @@ class DarkwingAgent:
                             stats["exploration_nudges"] += 1
                             content_out = content_out + _format_exploration_nudge(no_write_streak)
                             next_explore_nudge_at = no_write_streak + explore_nudge_step
+                        if (
+                            limit_iters >= 20
+                            and not landing_gear_fired
+                            and iteration >= int(limit_iters * 0.75)
+                        ):
+                            missing_delivs = missing_prompt_deliverables(tracker)
+                            if missing_delivs:
+                                landing_gear_fired = True
+                                stats["landing_gear_triggered"] = True
+                                content_out = (
+                                    content_out
+                                    + f"\n[budget_checkpoint: {iteration}/{limit_iters} work iterations used and required deliverable(s) "
+                                    f"are still missing on disk: {', '.join(missing_delivs)}. "
+                                    "Stop exploratory micro-refinements now — materialize your best working deliverable to disk and verify it end-to-end.]"
+                                )
                         hud = format_live_hud_footer(
                             prompt_tokens=last_prompt_tokens,
                             context_length=int(self.settings.context_length or 131072),
@@ -1741,6 +1761,27 @@ class DarkwingAgent:
                             pending_vision_sources.add("view_image")
                 if cancelled_mid_batch:
                     break
+                # Wait-Without-Spinning: pure process_manage wait/status heartbeats do not burn work iterations (bounded by max_wait_credits).
+                if (
+                    limit_iters > 0
+                    and wait_credits < max_wait_credits
+                    and prepared
+                    and all(
+                        (
+                            (tn == "process_manage" and str((pa or {}).get("action") or "").lower() in ("wait", "status", "list", "output"))
+                            or (
+                                tn == "tool_call"
+                                and str((pa or {}).get("name") or "") == "process_manage"
+                                and str((((pa or {}).get("arguments") or {}) if isinstance((pa or {}).get("arguments"), dict) else {}).get("action") or "").lower()
+                                in ("wait", "status", "list", "output")
+                            )
+                        )
+                        for _, tn, _, pa in prepared
+                    )
+                ):
+                    iteration = max(0, iteration - 1)
+                    wait_credits += 1
+                    stats["wait_iterations_refunded"] = wait_credits
                 if consecutive_loop_guards >= 4:
                     final_response = (
                         "Stopped automatically because the model repeated stuck tool calls 4 times in a row "

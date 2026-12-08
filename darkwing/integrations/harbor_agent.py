@@ -280,6 +280,8 @@ class DarkwingHarborAgent(BaseInstalledAgent):
             "DARKWING_NO_AT_EXPAND": "1",
             "DARKWING_AUTO_APPROVE": "1",
         }
+        if os.environ.get("DARKWING_AUTO_VERIFY"):
+            env["DARKWING_AUTO_VERIFY"] = os.environ["DARKWING_AUTO_VERIFY"]
         resolve_bin = (
             f'DW_BIN="{DARKWING_VENV_DIR}/bin/darkwing"; '
             '[ -x "$DW_BIN" ] || DW_BIN="$(command -v darkwing)"; '

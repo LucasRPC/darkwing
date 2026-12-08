@@ -178,11 +178,28 @@ def _compute_parallel_jobs() -> int:
 
 
 def _default_elastic_detach_s() -> float:
-    raw = os.environ.get("DARKWING_ELASTIC_DETACH_S", "25")
+    raw = os.environ.get("DARKWING_ELASTIC_DETACH_S", "60")
     try:
         return max(0.0, float(raw))
     except (TypeError, ValueError):
-        return 25.0
+        return 60.0
+
+
+_SLEEP_ONLY_RE = None
+
+
+def _is_sleep_only_command(cmd: str) -> bool:
+    """True for pure sleep/wait commands that must never be elastic-detached into zombie bg jobs."""
+    global _SLEEP_ONLY_RE
+    if _SLEEP_ONLY_RE is None:
+        import re as _re
+
+        _SLEEP_ONLY_RE = _re.compile(
+            r"^\s*(?:sleep\s+\d+(?:\.\d+)?(?:\s*(?:&&|;)\s*(?:echo\b.*|true))?|"
+            r"timeout\s+/t\s+\d+.*|start-sleep\b.*)$",
+            _re.IGNORECASE,
+        )
+    return bool(_SLEEP_ONLY_RE.match((cmd or "").strip()))
 
 
 _PERSISTENT_SERVICE_RE = None
@@ -458,8 +475,17 @@ class TerminalManager:
                     pass
 
         deadline = t0 + max(1, int(timeout))
-        detach_after = _default_elastic_detach_s() if elastic_detach_s is None else max(0.0, float(elastic_detach_s))
-        can_elastic_detach = detach_after > 0.0 and float(timeout) > detach_after
+        if elastic_detach_s is None:
+            detach_after = _default_elastic_detach_s()
+            if detach_after > 0.0 and float(timeout) >= 180.0:
+                detach_after = max(detach_after, min(120.0, float(timeout) * 0.4))
+        else:
+            detach_after = max(0.0, float(elastic_detach_s))
+        can_elastic_detach = (
+            detach_after > 0.0
+            and float(timeout) > detach_after
+            and not _is_sleep_only_command(cmd)
+        )
         detach_at = (t0 + detach_after) if can_elastic_detach else None
         timed_out = False
         cancelled = False
@@ -515,8 +541,9 @@ class TerminalManager:
                 if persist
                 else (
                     f"Command still running after {elapsed_now:.1f}s — auto-detached to background job `{jid}` "
-                    f"(pid={proc.pid}). Check live progress/rate via process_manage(action='status', job_id='{jid}'), "
-                    "kill & retune if it is making slow progress, or end your turn to wait reactively for completion."
+                    f"(pid={proc.pid}). To wait cleanly in ONE call (do NOT use `sleep` loops), call "
+                    f"process_manage(action='wait', job_id='{jid}', timeout=120); or check progress via "
+                    f"action='status', kill & retune if stuck, or end your turn to wait reactively."
                 )
             )
             return json.dumps({
@@ -574,7 +601,12 @@ class TerminalManager:
             payload["archive_digest"] = digest[:12]
         return json.dumps(payload, ensure_ascii=False)
 
-    def manage_process(self, action: str, job_id: Optional[str] = None) -> str:
+    def manage_process(
+        self,
+        action: str,
+        job_id: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> str:
         act = (action or "list").strip().lower()
         with self._lock:
             if act == "list":
@@ -592,12 +624,51 @@ class TerminalManager:
             job = self._jobs.get(str(job_id or ""))
             if job is None or job.session_id != self.session_id:
                 return json.dumps({"error": f"Unknown job_id: {job_id}"})
+            if act == "wait":
+                wait_s = max(1.0, min(180.0, float(timeout if timeout is not None else 90.0)))
+                wait_deadline = time.monotonic() + wait_s
+                cancelled = False
+                while not job.done:
+                    if self.cancel_event is not None and self.cancel_event.is_set():
+                        cancelled = True
+                        break
+                    rem = wait_deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._lock.wait(min(rem, 0.1))
+                raw = "".join(job.output_chunks)
+                elapsed_now = round((job.finished_at or time.time()) - job.started_at, 2)
+                if job.done:
+                    # Consume pending notification so the agent does not receive a duplicate event next turn.
+                    job.notification = None
+                    job.notified = True
+                    return json.dumps({
+                        "job_id": job.job_id,
+                        "done": True,
+                        "exit_code": job.exit_code,
+                        "elapsed_s": elapsed_now,
+                        "output": raw[-4000:],
+                    }, ensure_ascii=False)
+                return json.dumps({
+                    "job_id": job.job_id,
+                    "done": False,
+                    "still_running": True,
+                    "cancelled": cancelled,
+                    "elapsed_s": elapsed_now,
+                    "output": raw[-4000:],
+                    "note": (
+                        "Wait cancelled."
+                        if cancelled
+                        else f"Job `{job.job_id}` is still running after waiting {wait_s:.0f}s. Call action='wait' again or action='kill' if stuck."
+                    ),
+                }, ensure_ascii=False)
             if act in ("output", "poll", "status"):
                 raw = "".join(job.output_chunks)
                 return json.dumps({
                     "job_id": job.job_id,
                     "done": job.done,
                     "exit_code": job.exit_code,
+                    "elapsed_s": round((job.finished_at or time.time()) - job.started_at, 2),
                     "output": raw[-4000:],
                 }, ensure_ascii=False)
             if act in ("kill", "stop"):
