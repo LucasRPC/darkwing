@@ -56,15 +56,20 @@ jobs:
           cache-dependency-glob: "pyproject.toml"
 
       - name: Install Darkwing and dev dependencies
+        shell: bash
         run: |
-          uv venv .venv
-          uv pip install --python .venv -e ".[dev,vision]"
+          uv venv --python "${{ matrix.python-version }}" .venv
+          if [ -x ".venv/Scripts/python.exe" ]; then
+            uv pip install --python .venv/Scripts/python.exe -e ".[dev,vision]"
+          else
+            uv pip install --python .venv/bin/python -e ".[dev,vision]"
+          fi
 
       - name: Run full unit test suite (parallel)
         shell: bash
         run: |
           if [ -x ".venv/Scripts/pytest.exe" ]; then
-            .venv/Scripts/pytest.exe -n auto --dist loadfile -q tests
+            .venv/Scripts/pytest.exe -n auto --dist worksteal -q tests
           else
-            .venv/bin/pytest -n auto --dist loadfile -q tests
+            .venv/bin/pytest -n auto --dist worksteal -q tests
           fi
