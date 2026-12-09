@@ -197,9 +197,10 @@ class AgentSettings:
         c = cfg if cfg is not None else load_config()
         m = c.get("model") or {}
         raw_max_iter = m.get("max_iterations", c.get("max_iterations", 0))
+        cfg_provider = str(m.get("provider") or "qwen-local")
         inst = cls(
             model=str(m.get("name") or "huihui"),
-            provider=str(m.get("provider") or "qwen-local"),
+            provider=cfg_provider,
             protocol=str(m.get("protocol") or ""),
             base_url=str(m.get("base_url") or DEFAULT_QWEN_URL),
             api_key=str(m.get("api_key") or "local-only"),
@@ -217,4 +218,31 @@ class AgentSettings:
         for k, v in overrides.items():
             if hasattr(inst, k) and v is not None:
                 setattr(inst, k, v)
+
+        # If caller explicitly overrode provider (or passed a codex:// base_url) without
+        # specifying protocol, never inherit a stale protocol/base_url from local config.
+        explicit_provider = overrides.get("provider")
+        explicit_protocol = overrides.get("protocol")
+        explicit_base_url = overrides.get("base_url")
+        provider_changed = (
+            explicit_provider is not None
+            and str(explicit_provider).strip().lower() != cfg_provider.strip().lower()
+        )
+        codex_url_override = (
+            explicit_base_url is not None
+            and str(explicit_base_url).strip().lower().startswith("codex://")
+        )
+        if (provider_changed or codex_url_override) and explicit_protocol is None:
+            from darkwing.providers.catalog import get_provider_spec
+
+            spec = get_provider_spec(
+                inst.provider if provider_changed else "",
+                base_url=str(explicit_base_url or ""),
+                model=inst.model,
+            )
+            inst.protocol = spec.protocol
+            if explicit_base_url is None and spec.default_base_url:
+                inst.base_url = spec.default_base_url
+            if codex_url_override and explicit_provider is None:
+                inst.provider = spec.id
         return inst

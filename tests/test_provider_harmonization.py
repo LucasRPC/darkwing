@@ -960,3 +960,180 @@ def test_codex_late_cancelled_turn_event_ignored_and_history_cap_enforced(tmp_pa
     )
     assert len(tiny_seed) <= 60
 
+
+def test_codex_bridge_protocol_inheritance_sandbox_and_cumulative_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test for the 3 Codex bridge bugs:
+    1) AgentSettings.from_config(provider='codex') never inherits stale protocol='openai'.
+    2) thread/start sends writable sandbox ('workspace-write') + explicit approvalPolicy.
+    3) Cumulative tokenUsage.total is reported per turn with multi-turn delta subtraction.
+    """
+    from darkwing.config import AgentSettings
+
+    local_cfg = {
+        "model": {
+            "name": "qwen4",
+            "provider": "strata",
+            "protocol": "openai",
+            "base_url": "http://127.0.0.1:8084/v1",
+        }
+    }
+
+    # Bug 1: provider override resolves matching protocol & default_base_url automatically
+    codex_settings = AgentSettings.from_config(local_cfg, provider="codex", model="gpt-6-luna")
+    assert codex_settings.provider == "codex"
+    assert codex_settings.protocol == "codex-app-server"
+    assert codex_settings.base_url == "codex://app-server"
+
+    anth_settings = AgentSettings.from_config(local_cfg, provider="anthropic", model="claude-sonnet-4-6")
+    assert anth_settings.protocol == "anthropic"
+    assert anth_settings.base_url == "https://api.anthropic.com"
+
+    url_only = AgentSettings.from_config(local_cfg, base_url="codex://app-server")
+    assert url_only.protocol == "codex-app-server"
+    assert url_only.provider == "codex"
+
+    # DarkwingAgent(provider="codex") builds HarmonizedCodexAppServerClient without needing explicit protocol
+    agent = DarkwingAgent(
+        home=tmp_path / "dw_home",
+        cwd=str(tmp_path),
+        config=local_cfg,
+        provider="codex",
+        model="gpt-6-luna",
+        enable_sessions=False,
+        enable_memory=False,
+    )
+    try:
+        assert agent.settings.protocol == "codex-app-server"
+        assert isinstance(agent._client, HarmonizedCodexAppServerClient)
+    finally:
+        agent.close()
+
+    # Bugs 2 & 3: sandbox + approvalPolicy on thread/start, and cumulative multi-turn delta usage
+    thread_starts: list[dict[str, Any]] = []
+
+    class _CumulativeUsageCodex:
+        def __init__(self, **_kw: Any) -> None:
+            self.alive = True
+            self.notes: list[dict[str, Any]] = []
+            self.turn_num = 0
+            self.thread_num = 0
+
+        def initialize(self, *, timeout: float = 15.0) -> dict[str, Any]:
+            return {}
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+        def stderr_tail(self, n: int = 15) -> list[str]:
+            return []
+
+        def close(self) -> None:
+            self.alive = False
+
+        def request(self, method: str, params: dict[str, Any] | None = None, *, timeout: float = 30.0) -> dict[str, Any]:
+            p = dict(params or {})
+            if method == "thread/start":
+                self.thread_num += 1
+                self.turn_num = 0
+                thread_starts.append(p)
+                return {"thread": {"id": f"th_{self.thread_num}"}}
+            if method == "turn/start":
+                self.turn_num += 1
+                tid = p["threadId"]
+                turn_id = f"turn_{self.turn_num}"
+                if self.turn_num == 1:
+                    # 2 internal steps: total grows from 10K -> 175K while last is only 22K
+                    self.notes.extend([
+                        {
+                            "method": "thread/tokenUsage/updated",
+                            "params": {
+                                "threadId": tid,
+                                "turnId": turn_id,
+                                "tokenUsage": {
+                                    "total": {"inputTokens": 10000, "cachedInputTokens": 4000, "outputTokens": 200},
+                                    "last": {"inputTokens": 10000, "cachedInputTokens": 4000, "outputTokens": 200},
+                                },
+                            },
+                        },
+                        {
+                            "method": "thread/tokenUsage/updated",
+                            "params": {
+                                "threadId": tid,
+                                "turnId": turn_id,
+                                "tokenUsage": {
+                                    "total": {"inputTokens": 175000, "cachedInputTokens": 150000, "outputTokens": 3500},
+                                    "last": {"inputTokens": 22000, "cachedInputTokens": 20000, "outputTokens": 300},
+                                },
+                            },
+                        },
+                        {"method": "item/agentMessage/delta", "params": {"threadId": tid, "turnId": turn_id, "delta": "T1_OK"}},
+                        {"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}}},
+                    ])
+                else:
+                    # Turn 2 on SAME thread: cumulative thread total reaches 225K -> Turn 2 delta must be 50K!
+                    self.notes.extend([
+                        {
+                            "method": "thread/tokenUsage/updated",
+                            "params": {
+                                "threadId": tid,
+                                "turnId": turn_id,
+                                "tokenUsage": {
+                                    "total": {"inputTokens": 225000, "cachedInputTokens": 190000, "outputTokens": 4500},
+                                    "last": {"inputTokens": 25000, "cachedInputTokens": 20000, "outputTokens": 500},
+                                },
+                            },
+                        },
+                        {"method": "item/agentMessage/delta", "params": {"threadId": tid, "turnId": turn_id, "delta": "T2_OK"}},
+                        {"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}}},
+                    ])
+                return {"turn": {"id": turn_id}}
+            return {}
+
+        def take_server_request(self, timeout: float = 0.0) -> dict[str, Any] | None:
+            return None
+
+        def take_notification(self, timeout: float = 0.0) -> dict[str, Any] | None:
+            return self.notes.pop(0) if self.notes else None
+
+    # Default fail-closed client: workspace-write sandbox + on-request approvalPolicy
+    cli_default = HarmonizedCodexAppServerClient(
+        spec=get_provider_spec("codex"),
+        model="gpt-6-luna",
+        cwd=str(tmp_path),
+        client_factory=_CumulativeUsageCodex,
+    )
+    try:
+        r1 = cli_default.chat.completions.create(model="gpt-6-luna", messages=[{"role": "user", "content": "one"}], stream=False)
+        assert r1.usage.prompt_tokens == 175000
+        assert r1.usage.prompt_tokens_details.cached_tokens == 150000
+        assert r1.usage.completion_tokens == 3500
+        assert thread_starts[-1]["sandbox"] == "workspace-write"
+        assert thread_starts[-1]["approvalPolicy"] == "on-request"
+
+        # Turn 2 on same thread subtracts Turn 1 baseline cleanly (no double-counting!)
+        r2 = cli_default.chat.completions.create(model="gpt-6-luna", messages=[{"role": "user", "content": "two"}], stream=False)
+        assert r2.usage.prompt_tokens == 50000
+        assert r2.usage.prompt_tokens_details.cached_tokens == 40000
+        assert r2.usage.completion_tokens == 1000
+    finally:
+        cli_default.close()
+
+    # Auto-approve client without approval_callback uses approvalPolicy="never"
+    monkeypatch.setenv("DARKWING_CODEX_SANDBOX", "workspace-write")
+    cli_auto = HarmonizedCodexAppServerClient(
+        spec=get_provider_spec("codex"),
+        model="gpt-6-luna",
+        cwd=str(tmp_path),
+        auto_approve=True,
+        client_factory=_CumulativeUsageCodex,
+    )
+    try:
+        cli_auto.chat.completions.create(model="gpt-6-luna", messages=[{"role": "user", "content": "go"}], stream=False)
+        assert thread_starts[-1]["sandbox"] == "workspace-write"
+        assert thread_starts[-1]["approvalPolicy"] == "never"
+    finally:
+        cli_auto.close()
+
+

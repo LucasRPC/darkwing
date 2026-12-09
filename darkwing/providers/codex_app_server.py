@@ -496,15 +496,47 @@ def _map_codex_effort(effort: str) -> Optional[str]:
     return None
 
 
-def _extract_usage_from_codex(params: dict[str, Any]) -> Optional[SimpleNamespace]:
+_VALID_CODEX_SANDBOXES = frozenset({"read-only", "workspace-write", "danger-full-access"})
+
+
+def _normalize_codex_sandbox(raw: Optional[str]) -> str:
+    val = (raw if raw is not None else os.environ.get("DARKWING_CODEX_SANDBOX") or "workspace-write").strip().lower()
+    return val if val in _VALID_CODEX_SANDBOXES else "workspace-write"
+
+
+def _parse_codex_usage_counts(obj: dict[str, Any]) -> tuple[int, int, int]:
+    inp = int(obj.get("inputTokens") or obj.get("input_tokens") or obj.get("prompt_tokens") or 0)
+    cached = int(obj.get("cachedInputTokens") or obj.get("cached_input_tokens") or obj.get("cached_tokens") or 0)
+    out = int(obj.get("outputTokens") or obj.get("output_tokens") or obj.get("completion_tokens") or 0)
+    return inp, cached, out
+
+
+def _extract_raw_total_from_codex(params: dict[str, Any]) -> Optional[tuple[int, int, int]]:
     usage = params.get("tokenUsage") or params.get("usage")
-    if isinstance(usage, dict) and isinstance(usage.get("last"), dict):
-        usage = usage["last"]
+    if isinstance(usage, dict) and isinstance(usage.get("total"), dict):
+        inp, cached, out = _parse_codex_usage_counts(usage["total"])
+        if inp > 0 or out > 0:
+            return (inp, cached, out)
+    return None
+
+
+def _extract_usage_from_codex(
+    params: dict[str, Any],
+    *,
+    baseline: tuple[int, int, int] = (0, 0, 0),
+) -> Optional[SimpleNamespace]:
+    usage = params.get("tokenUsage") or params.get("usage")
     if not isinstance(usage, dict):
         return None
-    inp = int(usage.get("inputTokens") or usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
-    cached = int(usage.get("cachedInputTokens") or usage.get("cached_input_tokens") or usage.get("cached_tokens") or 0)
-    out = int(usage.get("outputTokens") or usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+    if isinstance(usage.get("total"), dict):
+        t_inp, t_cached, t_out = _parse_codex_usage_counts(usage["total"])
+        b_inp, b_cached, b_out = baseline
+        inp = max(0, t_inp - b_inp)
+        cached = max(0, t_cached - b_cached)
+        out = max(0, t_out - b_out)
+    else:
+        target = usage["last"] if isinstance(usage.get("last"), dict) else usage
+        inp, cached, out = _parse_codex_usage_counts(target)
     if inp == 0 and out == 0:
         return None
     return SimpleNamespace(
@@ -561,8 +593,14 @@ class _CodexTurnStream:
         self._timeout = timeout
         self._closed = False
         self._completed = False
+        self._usage_baseline: tuple[int, int, int] = getattr(owner, "_thread_total_usage", (0, 0, 0))
+        self._latest_total_usage: Optional[tuple[int, int, int]] = None
         self.terminal_status: Optional[str] = None
         self.finish_reason: Optional[str] = None
+
+    def _commit_usage_baseline(self) -> None:
+        if self._latest_total_usage is not None:
+            self._owner._thread_total_usage = self._latest_total_usage
 
     def _interrupt_active_turn(self) -> None:
         if self._turn_id and self._client.is_alive():
@@ -577,6 +615,7 @@ class _CodexTurnStream:
         if self._closed:
             return
         self._closed = True
+        self._commit_usage_baseline()
         if not self._completed:
             self.terminal_status = self.terminal_status or "interrupted"
             self.finish_reason = self.finish_reason or "interrupted"
@@ -687,13 +726,23 @@ class _CodexTurnStream:
                             timings=None,
                         )
             elif method == "thread/tokenUsage/updated":
-                usage_obj = _extract_usage_from_codex(params)
+                raw_tot = _extract_raw_total_from_codex(params)
+                if raw_tot is not None:
+                    self._latest_total_usage = raw_tot
+                usage_obj = _extract_usage_from_codex(params, baseline=self._usage_baseline)
                 if usage_obj is not None:
                     yield SimpleNamespace(choices=[], usage=usage_obj, timings=None)
             elif method == "turn/completed":
                 self._completed = True
                 turn_obj = params.get("turn") or {}
-                usage_obj = _extract_usage_from_codex(params) or _extract_usage_from_codex(turn_obj)
+                raw_tot = _extract_raw_total_from_codex(params) or _extract_raw_total_from_codex(turn_obj)
+                if raw_tot is not None:
+                    self._latest_total_usage = raw_tot
+                usage_obj = (
+                    _extract_usage_from_codex(params, baseline=self._usage_baseline)
+                    or _extract_usage_from_codex(turn_obj, baseline=self._usage_baseline)
+                )
+                self._commit_usage_baseline()
                 status = str(turn_obj.get("status") or "").strip().lower()
                 err = turn_obj.get("error")
                 if status == "completed" and not err:
@@ -804,6 +853,7 @@ class HarmonizedCodexAppServerClient:
         codex_home: Optional[str] = None,
         auto_approve: Optional[bool] = None,
         approval_callback: Optional[Callable[[str, str], bool]] = None,
+        sandbox: Optional[str] = None,
         timeout: float = 300.0,
         client_factory: Callable[..., CodexAppServerClient] = CodexAppServerClient,
     ) -> None:
@@ -819,11 +869,13 @@ class HarmonizedCodexAppServerClient:
             else bool(auto_approve)
         )
         self.approval_callback = approval_callback
+        self.sandbox = _normalize_codex_sandbox(sandbox)
         self.timeout = timeout
         self._client_factory = client_factory
         self._client: Optional[CodexAppServerClient] = None
         self._thread_id: Optional[str] = None
         self._thread_cwd: Optional[str] = None
+        self._thread_total_usage: tuple[int, int, int] = (0, 0, 0)
         self._lock = threading.Lock()
         self.chat = SimpleNamespace(completions=_HarmonizedCodexCompletions(self))
 
@@ -838,17 +890,22 @@ class HarmonizedCodexAppServerClient:
             if self._client is None or not self._client.is_alive():
                 self._thread_id = None
                 self._thread_cwd = None
+                self._thread_total_usage = (0, 0, 0)
                 self._client = self._client_factory(codex_bin=self.codex_bin, codex_home=self.codex_home)
                 self._client.initialize(timeout=15.0)
             if self._thread_id is not None and self._thread_cwd != self.cwd:
                 # Workspace changed: never reuse a thread bound to a different directory!
                 self._thread_id = None
                 self._thread_cwd = None
+                self._thread_total_usage = (0, 0, 0)
             if self._thread_id is None:
+                approval_policy = "never" if (self.auto_approve and self.approval_callback is None) else "on-request"
                 params: dict[str, Any] = {
                     "cwd": self.cwd,
                     "personality": "none",
                     "model": model,
+                    "sandbox": self.sandbox,
+                    "approvalPolicy": approval_policy,
                 }
                 combined_dev = "\n\n".join(
                     part for part in (developer_instructions.strip(), prior_history.strip()) if part
@@ -861,6 +918,7 @@ class HarmonizedCodexAppServerClient:
                     raise CodexAppServerError(-32603, f"codex thread/start returned no thread id: {sorted(res.keys())}")
                 self._thread_id = tid
                 self._thread_cwd = self.cwd
+                self._thread_total_usage = (0, 0, 0)
             return self._client, self._thread_id
 
     def rebind_workspace(self, new_cwd: str) -> None:
@@ -870,17 +928,20 @@ class HarmonizedCodexAppServerClient:
             self.cwd = resolved
             self._thread_id = None
             self._thread_cwd = None
+            self._thread_total_usage = (0, 0, 0)
 
     def reset_thread(self) -> None:
         """Start a fresh Codex thread on the next turn (called on ``/new`` or ``/resume``)."""
         with self._lock:
             self._thread_id = None
             self._thread_cwd = None
+            self._thread_total_usage = (0, 0, 0)
 
     def close(self) -> None:
         with self._lock:
             self._thread_id = None
             self._thread_cwd = None
+            self._thread_total_usage = (0, 0, 0)
             if self._client is not None:
                 with contextlib.suppress(Exception):
                     self._client.close()
