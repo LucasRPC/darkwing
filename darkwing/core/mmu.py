@@ -861,7 +861,7 @@ class SQLiteMMUStore:
                 parts.append(f"Goal: {goal_text.strip()[:700]}")
             parts.append(f"Modified files: {', '.join(edited) if edited else '(none yet)'}")
             if dead_ends:
-                parts.append("Dead-End Ledger (already failed — DO NOT repeat):")
+                parts.append("Dead-End Ledger (historical failures; check later outcomes):")
                 for eid, tool, ap, el in reversed(dead_ends):
                     parts.append(f"  - #{eid} {tool}({ap[:90]}): {el[:160]}")
             if blobs:

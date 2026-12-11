@@ -10,7 +10,8 @@ from typing import Any, Sequence
 
 from darkwing.config import env_flag
 from darkwing.core.epoch_archive import archive_batch
-from darkwing.core.receipts import archive_summary, command_cutoff, decode_tool_receipt, edited_paths, failed, failure_detail
+from darkwing.core.evidence import SessionEvidence
+from darkwing.core.receipts import archive_summary, decode_tool_receipt, edited_paths, failed, failure_detail
 
 _ARCHIVE_DIGEST_RE = re.compile(r"read_archive\(digest='([0-9a-f]{8,64})'", re.IGNORECASE)
 _STUB_PREFIXES = ("[Superseded read_file", "[Archived tool output", "[Masked observation")
@@ -254,6 +255,78 @@ def mask_aged_observations(
     return MicroCompactResult(updated, masked_count, reclaimed, tuple(masked_targets))
 
 
+def relevant_read(
+    messages: Sequence[dict[str, Any]], goal: str, *, archive_store: Any = None, mmu: Any = None,
+    before: int | None = None,
+) -> tuple[int, str] | None:
+    """Recover one historical source line for a named file, never an entire old read.
+
+    During compaction only reads being evicted qualify. On resume only hidden reads qualify.
+    A later read, edit or restore supersedes that source, even across tool wrappers.
+    """
+    if "." not in goal or not messages:
+        return None
+    names = {_norm_path(s.rstrip(".")) for s in re.findall(r"[\w./\\-]+\.[\w.-]+", goal)}
+    if not names:
+        return None
+    start = max(0, len(messages) - 240)
+    calls: dict = {}
+    candidates: dict[str, tuple[int, str]] = {}
+    for i, msg in enumerate(messages[start:], start):
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            calls.update(_tool_call_index([msg]))
+        if msg.get("role") != "tool":
+            continue
+        name, args = calls.pop(str(msg.get("tool_call_id") or ""), (msg.get("name"), {}))
+        text = msg.get("content")
+        if not isinstance(text, str):
+            continue
+        if candidates and name in ("patch", "write_file", "code_mode"):
+            data = decode_tool_receipt(text, history=True)
+            if data.get("savepoint_rollbacks"):
+                candidates.clear()
+            for path in edited_paths(name, args, data):
+                key = _norm_path(path)
+                for old in list(candidates):
+                    if key == old or key.endswith(os.sep + old) or old.endswith(os.sep + key):
+                        del candidates[old]
+        if name == "read_file":
+            key = _norm_path(str(args.get("path") or ""))
+            if key and (key in names or os.path.basename(key) in names):
+                candidates[key] = (i, text)
+    if len(candidates) != 1:
+        return None
+    path, (index, text) = next(iter(candidates.items()))
+    if before is not None and index >= before:
+        return None
+    hidden = text.startswith(("[Masked observation", "[Archived tool output"))
+    if hidden:
+        handle = _ARCHIVE_DIGEST_RE.search(text)
+        if archive_store is None or not handle:
+            return None
+        page = archive_store.read_page(handle[1], limit=32000)
+        if page.get("has_more") or page.get("tool_name") not in ("read_file", "tool_call"):
+            return None
+        text = page.get("content", "")
+    data = decode_tool_receipt(text, history=True)
+    blob = data.get("_paged_to_ram")
+    if isinstance(blob, str) and mmu is not None:
+        data = decode_tool_receipt(mmu.get_blob(blob) or "")
+    elif not hidden and before is None:
+        return None
+    body = data.get("content")
+    if failed(data) or not isinstance(body, str):
+        return None
+    terms = {s.casefold() for s in re.findall(r"\w{4,}", goal)} - set(re.findall(r"\w+", path.casefold()))
+    lines = (line.strip() for line in body[:32000].splitlines() if line.strip())
+    best = max(lines, key=lambda line: len(terms.intersection(re.findall(r"\w+", line.casefold()))), default="")
+    if not best:
+        return None
+    from darkwing.tools.file_safety import redact_secrets
+    excerpt, _ = redact_secrets(best, path=path)
+    return index, f"Historical excerpt from {path[:96]} (recheck before editing) {excerpt[:220]!r}"
+
+
 def build_working_state_brief(
     messages: Sequence[dict[str, Any]], *, max_chars: int = 1800, mmu_snapshot: str = "",
 ) -> str:
@@ -262,11 +335,9 @@ def build_working_state_brief(
     Preserves active user goal, modified files (incl. V4A patches), recent terminal exit codes,
     lossless archive digests, and saved memory notes.
     """
-    calls = _tool_call_index(messages)
+    calls: dict = {}
     user_goals: list[str] = []
-    edited_files: list[str] = []
-    term_runs: list[str] = []
-    last_edit: int | None = None
+    evidence = SessionEvidence()
     failed_attempts: list[str] = []
     digests: list[str] = []
     memory_notes: list[str] = []
@@ -275,7 +346,9 @@ def build_working_state_brief(
         if not isinstance(msg, dict):
             continue
         role = msg.get("role")
-        if role == "user" and not mmu_snapshot:
+        if role == "assistant" and msg.get("tool_calls"):
+            calls.update(_tool_call_index([msg]))
+        elif role == "user" and not mmu_snapshot:
             txt = _extract_text(msg.get("content")).strip()
             if txt.startswith("[Fresh-Context Bug Audit — FAIL") or txt.startswith("[Pre-Finish Verification Gate]"):
                 first_issue = next(
@@ -289,7 +362,7 @@ def build_working_state_brief(
                 user_goals.append(txt[:220].replace("\n", " "))
         elif role == "tool":
             tid = str(msg.get("tool_call_id") or "")
-            tname, args = calls.get(tid, (str(msg.get("name") or ""), {}))
+            tname, args = calls.pop(tid, (str(msg.get("name") or ""), {}))
             txt = _extract_text(msg.get("content"))
 
             if txt.startswith(_STUB_PREFIXES) or tname in ("terminal", "code_mode"):
@@ -305,10 +378,7 @@ def build_working_state_brief(
             if isinstance(output_digest, str) and re.fullmatch(r"[0-9a-f]{12,64}", output_digest):
                 if output_digest[:12] not in digests:
                     digests.append(output_digest[:12])
-            paths = edited_paths(tname, args, data)
-            for path in paths:
-                if not mmu_snapshot and path not in edited_files:
-                    edited_files.append(path)
+            evidence.observe(tname, args, data)
             if tname == "memory" and data.get("success") is True and args.get("action") in ("add", "replace"):
                 note = str(args.get("content") or "").strip()[:120]
                 if note and note not in memory_notes:
@@ -318,31 +388,19 @@ def build_working_state_brief(
                 entry = f"{target}: {failure_detail(data) or 'failed'}"
                 if entry not in failed_attempts:
                     failed_attempts.append(entry)
-            runs = data.get("commands_run") if tname == "code_mode" else None
-            if isinstance(runs, list):
-                cutoff = command_cutoff(data, len(runs), mixed=bool(paths))
-            else:
-                runs = [data if tname == "terminal" else data.get("verification")]
-                cutoff = 0
-            if paths or data.get("savepoint_rollbacks"):
-                last_edit = len(term_runs)
-            for i, run in enumerate(runs):
-                if not isinstance(run, dict):
-                    continue
-                cmd = str((args if tname == "terminal" else run).get("command") or "").strip()[:90]
-                if not cmd:
-                    continue
-                rc = run.get("exit_code", "?")
-                detail = f" ({failure_detail(run) or 'failed'})" if failed(run) else ""
-                term_runs.append(f"`{cmd}` -> exit={rc}{detail}")
-                if i < cutoff and last_edit is not None:
-                    last_edit = len(term_runs)
+
+    edited_files = list(evidence.files)
+    term_runs, last_edit = evidence.commands, evidence.last_edit
 
     lines: list[str] = [] if mmu_snapshot else ["[Working state]"]
     if user_goals:
         lines.append(f"- Goal: {user_goals[-1]}")
     if edited_files and not mmu_snapshot:
         lines.append("- Edited files: " + ", ".join(edited_files[-12:]))
+    if evidence.status:
+        lines.append("- Last recorded check: " + evidence.status)
+    if evidence.recovery:
+        lines.append("- " + evidence.recovery)
     if term_runs:
         start = max(0, len(term_runs) - 5)
         if last_edit is None:

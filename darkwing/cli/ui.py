@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import re
@@ -25,6 +24,7 @@ from rich.table import Table
 from rich.text import Text
 
 from darkwing import __version__
+from darkwing.core.receipts import decode_tool_receipt, failed
 from darkwing.runtime.stream_resilience import tail_from_parts
 from darkwing.runtime.local_qwen import ENGINE_SPECS
 
@@ -91,7 +91,7 @@ _WORKSPACE_COMMANDS = (
     ("/memory", "Read persistent notes."),
     ("/skills", "List available skills."),
     ("/learn", "Save a lesson from this session."),
-    ("/resume", "List sessions or resume one by ID."),
+    ("/resume", "Search sessions, or use last, row, ID or title."),
     ("/export", "Save the transcript as Markdown."),
     ("/new", "Start a new session."),
     ("/clear", "Redraw the workspace header."),
@@ -353,9 +353,11 @@ class DarkwingUI:
         self._ptk_session = None
         if _HAS_PTK and sys.stdin.isatty() and sys.stdout.isatty():
             style = PtkStyle.from_dict({
+                "": "bg:#19212c #e2e8f0",
+                "placeholder": "#8896a9",
                 "prompt.edge": "bold #5eead4",
                 "prompt.arrow": "bold #e2e8f0",
-                "bottom-toolbar": "bg:#0b1220 #94a3b8",
+                "bottom-toolbar": "bg:default #94a3b8",
                 "bottom-toolbar.key": "bold #f1f5f9",
                 "bottom-toolbar.q4": "bold #38bdf8",
                 "bottom-toolbar.ok": "bold #4ade80",
@@ -495,106 +497,68 @@ class DarkwingUI:
         engine_catalog: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         branch, dirty = _git_info(cwd)
-        gpu = _gpu_metrics()
-
-        # Derive engine statuses gracefully if called with legacy qwen_state-only signature
-        if engine_statuses is None:
-            engine_statuses = {
-                "qwen4": {"state": "off"},
-                "qwen": {"state": qwen_state},
-                "strata": {"state": "off"},
-            }
-            if qwen_state == "ready" and active_engine is None:
-                active_engine = "qwen"
-
-        width = self.console.width
-        compact = width < 64
+        width = min(78, self.console.width)
+        room = max(8, width - 6)
         accent, ink, muted = "#5eead4", "#e2e8f0", "#94a3b8"
-        brand = Text(" DARKWING ", style="bold #0f172a on #5eead4")
-        brand.append(f"  v{__version__}", style=muted)
-        brand.append("   /   Flight Deck", style=muted)
-        self.console.print()
-        self.console.print(Rule(brand, style="#334155", align="left"))
+        header = Text(">_  ", style=f"bold {accent}")
+        header.append("DARKWING", style=f"bold {ink}")
+        header.append(f"  v{__version__}", style=muted)
+        if room > 38:
+            header.append("Flight Deck".rjust(room - header.cell_len), style=muted)
+        header.truncate(room)
+        body = Text()
+        body.append_text(header)
+        body.append("\n")
 
-        def row(label: str, value: Text) -> None:
-            line = Text(f"  {label:<10}", style=muted)
-            line.append_text(value)
-            self.console.print(line)
+        def row(label: str, value: str, *, end: bool = False, style: str = ink) -> None:
+            size = max(4, room - 11)
+            text = Text(" ".join(value.split()), style=style)
+            if end and text.cell_len > size:
+                text = Text("…" + set_cell_size(text.plain[::-1], size - 1).rstrip()[::-1], style=style)
+            text.truncate(size, overflow="ellipsis")
+            body.append(f"\n{label:<11}", style=muted)
+            body.append_text(text)
 
-        # Keep the project name visible when the absolute path is wider than the terminal.
-        room = max(8, width - 12 - (cell_len(branch) + 10 if branch else 0))
-        path = cwd
-        if cell_len(path) > room:
-            tail = set_cell_size(path[::-1], room - 1).rstrip()[::-1]
-            path = "…" + tail
-        workspace = Text(path, style=ink)
-        if branch:
-            workspace.append(f"   {branch}", style=accent)
-            workspace.append(f" +{dirty}" if dirty else " clean", style="#fbbf24" if dirty else muted)
-        row("Workspace", workspace)
-        limits = f"{ctx_limit // 1024}K ctx" if ctx_limit % 1024 == 0 else f"{ctx_limit:,} ctx"
-        output = f"{max_output_tokens:,} out" if max_output_tokens else "server default out"
-        model_label = Text(model, style=f"bold {ink}")
-        model_label.truncate(max(1, width - 12), overflow="ellipsis")
-        row("Model", model_label)
         effort = (thinking_effort or ("high" if thinking_on else "auto")).lower()
-        row("Budget", Text(f"{limits}   {output}", style=ink))
-        mode = Text(f"Think {effort}", style=ink)
-        if local_only:
-            mode.append("   LOCAL-ONLY", style=f"bold {accent}")
-        elif hybrid_on:
-            mode.append("   HYBRID", style="bold #fbbf24")
+        limits = f"{ctx_limit // 1024}K ctx" if ctx_limit % 1024 == 0 else f"{ctx_limit:,} ctx"
+        row("Model", model, style=f"bold {ink}")
+        home = str(Path.home())
+        folder = "~" + cwd[len(home):] if cwd.startswith(home + os.sep) else cwd
+        row("Workspace", folder, end=True)
+        if branch:
+            row("Branch", branch + (f"  +{dirty}" if dirty else ""), style=accent)
+        access = "LOCAL-ONLY" if local_only else "HYBRID" if hybrid_on else "standard"
         if web_on:
-            mode.append("   WEB", style="bold #fbbf24")
-        row("Mode", mode)
-        if not compact:
-            context = "created" if project_md_created else "loaded" if project_md else "absent"
-            row("Project", Text(f"DARKWING.md {context}   {skills_count} skills", style=muted))
-            if managed_engines_available:
-                catalog = engine_catalog if engine_catalog is not None else [
-                    dict(ENGINE_SPECS[key], key=key, state=state.get("state"))
-                    for key, state in engine_statuses.items() if key in ENGINE_SPECS
-                ]
-                fleet = Text()
-                for item in catalog:
-                    state = item.get("state") or "off"
-                    if fleet:
-                        fleet.append("   ")
-                    fleet.append(str(item["short"]), style=ink)
-                    fleet.append(f" {state}", style=accent if state == "ready" else muted)
-                if fleet:
-                    row("Engines", fleet)
-            if gpu:
-                row("GPU", Text(
-                    f"{gpu['used_mib']/1024:.1f} / {gpu['total_mib']/1024:.1f} GiB   {gpu['temp_c']}°C",
-                    style=muted,
-                ))
+            access += " + WEB"
+        row("Mode", f"{access}   ·   {effort} reasoning   ·   {limits}", style=accent)
+        if project_md_created:
+            row("Project", "Created DARKWING.md", style=muted)
         self.console.print()
-        links = [("/help", "commands"), ("/models", "models"), ("@file", "attach"),
-                 ("/status", "details"), ("!cmd", "shell"), ("Alt+V", "image")]
+        self.console.print(Panel(body, width=width, padding=(0, 2), border_style="#475569"))
         rail = Text("  ")
-        for key, meaning in links:
-            if rail.cell_len + len(key) + len(meaning) + 1 > width:
+        for key, meaning in [("/resume", "sessions"), ("/models", "switch"), ("@file", "attach"),
+                             ("/help", "commands"), ("/status", "details")]:
+            if rail.cell_len + len(key) + len(meaning) + 1 > self.console.width:
                 break
-            rail.append(key, style=f"bold {accent}")
+            rail.append(key, style=accent)
             rail.append(f" {meaning}   ", style=muted)
         rail.rstrip()
         self.console.print(rail)
-        self.console.print(Rule(style="#334155"))
         self.console.print()
 
     def prompt_user(self, toolbar_fn: Callable[[], Any], *, default: str = "") -> str:
         if self._ptk_session is not None:
             def _prompt_msg():
                 images = f" [{len(self.pending_images)} img]" if self.pending_images else ""
-                return HTML(f"<prompt.edge>dw{images}</prompt.edge> <prompt.arrow>&gt;</prompt.arrow> ")
+                return HTML(f"<prompt.edge>  ›{images}  </prompt.edge>")
 
             return self._ptk_session.prompt(
                 _prompt_msg,
+                placeholder="Describe a task, @file for context, / for commands",
                 bottom_toolbar=toolbar_fn,
                 default=default,
             )
-        return input("dw > ")
+        return input("  >  ")
 
     def build_toolbar(
         self,
@@ -625,7 +589,7 @@ class DarkwingUI:
         def add(value: str, style: str, *, clip: bool = False) -> None:
             nonlocal remaining
             value = " ".join(value.split())
-            prefix = "  |  " if parts else " "
+            prefix = "  ·  " if parts else "  "
             room = remaining - len(prefix)
             if not value or room <= 0:
                 return
@@ -653,13 +617,13 @@ class DarkwingUI:
             add(flash, "warn", clip=True)
         if self.pending_images:
             add(f"{len(self.pending_images)} img", "warn")
-        add(f"ctx {pct}%", "off" if pct >= 80 else "warn" if pct >= 58 else "key")
-        add("think " + eff, "key")
+        add(f"{max(0, 100 - pct)}% context left", "off" if pct >= 80 else "warn" if pct >= 58 else "key")
+        add(eff, "dim")
         if sharpen_on:
             add("sharpen", "key")
         if undo_depth:
             add(f"undo {undo_depth}", "dim")
-        add(model, "q4", clip=remaining > 16)
+        add(model, "key", clip=remaining > 8)
         add("/help", "dim")
         return parts
 
@@ -985,11 +949,7 @@ class DarkwingUI:
             self._render_activity_live(f"Running {name}")
 
     def show_tool_result(self, name: str, result_str: str) -> None:
-        try:
-            # The agent can append context and timing annotations after the JSON receipt.
-            data, _ = json.JSONDecoder().raw_decode(result_str.lstrip())
-        except (ValueError, RecursionError):
-            data = {}
+        data = decode_tool_receipt(result_str, history=True)
         st_entry = self._tool_steps[-1] if self._tool_steps else None
         status = "ok"
         meta = ""
@@ -1000,6 +960,9 @@ class DarkwingUI:
                 status, meta = "err", "cancelled"
             elif data.get("error"):
                 status, meta = "err", self._clean_brief(str(data["error"]).splitlines()[0], 44)
+            elif failed(data):
+                status = "err"
+                meta = f"exit={data['exit_code']}" if data.get("exit_code") else "failed"
             elif name == "terminal" and "exit_code" in data:
                 rc = data["exit_code"]
                 el = data.get("elapsed_s", "")
@@ -1008,6 +971,12 @@ class DarkwingUI:
             elif name in ("patch", "write_file") and data.get("success"):
                 diags = data.get("diagnostics")
                 meta = f"{len(diags)} diagnostics" if diags else "saved"
+                check = data.get("verification")
+                if isinstance(check, dict):
+                    if failed(check):
+                        status, meta = "err", "saved, check failed"
+                    elif check.get("exit_code") == 0:
+                        meta = "saved, check passed"
             elif name == "speculate":
                 st = str(data.get("status", ""))
                 status = "ok" if st == "passed" else "err"
@@ -1051,19 +1020,27 @@ class DarkwingUI:
         self._phase = "idle"
 
         if not self.verbose_tools and self._tool_steps:
-            ok_cnt = sum(1 for s in self._tool_steps if s.get("status") == "ok")
-            err_cnt = sum(1 for s in self._tool_steps if s.get("status") == "err")
-            summary = Text("  Tools   ", style="#5eead4")
-            summary.append(
-                f"{len(self._tool_steps)} step{'s' if len(self._tool_steps) != 1 else ''} ",
-                style="dim #cbd5e1",
-            )
-            summary.append(f"({ok_cnt} passed", style="#5eead4")
-            if err_cnt:
-                summary.append(f", {err_cnt} failed", style="#fbbf24")
-            summary.append(")  ", style="dim #94a3b8")
-            summary.append("/trace or ^O to inspect", style="dim #64748b")
-            self.console.print(summary)
+            verbs = {"read_file": "Read", "terminal": "Ran", "search_files": "Searched",
+                     "patch": "Edited", "write_file": "Wrote", "code_mode": "Code"}
+            steps = self._tool_steps
+            errors = [step for step in steps if step["status"] == "err"]
+            shown = steps[-3:]
+            if errors and errors[-1] not in shown:
+                shown = [errors[-1], *shown[-2:]]
+            for step in shown:
+                problem = step["status"] == "err"
+                label = step["name"] if problem else verbs.get(step["name"], step["name"])
+                action = Text(f"  {label}  ", style="bold #fbbf24" if problem else "#5eead4")
+                detail = step["meta"] or ("failed" if problem else "")
+                space = max(5, self.console.width - action.cell_len - cell_len(detail) - 4)
+                target = Text(step["brief"], style="#cbd5e1")
+                target.truncate(space, overflow="ellipsis")
+                action.append_text(target)
+                if detail:
+                    action.append("  " + detail, style="#fbbf24" if problem else "#94a3b8")
+                self.console.print(action)
+            if len(steps) > len(shown):
+                self.info(f"  {len(steps)} steps   {len(errors)} failed   /trace for details", "#94a3b8")
             self.console.print()
         self._tool_steps = []
 
@@ -1107,7 +1084,7 @@ class DarkwingUI:
         extra = " · verification requested" if res.get("prefinish_gate_triggered") else ""
         meta = f" {el:.1f}s{tps_s} · {calls} call{'s' if calls != 1 else ''} · {pt:,} tok{kv_s} · ~{ctx_pct}% ctx{undo_s}{extra} "
         self.console.print()
-        self.console.print(Rule(Text(meta, style="dim #64748b"), style="#1e293b", align="right"))
+        self.console.print(" " + meta, style="#94a3b8", markup=False, no_wrap=True, overflow="ellipsis")
         self.console.print()
 
     def info(self, msg: str, style: str = "#38bdf8") -> None:
@@ -1342,17 +1319,47 @@ class DarkwingUI:
         title = f"Verifier: {res.get('verdict')} ({res.get('elapsed_s', 0)}s · rubric={res.get('rubric_source', 'none')})"
         self.console.print(Panel(Markdown(str(res.get("report") or "")), title=Text(title), border_style=color))
 
-    def render_sessions(self, rows: list[dict[str, Any]]) -> None:
+    def pick_session(self, rows, **kwargs):
+        from darkwing.cli.resume import pick
+        return pick(rows, **kwargs)
+
+    def render_sessions(self, rows: list[dict[str, Any]], *, numbers=None) -> None:
+        from darkwing.cli.resume import age, clean
         if not rows:
             self.info("No saved sessions yet.", "dim #64748b")
             return
-        tbl = Table(title="Recent Sessions", border_style="#1e3a5f", header_style="bold #38bdf8")
-        tbl.add_column("Session ID", style="bold #a78bfa", no_wrap=True)
-        tbl.add_column("Model", style="#38bdf8", no_wrap=True)
-        tbl.add_column("Title", style="#e2e8f0")
-        for r in rows:
-            tbl.add_row(Text(str(r["session_id"])), Text(str(r["model"])), Text(str(r["title"])[:70]))
-        self.console.print(tbl)
+        self.info("  Resume    /resume 1    /resume last    /resume <search>", "#5eead4")
+        table = Table.grid(padding=(0, 2))
+        for i, row in enumerate(rows, 1):
+            sid = row["session_id"]
+            table.add_row(Text(str((numbers or {}).get(sid, i)), style="#5eead4"),
+                          Text(clean(row["title"]), overflow="ellipsis", no_wrap=True),
+                          Text("here" if row.get("here") else clean(Path(row["cwd"]).name), style="#94a3b8"),
+                          Text(age(row["updated_at"]), style="#94a3b8"), Text(clean(sid), style="#94a3b8"))
+        self.console.print(table)
+
+    def render_resumed(self, agent, row: dict[str, Any]) -> None:
+        from darkwing.cli.resume import clean
+        from darkwing.tools.file_safety import redact_secrets
+
+        self.console.print()
+        title = clean(redact_secrets(row["title"])[0])
+        self.console.print(Text(f"  Resumed  {clean(row['session_id'])}    {title}", style="bold #5eead4"))
+        self.console.print(Text("  " + clean(agent.cwd), style="#94a3b8", overflow="ellipsis", no_wrap=True))
+        for label, message in (("You", agent._last_user_prompt), ("Darkwing", agent._last_reply)):
+            if message:
+                preview = clean(redact_secrets(message)[0])
+                if len(preview) > 320:
+                    preview = preview[:140] + " … " + preview[-160:]
+                line = Text(f"  {label:<10}", style="#94a3b8")
+                line.append(preview, style="#e2e8f0")
+                self.console.print(line)
+        for item in row.get("preview", "").splitlines():
+            if item.startswith(("Last recorded check:", "Recovery observed for ")):
+                self.console.print(Text("  " + clean(item), style="#94a3b8"))
+        if row.get("model") and row["model"] != agent.settings.model:
+            self.info(f"  Using {agent.settings.model}    Saved with {clean(row['model'])}", "#94a3b8")
+        self.console.print()
 
     def render_skills(self, skills: list[Any]) -> None:
         if not skills:

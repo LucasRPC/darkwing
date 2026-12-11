@@ -16,6 +16,9 @@ import psutil
 
 from darkwing.config import get_darkwing_home
 from darkwing.core.epoch_archive import EpochArchiveStore
+from darkwing.core.evidence import SessionEvidence
+from darkwing.core.micro_compact import _tool_call_index
+from darkwing.core.receipts import decode_tool_receipt
 from darkwing.tools.file_safety import redact_secrets
 
 
@@ -41,6 +44,21 @@ def _extract_text_content(content: Any) -> str:
     return ""
 
 
+def latest_exchange(messages: list[dict[str, Any]]) -> tuple[str, str]:
+    """Find the last human request and its reply without replaying tool traffic."""
+    reply = ""
+    for msg in reversed(messages):
+        if msg.get("role") == "assistant" and not msg.get("tool_calls") and not reply:
+            reply = _extract_text_content(msg.get("content")).strip()
+        elif msg.get("role") == "user":
+            text = _extract_text_content(msg.get("content")).strip()
+            if text.startswith(("[system_nudge:", "[Background job", "[Pre-Finish", "[Fresh-Context",
+                                "[Host Provenance", "[Compacted session context]")):
+                continue
+            return text.split("<workspace_files", 1)[0].split("[Execution Protocol", 1)[0].strip(), reply
+    return "", reply
+
+
 def extract_session_digest(
     messages: list[dict[str, Any]],
     *,
@@ -51,8 +69,8 @@ def extract_session_digest(
     """Deterministically distill a session transcript into a compact, secret-redacted retrieval digest (<1ms, 0 LLM calls)."""
     goals: list[str] = []
     outcomes: list[str] = []
-    edited_files: list[str] = []
-    seen_files: set[str] = set()
+    evidence = SessionEvidence()
+    calls: dict = {}
 
     for m in messages:
         if not isinstance(m, dict):
@@ -69,23 +87,13 @@ def extract_session_digest(
             first_chunk = " ".join(clean.splitlines()[:4]).strip()[:260]
             if first_chunk and first_chunk not in goals:
                 goals.append(first_chunk)
+        elif role == "tool":
+            name, args = calls.pop(str(m.get("tool_call_id") or ""), (m.get("name"), {}))
+            if name in ("patch", "write_file", "terminal", "code_mode"):
+                evidence.observe(name, args, decode_tool_receipt(txt, history=True))
         elif role == "assistant":
-            for tc in (m.get("tool_calls") or []):
-                fn = tc.get("function") if isinstance(tc, dict) else None
-                if not isinstance(fn, dict):
-                    continue
-                tname = str(fn.get("name") or "")
-                if tname in ("write_file", "patch"):
-                    raw_args = fn.get("arguments")
-                    try:
-                        args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
-                    except Exception:
-                        args = {}
-                    if isinstance(args, dict):
-                        fp = str(args.get("path") or args.get("file_path") or "").strip()
-                        if fp and fp not in seen_files:
-                            seen_files.add(fp)
-                            edited_files.append(fp)
+            if m.get("tool_calls"):
+                calls.update(_tool_call_index([m]))
             if txt and not m.get("tool_calls"):
                 concise = " ".join(txt.splitlines()[:6]).strip()[:360]
                 if concise and concise not in outcomes:
@@ -94,13 +102,18 @@ def extract_session_digest(
     parts: list[str] = []
     if title.strip():
         parts.append(f"Title: {title.strip()[:140]}")
+    if evidence.status:
+        parts.append("Last recorded check: " + evidence.status)
+    if evidence.recovery:
+        parts.append(evidence.recovery)
+    edited_files = list(evidence.files)
     if goals:
         parts.append("Goals: " + " | ".join(goals[:3]))
     if edited_files:
         parts.append("Files: " + ", ".join(edited_files[:12]))
     if outcomes:
         # Prioritize most recent conclusions/decisions
-        parts.append("Outcomes: " + " | ".join(outcomes[-2:]))
+        parts.append("Assistant report (unverified): " + " | ".join(outcomes[-2:]))
     if not parts:
         return "", ""
 
@@ -570,6 +583,27 @@ class SessionStore:
     def load_messages(self, session_id: str) -> list[dict[str, Any]]:
         msgs, _ = self.load_messages_with_revision(session_id)
         return msgs
+
+    def resume_summary(self, session_id: str) -> str:
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT summary FROM session_digests WHERE session_id=?", (session_id,)).fetchone()
+        return row[0] if row else ""
+
+    def resume_index(self, cwd: str, current: str) -> list[dict[str, Any]]:
+        """One metadata query for the picker. Never deserialize transcripts while browsing."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """SELECT s.session_id, s.cwd, s.title, s.model, s.updated_at,
+                          substr(d.summary, 1, 480) AS preview
+                   FROM sessions AS s LEFT JOIN session_digests AS d USING(session_id)
+                   WHERE s.session_id != ? AND
+                     (EXISTS (SELECT 1 FROM messages m WHERE m.session_id=s.session_id)
+                      OR EXISTS (SELECT 1 FROM pending_turns p WHERE p.session_id=s.session_id))
+                   ORDER BY s.updated_at DESC, s.rowid DESC""", (current,),
+            ).fetchall()
+        result = [dict(row, here=os.path.normcase(row["cwd"]) == os.path.normcase(cwd)) for row in rows]
+        result.sort(key=lambda r: not r["here"])
+        return result
 
     def list_sessions(self, limit: int = 20) -> list[dict[str, Any]]:
         with closing(self._connect()) as conn:

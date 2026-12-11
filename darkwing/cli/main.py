@@ -1184,23 +1184,38 @@ def _run_repl(
                     ui.error(f"Export failed: {exc}")
                 continue
 
-            if low.startswith("/resume"):
-                sid = line[7:].strip()
-                if not sid:
-                    if agent.session_store is None:
-                        ui.info("Sessions disabled.", "dim")
-                    else:
-                        ui.render_sessions(agent.session_store.list_sessions(12))
-                else:
-                    ok = agent.load_session(sid)
-                    if ok:
-                        last_ctx_tokens = 0
-                        ui.last_reasoning = ""
-                        ui.last_tool_steps = []
-                        ui.last_turn_meta = {}
-                        ui.success(f"Resumed session {sid} in {agent.cwd}")
-                    else:
-                        ui.error(f"Session not found: {sid}")
+            if low == "/resume" or low.startswith("/resume "):
+                import sqlite3
+                from darkwing.cli.resume import select
+                from darkwing.core.agent import _estimate_tokens
+
+                try:
+                    sid = select(ui, agent, line[7:].strip())
+                    if not sid:
+                        continue
+                    row = agent.session_store.get_session(sid)
+                    if not row:
+                        ui.warn("Session no longer exists. Open /resume again.")
+                        continue
+                    if row["cwd"] and not Path(row["cwd"]).is_dir():
+                        ui.warn(f"Saved workspace unavailable — {row['cwd']}")
+                        continue
+                    row["preview"] = agent.session_store.resume_summary(sid)
+                    if not agent.load_session(sid):
+                        ui.warn("Session has no recoverable messages.")
+                        continue
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    ui.error(f"Could not resume session — {exc}")
+                    continue
+                last_ctx_tokens = _estimate_tokens(agent.messages, [])
+                ui.last_reasoning = ""
+                ui.last_tool_steps = []
+                ui.last_turn_meta = {}
+                if pending_turns or next_prompt_default:
+                    pending_turns.clear()
+                    next_prompt_default = ""
+                    ui.warn("Cleared queued input from the previous workspace.")
+                ui.render_resumed(agent, row)
                 continue
 
             if low == "/skills":

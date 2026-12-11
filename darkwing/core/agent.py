@@ -11,6 +11,7 @@ import mimetypes
 import os
 from pathlib import Path
 import random
+import sqlite3
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -34,7 +35,7 @@ from darkwing.core.forensic_audit import (
 )
 from darkwing.core.skill_distiller import distill_session_skill
 from darkwing.core.memory_store import MemoryStore
-from darkwing.core.micro_compact import mask_aged_observations, micro_compact_superseded_reads
+from darkwing.core.micro_compact import mask_aged_observations, micro_compact_superseded_reads, relevant_read
 from darkwing.core.mmu import SQLiteMMUStore, decode_tool_receipt
 from darkwing.core.project_context import (
     ProjectContextResult,
@@ -445,6 +446,7 @@ class DarkwingAgent:
         self.messages: list[dict[str, Any]] = []
         self._bind_checklist()
         self._session_epoch: int = 0
+        self._resume_pending = False
         self._session_revision: int = 0
         self._session_base_len: int = 0
         self._turn_counter = 0
@@ -638,6 +640,7 @@ class DarkwingAgent:
                 store.seed_checklist(sid, legacy)
 
     def _reset_turn_context(self) -> None:
+        self._resume_pending = False
         self._last_turn_tracker = None
         self._last_user_prompt = ""
         self._last_reply = ""
@@ -709,6 +712,9 @@ class DarkwingAgent:
             self.mmu.switch_session_db(self.home / "archives" / f"mmu_{session_id}.sqlite3")
             self.mmu.hydrate_blobs_into(self.registry.code_kernel._ns)
         self._last_actual_prompt_tokens = 0
+        from darkwing.core.sessions import latest_exchange
+        self._last_user_prompt, self._last_reply = latest_exchange(self.messages)
+        self._resume_pending = True
         return True
 
     def _auto_verify_active(self) -> bool:
@@ -1325,6 +1331,17 @@ class DarkwingAgent:
                 self._apply_context_hygiene(tools, stats, messages=turn_msgs)
                 _sanitize_history_tool_calls(turn_msgs)
                 full_messages = [{"role": "system", "content": self.system_prompt}, *turn_msgs]
+                if self._resume_pending and self._session_epoch == turn_epoch:
+                    self._resume_pending = False
+                    try:
+                        recall = relevant_read(turn_msgs, user_message, archive_store=self.archive_store, mmu=self.mmu)
+                    except (OSError, sqlite3.Error):
+                        recall = None
+                    if recall:
+                        index, excerpt = recall
+                        # Leave the persisted transcript, user prompt and live verification untouched.
+                        source = turn_msgs[index]
+                        full_messages[index + 1] = {**source, "content": source["content"] + "\n" + excerpt}
 
                 assistant_msg = None
                 usage: dict[str, Any] = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
@@ -2045,6 +2062,8 @@ class DarkwingAgent:
         if self.session_store is not None:
             try:
                 title = user_message.strip().splitlines()[0][:120] if user_message.strip() else "Session"
+                if turn_expected_rev and title.casefold().rstrip(".!") in ("continue", "go on", "keep going", "resume"):
+                    title = None
                 merged_msgs, saved_revision = self.session_store.save_messages_with_revision(
                     turn_session_id,
                     turn_msgs,

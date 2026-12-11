@@ -15,7 +15,7 @@ import re
 import sqlite3
 from typing import Any
 
-from darkwing.core.micro_compact import build_working_state_brief
+from darkwing.core.micro_compact import build_working_state_brief, relevant_read
 from darkwing.runtime.hybrid_router import has_local_only_marker
 from darkwing.core.epoch_archive import EpochArchiveStore
 from darkwing.runtime.adaptive_thinking import build_auxiliary_thinking_kwargs
@@ -330,6 +330,14 @@ def compact_conversation(
                 f"file SHA-256 receipts. Newest journal first: {handles}"
             )
     if user_items:
+        try:
+            recall = relevant_read(messages, _message_text(next(
+                (m for m in reversed(messages) if m.get("role") == "user"), {}
+            )), before=tail_start, archive_store=archive_store)
+        except (OSError, sqlite3.Error):
+            recall = None
+        if recall:
+            handoff_parts.append(recall[1])
         handoff_parts.append("[User instructions & corrections]\n" + "\n".join(f"- {u}" for u in user_items))
     if summary_text:
         handoff_parts.append(f"[Semantic progress checklist]\n{summary_text}")

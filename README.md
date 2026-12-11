@@ -98,6 +98,21 @@ Interactive slash commands: `/setup` · `/models` · `/connect <provider|url>` �
 
 ---
 
+## Returning to a task
+
+Type `/resume` to open a searchable picker. Sessions from this workspace appear first. Type a title, folder, model or ID to filter. Move with the arrow keys or Page Up and Page Down. Enter restores the selection. Escape or Ctrl+C leaves your current session alone.
+
+| Command | Action |
+| --- | --- |
+| `/resume last` | Reopen the most recent other session in this directory |
+| `/resume 2` | Open the second session in the numbered list |
+| `/resume billing` | Find a title, workspace, model or ID fragment |
+| `/resume dw_abc123` | Open an exact ID or resolve a unique prefix |
+
+The CLI restores the saved workspace and transcript, keeps your current model and shows the latest exchange. The undo stack starts empty. A missing workspace leaves the current session open.
+
+[How Darkwing remembers checks and retrieves earlier observations](docs/SESSION_MEMORY.md)
+
 ## Development, Benchmarks & License
 
 ```bash
