@@ -12,6 +12,7 @@ import time
 from typing import Any, Optional
 
 from darkwing.config import env_flag
+from darkwing.core.receipts import archive_summary, decode_tool_receipt
 
 DEFAULT_MIN_ITEM_CHARS = 24_000
 DEFAULT_EPOCH_TRIGGER_CHARS = 48_000
@@ -289,6 +290,20 @@ class EpochArchiveStore:
         ]
 
 
+def archive_batch(store: Any, items: list[tuple[str, str]]) -> list[str]:
+    """Replace messages only after the store confirms the entire batch."""
+    try:
+        if hasattr(store, "put_many"):
+            digests = store.put_many(items)
+        else:
+            digests = [store.put(name, text) for name, text in items]
+        if len(digests) == len(items) and all(isinstance(d, str) and len(d) >= 12 for d in digests):
+            return digests
+    except Exception:
+        pass
+    return []
+
+
 def pack_aged_tool_results(
     messages: list[dict[str, Any]],
     store: EpochArchiveStore,
@@ -311,7 +326,7 @@ def pack_aged_tool_results(
         content = msg.get("content")
         if not isinstance(content, str) or len(content) < min_item_chars:
             continue
-        if content.startswith(("[Archived tool output", "[Superseded read_file")):
+        if content.startswith(("[Archived tool output", "[Superseded read_file", "[Masked observation")):
             continue
         # Never prematurely evict SKILL.md / DARKWING.md instructions while context is small
         if msg.get("name") == "read_file" and any(k in content[:300] for k in ("SKILL.md", "DARKWING.md", "REVIEW.md")):
@@ -322,22 +337,28 @@ def pack_aged_tool_results(
     if not candidates or reclaimable < epoch_trigger_chars:
         return EpochPackResult(messages, 0, 0, ())
 
+    digests = archive_batch(store, [(name, content) for _, name, content in candidates])
+    if not digests:
+        return EpochPackResult(messages, 0, 0, ())
     updated = list(messages)
     reclaimed = 0
-    digests: list[str] = []
-    for idx, tname, content in candidates:
-        digest = store.put(tname, content)
+    packed: list[str] = []
+    for (idx, tname, content), digest in zip(candidates, digests):
         short = digest[:12]
+        summary = archive_summary(decode_tool_receipt(content, history=True))
         head_preview = content[:180].replace("\n", " ")
+        preview = "" if summary else f"preview: {head_preview!r} | "
         stub = (
             f"[Archived tool output sha256:{short} ({tname}, {len(content):,} chars) | "
-            f"preview: {head_preview!r} | exact bytes preserved: "
-            f"read_archive(digest='{short}', mode='read'|'search', ...)]"
+            f"{preview}exact bytes preserved: "
+            f"read_archive(digest='{short}', mode='read'|'search', ...)]{summary}"
         )
+        if len(stub) >= len(content):
+            continue
         cp = dict(messages[idx])
         cp["content"] = stub
         updated[idx] = cp
         reclaimed += max(0, len(content) - len(stub))
-        digests.append(digest)
+        packed.append(digest)
 
-    return EpochPackResult(updated, len(candidates), reclaimed, tuple(digests))
+    return EpochPackResult(updated, len(packed), reclaimed, tuple(packed))

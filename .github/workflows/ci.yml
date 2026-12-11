@@ -66,3 +66,13 @@ jobs:
           else
             .venv/bin/pytest -n auto --dist worksteal -q tests
           fi
+
+      - name: Measure 100-event context replay
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          echo '### Context replay on Linux' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Median milliseconds and characters reclaimed over 31 measured trials' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          .venv/bin/python benchmarks/receipt_replay.py . | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

@@ -18,6 +18,7 @@ import re
 import time
 from typing import Any
 
+from darkwing.core.receipts import decode_tool_receipt, failed
 from darkwing.core.sessions import SessionStore
 from darkwing.tools.file_safety import redact_secrets
 
@@ -151,9 +152,7 @@ def analyze_message_trace(
                     evidence.append(txt[idx : idx + 140].splitlines()[0])
             if "[budget_checkpoint:" in txt:
                 tags.add("landing_gear_hit")
-            # Detect tool errors cleanly without re-parsing huge payloads
-            head = txt[:600]
-            if '"error":' in head or '"exit_code": 1' in head or '"exit_code": 2' in head:
+            if failed(decode_tool_receipt(txt, history=True)):
                 tool_error_counts[tname] += 1
 
     for tname, cnt in tool_error_counts.items():

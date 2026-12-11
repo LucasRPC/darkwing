@@ -248,7 +248,7 @@ def compact_conversation(
     tail = messages[tail_start:]
 
     # CRITICAL: capture deterministic working state & verbatim user corrections BEFORE pruning!
-    working_state = mmu_snapshot.strip() if mmu_snapshot.strip() else build_working_state_brief(messages)
+    working_state = build_working_state_brief(messages, mmu_snapshot=mmu_snapshot.strip())
     transcript = _render_for_summary(older)
 
     summary_text = ""

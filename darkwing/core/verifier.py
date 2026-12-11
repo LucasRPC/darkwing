@@ -24,8 +24,8 @@ from darkwing.core.reliability import format_reliability_checks_block, select_re
 from darkwing.runtime.adaptive_thinking import build_auxiliary_thinking_kwargs, is_llamacpp_model, is_qwen4_model
 from darkwing.tools.file_safety import walk_workspace_files
 from darkwing.tools.impact_tool import find_tests_for_modified_files
-from darkwing.tools.turn_undo import TurnUndoManager, extract_v4a_paths
-from darkwing.core.mmu import decode_tool_receipt
+from darkwing.tools.turn_undo import TurnUndoManager
+from darkwing.core.receipts import command_cutoff, decode_tool_receipt, edited_paths
 
 _CODE_EXTS = frozenset({
     ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
@@ -636,30 +636,20 @@ class TurnEvidenceTracker:
         self.last_write_paths.clear()
         data = decode_tool_receipt(result_str)
 
-        # Track file mutations uniformly across patch, write_file, AND code_mode (dw.write / dw.patch)
-        is_file_mut = (
-            (tool_name in ("patch", "write_file") and (data.get("success") or data.get("savepoint_rollbacks")))
-            or (tool_name == "code_mode" and bool(data.get("files_modified")))
-        )
-        if is_file_mut:
-            touched: list[str] = []
-            if isinstance(data.get("files_modified"), list):
-                touched.extend(str(p) for p in data["files_modified"])
-            elif isinstance(data.get("path"), str):
-                touched.append(data["path"])
-            elif isinstance(args.get("path"), str):
-                touched.append(args["path"])
-            elif tool_name == "patch" and isinstance(args.get("patch"), str):
-                touched.extend(extract_v4a_paths(args["patch"]))
-
-            if touched:
-                self.browser_verified_after_last_edit = False
+        touched = edited_paths(tool_name, args, data)
+        # Restoring bytes also invalidates a verification run against the previous state.
+        restores = data.get("savepoint_rollbacks")
+        if tool_name in ("patch", "write_file", "code_mode") and isinstance(restores, list):
+            touched.extend(p for p in restores if isinstance(p, str) and p)
+        if touched:
+            self.browser_verified_after_last_edit = False
             touched_scratch: list[str] = []
             touched_real_code = False
             for raw in touched:
                 rel = _rel_display(raw, self.cwd)
-                if rel not in self.last_write_paths:
-                    self.last_write_paths.append(rel)
+                if rel in self.last_write_paths:
+                    continue
+                self.last_write_paths.append(rel)
                 if _is_scratch_probe_path(rel):
                     touched_scratch.append(rel)
                 elif _is_code_path(rel):
@@ -729,11 +719,8 @@ class TurnEvidenceTracker:
         # Ingest command runs executed inside code_mode (dw.sh) + track consecutive code_mode error streaks
         if tool_name == "code_mode":
             runs = data.get("commands_run") or []
-            # Legacy mixed receipts do not establish that verification followed the edit.
             mixed = any(invalidates_verification(str(p)) for p in data.get("files_modified") or [])
-            cutoff = data.get("commands_before_last_edit")
-            if type(cutoff) is not int or not 0 <= cutoff <= len(runs):
-                cutoff = len(runs) if mixed else 0
+            cutoff = command_cutoff(data, len(runs), mixed=mixed)
             for idx, r in enumerate(runs):
                 if not isinstance(r, dict) or "exit_code" not in r:
                     continue

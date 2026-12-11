@@ -19,20 +19,8 @@ import threading
 import time
 from typing import Any, Optional
 
-from darkwing.tools.turn_undo import extract_v4a_paths
-
-_LESSON_FOOTER = "\n\n[STREAMED SCAR-TISSUE MEMORY]\n"
-
-
-def decode_tool_receipt(rendered: str) -> dict[str, Any]:
-    """Read structured execution evidence without interpreting appended memory lessons."""
-    if not isinstance(rendered, str) or not rendered.lstrip().startswith("{"):
-        return {}
-    try:
-        receipt = json.loads(rendered.partition(_LESSON_FOOTER)[0])
-    except ValueError:
-        return {}
-    return receipt if isinstance(receipt, dict) else {}
+from darkwing.core.receipts import LESSON_FOOTER, edited_paths, failed
+from darkwing.core.receipts import decode_tool_receipt as decode_tool_receipt
 
 _ERROR_LINE_RE = re.compile(
     r"(ERROR|CRITICAL|FATAL|WARN|Traceback|Exception|Error:|FAIL|AssertionError|Segmentation fault|SEH:)",
@@ -621,23 +609,13 @@ class SQLiteMMUStore:
         else:
             args = {}
 
-        file_path = str(args.get("path") or "") if isinstance(args, dict) else ""
+        if not isinstance(args, dict):
+            args = {}
+        file_path = str(args.get("path") or "")
         target_key = _target_fingerprint(tool, args, file_path)
-        parsed: Any = {}
-        try:
-            parsed = json.loads(result_str) if result_str.strip().startswith("{") else {}
-            bad = bool(
-                isinstance(parsed, dict)
-                and (
-                    parsed.get("error")
-                    or parsed.get("blocked")
-                    or parsed.get("ok") is False
-                    or (parsed.get("exit_code", 0) not in (0, None))
-                )
-            )
-        except Exception:
-            parsed = {}
-            bad = False
+        parsed = decode_tool_receipt(result_str)
+        edits = edited_paths(tool, args, parsed) if tool in _WRITE_TOOLS or tool == "code_mode" else ()
+        bad = failed(parsed) or (tool in _WRITE_TOOLS and not edits)
 
         batch_read_paths: list[str] = []
         if tool == "read_file" and not bad and isinstance(parsed, dict) and isinstance(parsed.get("files"), list):
@@ -659,6 +637,8 @@ class SQLiteMMUStore:
             first_err, err_lines = _extract_structured_error(parsed["content"], {})
         else:
             first_err, err_lines = _extract_structured_error(result_str, parsed)
+        if parsed.get("savepoint_rollbacks"):
+            first_err = f"Restored savepoint: {parsed['savepoint_rollbacks']}"[:240]
         if not bad and not err_lines:
             first_err = ""
 
@@ -768,7 +748,7 @@ class SQLiteMMUStore:
                     preview["json_keys"] = j_schema
                 # Preserve structured execution metadata so verifier/savepoints never lose exit_code or errors on paged outputs
                 if isinstance(parsed, dict):
-                    for meta_k in ("exit_code", "ok", "success", "files_modified", "files_read", "blobs_read", "diagnostics",
+                    for meta_k in ("exit_code", "ok", "success", "blocked", "files_modified", "files_read", "blobs_read", "diagnostics",
                                    "commands_run", "commands_before_last_edit", "reported_test_failure",
                                    "write_receipt", "write_receipts", "savepoint_rollbacks", "savepoint_errors"):
                         if meta_k in parsed:
@@ -791,7 +771,7 @@ class SQLiteMMUStore:
                 self.stats["chars_saved_by_paging"] += max(0, len(result_str) - len(out_str))
 
         if streamed_lessons:
-            out_str = out_str + _LESSON_FOOTER + "\n".join(f"- {x}" for x in streamed_lessons)
+            out_str = out_str + LESSON_FOOTER + "\n".join(f"- {x}" for x in streamed_lessons)
 
         now_ts = time.time()
         cur = self._conn.execute(
@@ -810,27 +790,12 @@ class SQLiteMMUStore:
             ),
         )
         event_id = int(cur.lastrowid or 0)
-        # Harmonized edit tracking: capture writes from write_file, patch (incl. V4A), AND code_mode (dw.write/dw.patch)
-        if not bad or (isinstance(parsed, dict) and parsed.get("savepoint_rollbacks")):
-            edited_paths: list[str] = []
-            if tool in ("write_file", "patch"):
-                if file_path:
-                    edited_paths.append(file_path)
-                if tool == "patch" and isinstance(args, dict) and isinstance(args.get("patch"), str):
-                    edited_paths.extend(extract_v4a_paths(args["patch"]))
-                if isinstance(parsed, dict) and isinstance(parsed.get("files"), list):
-                    edited_paths.extend(str(p) for p in parsed["files"] if isinstance(p, str))
-            elif tool == "code_mode" and isinstance(parsed, dict):
-                for mf in parsed.get("files_modified") or []:
-                    if isinstance(mf, str) and mf.strip():
-                        edited_paths.append(mf)
-            for ep in edited_paths:
-                norm_ep = str(ep).replace("\\", "/").lstrip("./").strip()
-                if norm_ep:
-                    self._conn.execute(
-                        "INSERT OR REPLACE INTO edited_files (file_path, tool, last_event_id, ts) VALUES (?, ?, ?, ?)",
-                        (norm_ep, tool, event_id, now_ts),
-                    )
+        for ep in edits:
+            norm_ep = ep.replace("\\", "/").removeprefix("./")
+            self._conn.execute(
+                "INSERT OR REPLACE INTO edited_files (file_path, tool, last_event_id, ts) VALUES (?, ?, ?, ?)",
+                (norm_ep, tool, event_id, now_ts),
+            )
         self._conn.commit()
         self._maybe_mine_scar_locked(
             event_id=event_id,
@@ -880,7 +845,7 @@ class SQLiteMMUStore:
                 "SELECT DISTINCT file_path FROM events "
                 "WHERE tool IN ('patch','write_file') AND ok=1 AND file_path IS NOT NULL"
             ).fetchall():
-                s = str(fp or "").replace("\\", "/").lstrip("./").strip()
+                s = str(fp or "").replace("\\", "/").removeprefix("./").strip()
                 if s and s not in seen_edited:
                     seen_edited.add(s)
                     edited.append(s)

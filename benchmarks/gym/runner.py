@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from statistics import median
 import socket
 import subprocess
 import tempfile
@@ -128,9 +129,26 @@ def _run_task(
             "prompt_tokens": prompt_tokens,
             "cached_tokens": cached_tokens,
             "fresh_input_tokens": fresh_tokens,
+            "completion_tokens": sum(int(t.get("completion_tokens") or 0) for t in turns),
+            "run_error": any(t.get("error") or t.get("cancelled") for t in turns),
             "tools_used": tools_used,
             "metrics": grade.metrics,
         }
+
+
+def attempt_costs(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """Count the work of unsuccessful attempts, keeping the frozen grade independent."""
+    passed = [r for r in results if r["passed"]]
+    keys = ("wall_s", "api_calls", "tool_calls", "prompt_tokens", "fresh_input_tokens", "completion_tokens")
+    return {
+        "attempts_with_errors": sum(bool(r.get("run_error")) for r in results),
+        "cost_per_pass": {
+            key: round(sum(row[key] for row in results) / len(passed), 2) for key in keys
+        } if passed else None,
+        "passing_task_medians": {
+            key: median(row[key] for row in passed) for key in keys
+        } if passed else None,
+    }
 
 
 def _run_extra_live_checks(*, base_url: str, model: str) -> dict[str, Any]:
@@ -351,6 +369,7 @@ def main() -> int:
         "total": len(results),
         "pass_rate": round((passed_n / len(results)) * 100.0, 1) if results else 0.0,
         "passing_task_averages": passing_stats,
+        **attempt_costs(results),
         "total_wall_s": total_wall,
         "total_api_calls": total_calls,
         "total_prompt_tokens": total_prompt,
@@ -360,10 +379,18 @@ def main() -> int:
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
+    cost = summary["cost_per_pass"]
+    cost_line = (
+        f"{cost['wall_s']} s, {cost['api_calls']} API calls, {cost['tool_calls']} tools, "
+        f"{cost['fresh_input_tokens']} fresh input tokens, {cost['completion_tokens']} output tokens"
+        if cost else "undefined with zero passes"
+    )
     md_lines = [
         f"# Darkwing-Clean Gym Results ({args.suite})",
         "",
         f"- **Pass rate:** `{passed_n}/{len(results)}` ({summary['pass_rate']}%)",
+        f"- **Attempts with errors or cancellation** {summary['attempts_with_errors']}",
+        f"- **Cost per pass including unsuccessful attempts** {cost_line}",
         f"- **Total wall time:** `{total_wall}s`",
         f"- **Total API calls:** `{total_calls}`",
         f"- **Total prompt tokens:** `{total_prompt:,}` (cached: `{total_cached:,}`)",
