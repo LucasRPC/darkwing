@@ -59,16 +59,21 @@ def _read_json(path: Path) -> dict:
         return {}
 
 
-def _port_busy(port: int) -> bool:
+def _listening_ports() -> set[int] | None:
     try:
-        for conn in psutil.net_connections(kind="tcp"):
-            if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port:
-                return True
-        return False
-    except Exception:
-        with socket.socket() as sock:
-            sock.settimeout(0.3)
-            return sock.connect_ex(("127.0.0.1", port)) == 0
+        return {c.laddr.port for c in psutil.net_connections(kind="tcp")
+                if c.status == psutil.CONN_LISTEN and c.laddr}
+    except (OSError, psutil.Error, NotImplementedError):
+        return None
+
+
+def _port_busy(port: int) -> bool:
+    ports = _listening_ports()
+    if ports is not None:
+        return port in ports
+    with socket.socket() as sock:
+        sock.settimeout(0.3)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
 
 
 def _query_served_models(port: int, timeout: float = 1.2) -> list[str] | None:
@@ -313,9 +318,11 @@ class _BaseLocalControl:
             return rec
         return None
 
-    def status(self) -> dict:
+    def status(self, *, listening_ports: set[int] | None = None) -> dict:
         extra = self._status_extra()
         rec = self._active_record()
+        if listening_ports is not None and self.port not in listening_ports and rec is None:
+            return {"state": "off", "owned": False, **extra}
         if rec is None:
             if self._is_healthy():
                 return {"state": "ready", "owned": False, **extra}
@@ -749,6 +756,8 @@ class Qwen35Control(_BaseLocalControl):
         return _resolve_qwen35_server().is_file() and _resolve_qwen35_model().is_file()
 
     def _is_healthy(self) -> bool:
+        if not _port_busy(self.port):
+            return False
         served = _query_served_models(self.port, timeout=1.0)
         if not served:
             return False
@@ -941,8 +950,15 @@ class LocalEngineHub:
         from concurrent.futures import ThreadPoolExecutor
 
         ctrls = {k: self.controller(k) for k in ENGINE_ORDER}
+        # One snapshot per display refresh. Lifecycle checks remain live.
+        ports = _listening_ports()
         with ThreadPoolExecutor(max_workers=len(ENGINE_ORDER)) as ex:
-            futs = {k: ex.submit(c.status) for k, c in ctrls.items()}
+            futs = {
+                k: ex.submit(c.status, listening_ports=ports)
+                if getattr(c.status, "__func__", None) is _BaseLocalControl.status
+                else ex.submit(c.status)
+                for k, c in ctrls.items()
+            }
             return {k: fut.result() for k, fut in futs.items()}
 
     def catalog(self, statuses: dict[str, dict] | None = None) -> list[dict[str, object]]:

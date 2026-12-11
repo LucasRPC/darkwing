@@ -10,7 +10,7 @@ import re
 import time
 from typing import Any, Optional
 
-from darkwing.tools.file_safety import get_read_block_error, resolve_safe_path
+from darkwing.tools.file_safety import get_read_block_error, redact_secrets, resolve_safe_path
 from darkwing.tools.impact_tool import analyze_symbol_impact
 from darkwing.tools.symbol_nav import search_symbols, symbol_nav_enabled
 
@@ -90,6 +90,9 @@ def search_files_tool(
     lim = max(1, min(int(limit or 50), 200))
     off = max(0, int(offset or 0))
 
+    if tgt not in {"content", "files", "files_only", "impact", "outline", "symbols"}:
+        return json.dumps({"error": f"Unknown search target: {tgt}"})
+
     if tgt == "impact":
         return json.dumps(analyze_symbol_impact(str(root), pattern or "", limit=lim), ensure_ascii=False)
 
@@ -165,6 +168,7 @@ def search_files_tool(
 
     matches: list[dict[str, Any]] = []
     total_matches = 0
+    literal = re.escape(raw_pat) == raw_pat
     for f in files:
         try:
             if f.stat().st_size > _MAX_FILE_BYTES:
@@ -175,14 +179,25 @@ def search_files_tool(
             text = raw.decode("utf-8", errors="replace")
         except OSError:
             continue
-        if not rx.search(text):
+        # Content search is line-oriented. A whole-file prefilter is only
+        # equivalent for literal patterns (anchors and lookarounds differ).
+        if literal and not rx.search(text):
             continue
-        rel = result_path(f)
+        rel = None
+        in_key = False
         for lineno, line in enumerate(text.splitlines(), 1):
+            if "-----BEGIN " in line and "PRIVATE KEY-----" in line:
+                in_key = True
+            masked = in_key
+            if "-----END " in line and "PRIVATE KEY-----" in line:
+                in_key = False
             if rx.search(line):
                 total_matches += 1
                 if total_matches > off and len(matches) < lim:
-                    snippet = line if len(line) <= 240 else line[:237] + "..."
+                    if rel is None:
+                        rel = result_path(f)
+                    safe = "[REDACTED:PRIVATE_KEY]" if masked else redact_secrets(line, path=f)[0]
+                    snippet = safe if len(safe) <= 240 else safe[:237] + "..."
                     matches.append({"file": rel, "line": lineno, "text": snippet})
 
     out = {

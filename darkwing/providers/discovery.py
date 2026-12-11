@@ -110,20 +110,31 @@ def _probe_ollama(host: str = "127.0.0.1", port: int = 11434, timeout: float = 0
                 loaded_names.add(str(item["name"]))
 
     spec = get_provider_spec("ollama")
-    out: list[DiscoveredModel] = []
+    models = []
     for item in models_raw[:40]:
-        if not isinstance(item, dict):
-            continue
-        name = str(item.get("name") or item.get("model") or "").strip()
-        if not name:
-            continue
+        if isinstance(item, dict):
+            name = str(item.get("name") or item.get("model") or "").strip()
+            if name:
+                models.append((name, item))
+
+    # Fetch independent metadata in bounded batches, preserving server order.
+    names = list(dict.fromkeys(name for i, (name, _) in enumerate(models)
+                               if i < 6 or name in loaded_names))
+
+    def show_model(name):
+        return _http_post_json(f"{base}/api/show", {"name": name}, timeout=min(timeout, 0.5))
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        details = dict(zip(names, pool.map(show_model, names)))
+
+    out: list[DiscoveredModel] = []
+    for name, item in models:
         size_bytes = item.get("size")
         size_gb = round(float(size_bytes) / (1024**3), 2) if isinstance(size_bytes, (int, float)) and size_bytes > 0 else None
         ctx = spec.default_context_length
         vision = any(tok in name.lower() for tok in ("vl", "vision", "llava", "gemma3", "qwen3", "qwen4", "minicpm"))
-        # Optional quick /api/show for first few models or loaded models
-        if name in loaded_names or len(out) < 6:
-            sc, show = _http_post_json(f"{base}/api/show", {"name": name}, timeout=min(timeout, 0.5))
+        if name in details:
+            sc, show = details[name]
             if sc == 200 and isinstance(show, dict):
                 mi = show.get("model_info") or {}
                 if isinstance(mi, dict):
@@ -300,6 +311,7 @@ def discover_local_ggufs(
 
     found: list[DiscoveredModel] = []
     seen_paths: set[str] = set()
+    projector_dirs: dict[Path, bool] = {}
     spec = get_provider_spec("llamacpp")
 
     for root in roots:
@@ -321,7 +333,9 @@ def discover_local_ggufs(
                     size_gb = round(p.stat().st_size / (1024**3), 2)
                 except OSError:
                     size_gb = None
-                has_mmproj = any("mmproj" in f.name.lower() for f in p.parent.glob("*.gguf"))
+                if p.parent not in projector_dirs:
+                    projector_dirs[p.parent] = any("mmproj" in f.name.lower() for f in p.parent.glob("*.gguf"))
+                has_mmproj = projector_dirs[p.parent]
                 found.append(
                     DiscoveredModel(
                         provider="llamacpp",

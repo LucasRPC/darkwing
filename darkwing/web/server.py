@@ -603,6 +603,7 @@ function applyStreamEvent(turn, ev) {
     if (!b.bodyEl.textContent && ev.final_response) b.bodyEl.textContent = ev.final_response;
     const kv = (ev.prompt_tokens && ev.cached_tokens) ? ` · ${Math.round(100*ev.cached_tokens/ev.prompt_tokens)}% KV` : '';
     b.metaEl.textContent = `${ev.elapsed_s}s · ${ev.api_calls} calls · ${ev.prompt_tokens} tok${kv}`;
+    if (ev.session_save_error) b.metaEl.textContent += ' · Session save failed — ' + ev.session_save_error;
   } else if (ev.type === 'error') {
     const b = ensureBubble(turn);
     updateBubbleSummary(b, true);
@@ -1383,7 +1384,9 @@ def create_app(
                     disp_name = name
                     if name == "tool_call":
                         disp_name = str(args.get("name") or "tool_call")
-                        inner_args = args.get("arguments") or {}
+                        inner_args = args.get("arguments")
+                        if not isinstance(inner_args, dict):
+                            inner_args = {}
                         raw = str(inner_args.get("path") or inner_args.get("command") or inner_args.get("digest") or inner_args.get("query") or "")
                     elif "code" in args:
                         raw = next((ln.strip() for ln in str(args["code"]).splitlines() if ln.strip()), "python")
@@ -1398,7 +1401,7 @@ def create_app(
                     ok = True
                     meta = ""
                     try:
-                        d = json.loads(result_str) if result_str.strip().startswith("{") else {}
+                        d, _ = json.JSONDecoder().raw_decode(result_str.lstrip())
                         if isinstance(d, dict):
                             if name == "fresh_audit" and "verdict" in d:
                                 ok = bool(d.get("passed"))
@@ -1407,8 +1410,8 @@ def create_app(
                                 ok = False
                                 meta = str(d.get("error") or "failed").splitlines()[0][:40]
                             elif "exit_code" in d:
-                                rc = int(d["exit_code"])
-                                ok = rc == 0
+                                rc = d["exit_code"]
+                                ok = str(rc) == "0"
                                 meta = f"exit={rc}, {d.get('elapsed_s', '')}s"
                             elif d.get("success"):
                                 meta = "saved"
@@ -1429,6 +1432,7 @@ def create_app(
                         "api_calls": res.get("api_calls", 0),
                         "prompt_tokens": res.get("prompt_tokens", 0),
                         "cached_tokens": res.get("cached_tokens", 0),
+                        "session_save_error": res.get("session_save_error") or res.get("session_conflict"),
                     })
                 except Exception as exc:
                     _emit({"type": "error", "message": str(exc)})

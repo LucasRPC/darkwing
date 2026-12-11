@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import functools
 import json
 import mimetypes
@@ -20,6 +20,7 @@ from openai import OpenAI
 
 from darkwing.config import AgentSettings, env_flag, get_darkwing_home, load_config
 from darkwing.core.compactor import compact_conversation
+from darkwing.core.trajectory import write_trajectory
 from darkwing.core.epoch_archive import (
     EpochArchiveStore,
     default_archive_path,
@@ -468,45 +469,55 @@ class DarkwingAgent:
     ) -> dict[str, Any]:
         """Hot-switch the active local or cloud backend via the provider harmonization layer."""
         spec = get_provider_spec(provider, base_url=base_url, model=model)
-        self.settings.provider = spec.id
-        self.settings.protocol = (protocol or spec.protocol or "openai").strip().lower()
-        self.settings.base_url = str(base_url or spec.default_base_url).rstrip("/")
-        self.settings.model = str(model)
+        # Keep the current backend usable if constructing the replacement fails.
+        candidate = replace(self.settings)
+        candidate.provider = spec.id
+        candidate.protocol = (protocol or spec.protocol or "openai").strip().lower()
+        candidate.base_url = str(base_url or spec.default_base_url).rstrip("/")
+        candidate.model = str(model)
         if api_key is not None:
-            self.settings.api_key = str(api_key)
+            candidate.api_key = str(api_key)
         if api_key_env is not None:
-            self.settings.api_key_env = str(api_key_env)
+            candidate.api_key_env = str(api_key_env)
         if profile is not None:
-            self.settings.profile = str(profile)
+            candidate.profile = str(profile)
         if context_length and int(context_length) > 0:
-            self.settings.context_length = int(context_length)
-        if max_output_tokens and int(max_output_tokens) > 0:
-            self.settings.max_output_tokens = int(max_output_tokens)
+            candidate.context_length = int(context_length)
+        if max_output_tokens is not None and int(max_output_tokens) >= 0:
+            candidate.max_output_tokens = int(max_output_tokens)
         if supports_vision is not None:
-            self.settings.supports_vision = bool(supports_vision)
+            candidate.supports_vision = bool(supports_vision)
         if thinking_effort:
-            self.settings.thinking_effort = str(thinking_effort)
-        self._detected_local_ctx = None
-        self._luna_batches.clear()
-        old_client = getattr(self, "_client", None)
-        if old_client is not None and callable(getattr(old_client, "close", None)):
-            try:
-                old_client.close()
-            except Exception:
-                pass
-        self._client = build_harmonized_client(
-            provider=self.settings.provider,
-            base_url=self.settings.base_url,
-            api_key=self.settings.api_key,
-            api_key_env=self.settings.api_key_env,
-            profile_name=self.settings.profile,
-            model=self.settings.model,
-            protocol=self.settings.protocol,
+            candidate.thinking_effort = str(thinking_effort)
+            candidate.enable_thinking = candidate.thinking_effort in ("low", "medium", "high", "xhigh", "max")
+        if (candidate.base_url, candidate.provider) != (self.settings.base_url, self.settings.provider):
+            candidate.api_key = api_key or ""
+            candidate.api_key_env = api_key_env or ""
+            candidate.profile = profile or ""
+        new_client = build_harmonized_client(
+            provider=candidate.provider,
+            base_url=candidate.base_url,
+            api_key=candidate.api_key,
+            api_key_env=candidate.api_key_env,
+            profile_name=candidate.profile,
+            model=candidate.model,
+            protocol=candidate.protocol,
             cwd=self.cwd,
             approval_callback=self._confirm_destructive,
             timeout=_build_http_timeout(),
             openai_cls=OpenAI,
         )
+        old_client = self._client
+        self.settings = candidate
+        self._client = new_client
+        self._detected_local_ctx = None
+        self._last_actual_prompt_tokens = 0
+        self._luna_batches.clear()
+        if old_client is not new_client and callable(getattr(old_client, "close", None)):
+            try:
+                old_client.close()
+            except Exception:
+                pass
         if getattr(self, "registry", None) is not None:
             self.registry.supports_vision = bool(self.settings.supports_vision)
         if self.delegation_mgr is not None:
@@ -811,7 +822,7 @@ class DarkwingAgent:
                 api_key=self.settings.api_key,
             )
         if exact is not None:
-            ctx_limit = exact.n_ctx
+            ctx_limit = min(exact.n_ctx, int(self.settings.context_length or exact.n_ctx))
             used_tokens = exact.prompt_tokens
         else:
             if self._detected_local_ctx is None and parse_loopback_base(self.settings.base_url) is not None:
@@ -1120,18 +1131,17 @@ class DarkwingAgent:
                             self.on_token(tok)
                     for tc in getattr(delta, "tool_calls", None) or []:
                         idx = int(getattr(tc, "index", 0) or 0)
-                        slot = tc_acc.setdefault(
-                            idx,
-                            {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
-                        )
+                        if idx not in tc_acc:
+                            tc_acc[idx] = {"id": "", "name": [], "arguments": []}
+                        slot = tc_acc[idx]
                         if getattr(tc, "id", None):
                             slot["id"] = tc.id
                         fn = getattr(tc, "function", None)
                         if fn is not None:
                             if getattr(fn, "name", None):
-                                slot["function"]["name"] += fn.name
+                                slot["name"].append(fn.name)
                             if getattr(fn, "arguments", None):
-                                slot["function"]["arguments"] += fn.arguments
+                                slot["arguments"].append(fn.arguments)
             except Exception:
                 if cancel_event.is_set():
                     cancelled_mid_stream = True
@@ -1139,7 +1149,7 @@ class DarkwingAgent:
                     raise
             finally:
                 self._active_stream = None
-                if (cancelled_mid_stream or loop_aborted) and hasattr(stream, "close"):
+                if hasattr(stream, "close"):
                     try:
                         stream.close()
                     except Exception:
@@ -1152,8 +1162,13 @@ class DarkwingAgent:
             if reasoning_parts:
                 msg_dict["reasoning_content"] = "".join(reasoning_parts)
             # Never emit half-streamed tool_calls on mid-stream cancel (protects message history integrity!)
-            if tc_acc and not cancelled_mid_stream:
-                msg_dict["tool_calls"] = [tc_acc[i] for i in sorted(tc_acc)]
+            if tc_acc and not cancelled_mid_stream and not cancel_event.is_set():
+                msg_dict["tool_calls"] = [
+                    {"id": slot["id"], "type": "function", "function": {
+                        "name": "".join(slot["name"]), "arguments": "".join(slot["arguments"]),
+                    }}
+                    for _, slot in sorted(tc_acc.items())
+                ]
                 if native_batches is not None:
                     native_batches.add(tuple(tc["id"] for tc in msg_dict["tool_calls"]))
             stream_usage: dict[str, Any] = _extract_usage(usage_obj)
@@ -1280,44 +1295,11 @@ class DarkwingAgent:
             if traj_checkpoint_path is None:
                 return
             try:
-                traj_checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_tp = traj_checkpoint_path.with_name(traj_checkpoint_path.name + ".tmp")
-                tools_used_now = stats.get("tools_used") or []
-                tmp_tp.write_text(
-                    json.dumps(
-                        {
-                            "schema_version": "darkwing-trajectory-v1",
-                            "session_id": turn_session_id,
-                            "model": self.settings.model,
-                            "provider": self.settings.provider,
-                            "thinking_effort": self.settings.thinking_effort,
-                            "temperature": self.settings.temperature,
-                            "context_length": self.settings.context_length,
-                            "max_output_tokens": self.settings.max_output_tokens,
-                            "supports_vision": self.settings.supports_vision,
-                            "finish_reason": "in_progress",
-                            "elapsed_s": round(time.monotonic() - t0, 2),
-                            "api_calls": stats.get("api_calls"),
-                            "tool_call_count": len(tools_used_now),
-                            "prompt_tokens": stats.get("prompt_tokens"),
-                            "completion_tokens": stats.get("completion_tokens"),
-                            "cached_tokens": stats.get("cached_tokens"),
-                            "wait_iterations_refunded": stats.get("wait_iterations_refunded", 0),
-                            "landing_gear_triggered": bool(stats.get("landing_gear_triggered")),
-                            "tools_used": tools_used_now,
-                            "effort_route": stats.get("effort_route"),
-                            "error": None,
-                            "final_response": None,
-                            "messages": turn_msgs,
-                        },
-                        indent=2,
-                        ensure_ascii=False,
-                    ),
-                    encoding="utf-8",
-                )
-                os.replace(tmp_tp, traj_checkpoint_path)
-            except OSError:
-                pass
+                snapshot = dict(stats, session_id=turn_session_id, messages=turn_msgs,
+                                elapsed_s=round(time.monotonic() - t0, 2))
+                write_trajectory(traj_checkpoint_path, self.settings, snapshot, "in_progress")
+            except OSError as exc:
+                stats["checkpoint_error"] = str(exc)
         turn_pinned_effort: Optional[str] = None
         effort_sink: list[str] = stats["effort_route"]
         next_recovery_effort: Optional[str] = None
@@ -2080,8 +2062,8 @@ class DarkwingAgent:
                     self._session_base_len = len(turn_msgs)
             except SessionConflictError as exc:
                 stats["session_conflict"] = str(exc)
-            except Exception:
-                pass
+            except Exception as exc:
+                stats["session_save_error"] = str(exc) or type(exc).__name__
 
         stats["elapsed_s"] = round(time.monotonic() - t0, 2)
         stats["final_response"] = final_response

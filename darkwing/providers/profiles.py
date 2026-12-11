@@ -66,7 +66,8 @@ class ModelProfile:
             protocol=protocol,
             api_key_env=api_key_env,
             context_length=int(raw.get("context_length") or spec.default_context_length),
-            max_output_tokens=int(raw.get("max_output_tokens") or spec.default_max_output_tokens),
+            max_output_tokens=int(raw["max_output_tokens"] if raw.get("max_output_tokens") is not None
+                                  else spec.default_max_output_tokens),
             supports_vision=bool(raw.get("supports_vision", spec.supports_vision)),
             enable_thinking=bool(raw.get("enable_thinking", False)),
             thinking_effort=str(raw.get("thinking_effort") or "auto"),

@@ -15,26 +15,12 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
-from darkwing.cli.setup_wizard import quick_connect, run_setup_wizard
-from darkwing.cli.ui import DarkwingUI, git_dirty_snapshot
 from darkwing.config import env_flag, get_darkwing_home, load_config, save_default_config_if_missing
-from darkwing.core.agent import DarkwingAgent
 from darkwing.core.prompt_sharpen import sharpen_prompt
-from darkwing.providers import (
-    ModelProfile,
-    apply_profile_to_config,
-    delete_profile,
-    detected_provider_auth,
-    discover_local_servers,
-    get_profile,
-    get_provider_spec,
-    list_profiles,
-    resolve_provider_id,
-    save_profile,
-    set_active_profile,
-)
+from darkwing.tools.file_safety import get_read_block_error, redact_secrets
+
 from darkwing.runtime.adaptive_thinking import next_thinking_effort, normalize_thinking_effort
 from darkwing.runtime.local_qwen import (
     ENGINE_SPECS,
@@ -44,6 +30,16 @@ from darkwing.runtime.local_qwen import (
     StrataControl,
     resolve_engine_key,
 )
+
+if TYPE_CHECKING:
+    from darkwing.cli.ui import DarkwingUI
+    from darkwing.core.agent import DarkwingAgent
+else:
+    def DarkwingAgent(**kwargs):
+        """Load the agent and its provider SDKs only for a real session."""
+        from darkwing.core.agent import DarkwingAgent as Agent
+        return Agent(**kwargs)
+
 
 _AT_FILE_RE = re.compile(r"(?:^|(?<=\s))@([A-Za-z0-9_./\\-]{1,180})")
 
@@ -169,7 +165,7 @@ def expand_at_mentions(text: str, cwd: str) -> tuple[str, list[str]]:
 
     Returns ``(augmented_prompt, attached_relative_paths)``. Small files (<=4 KB, up to 3)
     are attached directly so the model skips redundant read calls; larger files include
-    their verified relative path and line count.
+    their verified relative path and size.
     """
     root = Path(cwd).resolve()
     attached: list[str] = []
@@ -185,7 +181,7 @@ def expand_at_mentions(text: str, cwd: str) -> tuple[str, list[str]]:
             cand.relative_to(root)
         except Exception:
             continue
-        if not cand.is_file():
+        if get_read_block_error(cand) or not cand.is_file():
             continue
         rel_posix = cand.relative_to(root).as_posix()
         if rel_posix in seen:
@@ -193,12 +189,16 @@ def expand_at_mentions(text: str, cwd: str) -> tuple[str, list[str]]:
         seen.add(rel_posix)
         attached.append(rel_posix)
         try:
-            content = cand.read_text(encoding="utf-8", errors="replace")
-            n_lines = content.count("\n") + (1 if content else 0)
-            if len(snippets) < 3 and len(content) <= 4000:
-                snippets.append(f"### @{rel_posix} ({n_lines} lines)\n```\n{content.rstrip()}\n```")
+            with cand.open("rb") as stream:
+                data = stream.read(4001)
+            if len(data) > 4000 or len(snippets) >= 3:
+                snippets.append(f"### @{rel_posix} ({cand.stat().st_size:,} bytes — use read_file to inspect sections)")
+            elif b"\x00" in data:
+                snippets.append(f"### @{rel_posix} (binary file)")
             else:
-                snippets.append(f"### @{rel_posix} ({n_lines} lines — use read_file to inspect sections)")
+                content, _ = redact_secrets(data.decode("utf-8", errors="replace"), path=cand)
+                n_lines = len(content.splitlines())
+                snippets.append(f"### @{rel_posix} ({n_lines} lines)\n```\n{content.rstrip()}\n```")
         except OSError:
             snippets.append(f"### @{rel_posix}")
 
@@ -429,8 +429,6 @@ def _run_with_cancel_keys(
     )
 
     def _key_watcher() -> None:
-        if os.name != "nt" or not sys.stdin.isatty():
-            return
         try:
             import msvcrt
         except ImportError:
@@ -446,7 +444,7 @@ def _run_with_cancel_keys(
 
         while not stop_watch.is_set():
             if pause_watch.is_set():
-                time.sleep(0.05)
+                stop_watch.wait(0.05)
                 continue
             try:
                 if msvcrt.kbhit():
@@ -457,7 +455,7 @@ def _run_with_cancel_keys(
                     continue
             except Exception:
                 return
-            time.sleep(0.02)
+            stop_watch.wait(0.02)
 
     prev_sig = None
     try:
@@ -467,8 +465,10 @@ def _run_with_cancel_keys(
         prev_sig = None
 
     ui.start_turn_display()
-    watcher = threading.Thread(target=_key_watcher, daemon=True)
-    watcher.start()
+    watcher = None
+    if os.name == "nt" and sys.stdin.isatty() and sys.stdout.isatty():
+        watcher = threading.Thread(target=_key_watcher, daemon=True)
+        watcher.start()
     try:
         return agent.run(
             prompt,
@@ -488,7 +488,8 @@ def _run_with_cancel_keys(
         }
     finally:
         stop_watch.set()
-        watcher.join(timeout=0.3)
+        if watcher is not None:
+            watcher.join(timeout=0.3)
         rem_q, rem_draft, rem_imgs = ctrl.drain_remaining()
         if not ctrl.cancelled:
             if pending_turns_out is not None and rem_q:
@@ -557,6 +558,13 @@ def _run_repl(
     auto_sharpen: bool = False,
     auto_attach_live: bool = False,
 ) -> int:
+    from darkwing.cli.setup_wizard import quick_connect, run_setup_wizard
+    from darkwing.cli.ui import git_dirty_snapshot
+    from darkwing.providers import (
+        ModelProfile, delete_profile, detected_provider_auth, discover_local_servers,
+        get_profile, list_profiles, save_profile, set_active_profile,
+    )
+
     hub = LocalEngineHub(
         qwen4=qwen4 or Qwen4Control(),
         qwen=qwen,
@@ -604,7 +612,7 @@ def _run_repl(
             project_md_created=agent.project_context.created,
             skills_count=len(agent.skills),
             ctx_limit=int(agent.settings.context_length or 131072),
-            max_output_tokens=int(agent.settings.max_output_tokens or 12288),
+            max_output_tokens=int(agent.settings.max_output_tokens or 0),
             thinking_on=bool(agent.settings.enable_thinking),
             thinking_effort=str(getattr(agent.settings, "thinking_effort", "auto") or "auto"),
             hybrid_on=_env_on("DARKWING_HYBRID_ROUTER"),
@@ -696,7 +704,7 @@ def _run_repl(
             if pending_turns:
                 q_line, queued_images = pending_turns.popleft()
                 raw = q_line
-                ui.info(f"◈ ❯ {raw or '[attached image]'}", "#38bdf8")
+                ui.info(f"dw > {raw or '[attached image]'}", "#5eead4")
             else:
                 try:
                     if next_prompt_default:
@@ -864,7 +872,7 @@ def _run_repl(
                         base_url=agent.settings.base_url,
                         api_key_env=agent.settings.api_key_env,
                         context_length=int(agent.settings.context_length or 131072),
-                        max_output_tokens=int(agent.settings.max_output_tokens or 16384),
+                        max_output_tokens=int(agent.settings.max_output_tokens or 0),
                         supports_vision=bool(agent.settings.supports_vision),
                         thinking_effort=str(agent.settings.thinking_effort or "auto"),
                     )
@@ -1163,6 +1171,7 @@ def _run_repl(
                 last_ctx_tokens = 0
                 ui.last_reasoning = ""
                 ui.last_tool_steps = []
+                ui.last_turn_meta = {}
                 ui.success(f"Started fresh session: {agent.settings.session_id}")
                 continue
 
@@ -1185,7 +1194,11 @@ def _run_repl(
                 else:
                     ok = agent.load_session(sid)
                     if ok:
-                        ui.success(f"Resumed session {sid}")
+                        last_ctx_tokens = 0
+                        ui.last_reasoning = ""
+                        ui.last_tool_steps = []
+                        ui.last_turn_meta = {}
+                        ui.success(f"Resumed session {sid} in {agent.cwd}")
                     else:
                         ui.error(f"Session not found: {sid}")
                 continue
@@ -1339,7 +1352,6 @@ def _run_repl(
             )
     finally:
         ui.stop_live()
-        agent.close()
     return 0
 
 
@@ -1521,41 +1533,72 @@ def main(argv: Optional[list[str]] = None) -> int:
                 pass
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "setup":
+        from darkwing.cli.setup_wizard import run_setup_wizard
         save_default_config_if_missing()
         run_setup_wizard()
         return 0
     if raw_argv and raw_argv[0] == "review":
         return _run_review_cli(raw_argv[1:])
 
-    parser = argparse.ArgumentParser(prog="darkwing", description="Darkwing: Universal Local-First & Cloud-Harmonized AI Coding Agent Harness")
-    parser.add_argument("-q", "--query", "-p", "--prompt", dest="query", help="Run a single prompt non-interactively and exit (pass '-' to read from stdin)")
-    parser.add_argument("--image", action="append", default=[], help="Attach local image path(s) for native vision")
-    parser.add_argument("--cwd", default=os.getcwd(), help="Working directory")
-    parser.add_argument("--profile", default=None, help="Use a saved model profile from ~/.darkwing/config.yaml")
-    parser.add_argument("--provider", default=None, help="Provider ID (ollama, lmstudio, llamacpp, strata, anthropic, openai, openrouter, deepseek, groq, xai, gemini, custom-openai)")
-    parser.add_argument("--model", default=None, help="Override model name (fallback: DARKWING_MODEL)")
-    parser.add_argument("--base-url", default=None, help="Override OpenAI/Anthropic-compatible base URL (fallback: DARKWING_BASE_URL / OPENAI_BASE_URL)")
-    parser.add_argument("--api-key", default=None, help="Override API key (fallback: DARKWING_API_KEY / OPENAI_API_KEY)")
-    parser.add_argument("--reasoning-effort", default=None, help="Override reasoning effort: auto | off | low | medium | high | xhigh | max")
-    parser.add_argument("--temperature", type=float, default=None, help="Override sampling temperature (fallback: DARKWING_TEMPERATURE)")
-    parser.add_argument("--context-window", type=int, default=None, help="Override model context window in tokens")
-    parser.add_argument("--max-output-tokens", type=int, default=None, help="Override max output tokens per call (0 = omit max_tokens for strict-window servers)")
-    parser.add_argument("--supports-vision", default=None, choices=["true", "false", "1", "0"], help="Explicitly declare whether the target model accepts image inputs")
-    parser.add_argument("--no-at-expand", action="store_true", help="Disable inline @file prompt expansion in headless mode (fallback: DARKWING_NO_AT_EXPAND=1)")
-    parser.add_argument("--trajectory-out", default=None, help="Optional JSON file path to save the full headless session transcript and stats")
-    parser.add_argument("--setup", action="store_true", help="Launch interactive model discovery & provider setup wizard")
-    parser.add_argument("--engine", default=None, help="Auto-start local RTX 3090 engine: qwen4 | qwen | flash")
-    parser.add_argument("--max-iterations", type=int, default=None, help="Max tool iterations per turn (0 = unlimited, default)")
-    parser.add_argument("--sharpen", action="store_true", help="Sharpen the prompt before running")
-    parser.add_argument("--auto-qwen", action="store_true", help="Ensure local Qwen 27B server is running before executing")
-    parser.add_argument("--auto-qwen4", action="store_true", help="Ensure local Qwen4 35B-A3B (256K) server is running before executing")
-    parser.add_argument("--no-stream", action="store_true", help="Disable token streaming")
-    parser.add_argument("--web", action="store_true", help="Launch the local Darkwing Web UI")
-    parser.add_argument("--port", type=int, default=8765, help="Port for --web server (default 8765)")
-    parser.add_argument("prompt_positional", nargs="?", default=None, help="Optional single prompt (safe after '--' for leading-dash task prompts)")
+    from darkwing import __version__
+
+    parser = argparse.ArgumentParser(
+        prog="darkwing",
+        usage="darkwing [options] [prompt] | darkwing setup | darkwing review [options]",
+        description="Darkwing  /  Coding assistant for local and hosted models",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='Examples\n  darkwing\n  darkwing -q "Explain @src/main.py"\n  darkwing review --help',
+    )
+    parser.add_argument("--version", action="version", version=f"Darkwing {__version__}")
+    group = parser.add_argument_group("Workspace and prompt")
+    group.add_argument("-q", "--query", "-p", "--prompt", dest="query", help="Run a single prompt non-interactively and exit (pass '-' to read from stdin)")
+    group.add_argument("--image", action="append", default=[], help="Attach local image path(s) for native vision")
+    group.add_argument("--cwd", default=os.getcwd(), help="Working directory")
+    group = parser.add_argument_group("Model and generation")
+    group.add_argument("--profile", default=None, help="Use a saved model profile from ~/.darkwing/config.yaml")
+    group.add_argument("--provider", default=None, help="Provider ID (ollama, lmstudio, llamacpp, strata, anthropic, openai, openrouter, deepseek, groq, xai, gemini, custom-openai)")
+    group.add_argument("--model", default=None, help="Override model name (fallback: DARKWING_MODEL)")
+    group.add_argument("--base-url", default=None, help="Override OpenAI/Anthropic-compatible base URL (fallback: DARKWING_BASE_URL / OPENAI_BASE_URL)")
+    group.add_argument("--api-key", default=None, help="Override API key (fallback: DARKWING_API_KEY / OPENAI_API_KEY)")
+    group.add_argument("--reasoning-effort", default=None, help="Override reasoning effort: auto | off | low | medium | high | xhigh | max")
+    group.add_argument("--temperature", type=float, default=None, help="Override sampling temperature (fallback: DARKWING_TEMPERATURE)")
+    group.add_argument("--context-window", type=int, default=None, help="Override model context window in tokens")
+    group.add_argument("--max-output-tokens", type=int, default=None, help="Override max output tokens per call (0 = omit max_tokens for strict-window servers)")
+    group.add_argument("--supports-vision", default=None, choices=["true", "false", "1", "0"], help="Explicitly declare whether the target model accepts image inputs")
+    group = parser.add_argument_group("Execution")
+    group.add_argument("--no-at-expand", action="store_true", help="Disable inline @file prompt expansion in headless mode (fallback: DARKWING_NO_AT_EXPAND=1)")
+    group.add_argument("--trajectory-out", default=None, help="Optional JSON file path to save the full headless session transcript and stats")
+    group.add_argument("--setup", action="store_true", help="Launch interactive model discovery & provider setup wizard")
+    group.add_argument("--engine", default=None, help="Start a managed engine (qwen4, qwen35, qwen, flash)")
+    group.add_argument("--max-iterations", type=int, default=None, help="Max tool iterations per turn (0 = unlimited, default)")
+    group.add_argument("--sharpen", action="store_true", help="Sharpen the prompt before running")
+    group.add_argument("--auto-qwen", action="store_true", help="Ensure local Qwen 27B server is running before executing")
+    group.add_argument("--auto-qwen4", action="store_true", help="Ensure local Qwen4 35B-A3B (256K) server is running before executing")
+    group.add_argument("--no-stream", action="store_true", help="Disable token streaming")
+    group = parser.add_argument_group("Web interface")
+    group.add_argument("--web", action="store_true", help="Launch the local Darkwing Web UI")
+    group.add_argument("--port", type=int, default=8765, help="Port for --web server (default 8765)")
+    parser.add_argument("prompt_positional", metavar="prompt", nargs="?", help="Run once. Use -- before a prompt that starts with a dash.")
     args = parser.parse_args(_normalize_prompt_argv(raw_argv))
-    if args.query is None and args.prompt_positional is not None:
+    if args.query is not None and args.prompt_positional is not None:
+        parser.error("Supply the prompt once, either positionally or with -q.")
+    if args.query is None:
         args.query = args.prompt_positional
+    if args.query == "-":
+        args.query = sys.stdin.read()
+    if args.query is not None and not args.query.strip():
+        parser.error("The prompt is empty. Supply text or omit -q for interactive mode.")
+    if args.context_window is not None and args.context_window <= 0:
+        parser.error("--context-window must be positive")
+    if args.max_output_tokens is not None and args.max_output_tokens < 0:
+        parser.error("--max-output-tokens must be zero or positive")
+    if not Path(args.cwd).is_dir():
+        parser.error(f"Workspace does not exist or is not a directory: {args.cwd}")
+    if args.max_iterations is not None and args.max_iterations < 0:
+        parser.error("--max-iterations must be zero or positive")
+
+    from darkwing.cli.setup_wizard import run_setup_wizard
+    from darkwing.providers import apply_profile_to_config, get_provider_spec, resolve_provider_id
 
     is_first_run = not (get_darkwing_home() / "config.yaml").exists()
     save_default_config_if_missing()
@@ -1565,7 +1608,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     requested_engine = resolve_engine_key(args.engine) if args.engine else None
     if args.engine and requested_engine is None:
-        print(f"Unknown --engine value: {args.engine!r} (expected qwen4, qwen, or flash)", file=sys.stderr)
+        print(f"Unknown --engine value: {args.engine!r} (expected qwen4, qwen35, qwen, or flash)", file=sys.stderr)
         return 2
     if requested_engine is None:
         if args.auto_qwen4:
@@ -1679,7 +1722,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     started_ctrl = None
     if requested_engine is not None:
         hub = LocalEngineHub(qwen4=qwen4, qwen=qwen, strata=strata)
-        launch = hub.switch_to(requested_engine)
+        try:
+            launch = hub.switch_to(requested_engine)
+        except (OSError, RuntimeError) as exc:
+            print(f"Engine startup failed: {exc}", file=sys.stderr)
+            return 1
         started_ctrl = hub.controller(requested_engine)
         spec = ENGINE_SPECS[requested_engine]
         if not args.model:
@@ -1689,8 +1736,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             args.base_url = str(launch.get("base_url") or f"http://127.0.0.1:{port}/v1")
         cfg = dict(cfg)
         m_cfg = dict(cfg.get("model") or {})
-        m_cfg["context_length"] = int(launch.get("n_ctx") or spec["context_length"])
-        m_cfg["max_output_tokens"] = int(launch.get("max_output_tokens") or spec["max_output_tokens"])
+        engine_ctx = int(launch.get("n_ctx") or spec["context_length"])
+        m_cfg["context_length"] = min(engine_ctx, args.context_window or engine_ctx)
+        if args.max_output_tokens is None:
+            m_cfg["max_output_tokens"] = int(launch.get("max_output_tokens") or spec["max_output_tokens"])
         cfg["model"] = m_cfg
 
     try:
@@ -1732,7 +1781,7 @@ def _run_cli_session(
             agent_kw["on_token"] = lambda _tok: None
         agent = DarkwingAgent(**agent_kw)
         try:
-            prompt = sys.stdin.read() if args.query == "-" else args.query
+            prompt = args.query
             no_at_expand = bool(getattr(args, "no_at_expand", False)) or env_flag("DARKWING_NO_AT_EXPAND", False)
             if "@" in prompt and not no_at_expand:
                 prompt, _ = expand_at_mentions(prompt, agent.cwd)
@@ -1744,9 +1793,7 @@ def _run_cli_session(
                 run_kw["trajectory_out"] = traj_out
             res = agent.run(prompt, **run_kw)
             if traj_out:
-                import json as _json
-                tp = Path(traj_out).expanduser()
-                tp.parent.mkdir(parents=True, exist_ok=True)
+                from darkwing.core.trajectory import write_trajectory
                 finish_reason = (
                     "error"
                     if res.get("error")
@@ -1756,39 +1803,15 @@ def _run_cli_session(
                     if res.get("max_iterations_reached")
                     else "completed"
                 )
-                tools_used = res.get("tools_used") or []
-                tp.write_text(
-                    _json.dumps(
-                        {
-                            "schema_version": "darkwing-trajectory-v1",
-                            "session_id": res.get("session_id"),
-                            "model": agent.settings.model,
-                            "provider": agent.settings.provider,
-                            "thinking_effort": agent.settings.thinking_effort,
-                            "temperature": agent.settings.temperature,
-                            "context_length": agent.settings.context_length,
-                            "max_output_tokens": agent.settings.max_output_tokens,
-                            "supports_vision": agent.settings.supports_vision,
-                            "finish_reason": finish_reason,
-                            "elapsed_s": res.get("elapsed_s"),
-                            "api_calls": res.get("api_calls"),
-                            "tool_call_count": len(tools_used),
-                            "prompt_tokens": res.get("prompt_tokens"),
-                            "completion_tokens": res.get("completion_tokens"),
-                            "cached_tokens": res.get("cached_tokens"),
-                            "wait_iterations_refunded": res.get("wait_iterations_refunded", 0),
-                            "landing_gear_triggered": bool(res.get("landing_gear_triggered")),
-                            "tools_used": tools_used,
-                            "effort_route": res.get("effort_route"),
-                            "error": res.get("error"),
-                            "final_response": res.get("final_response"),
-                            "messages": res.get("messages"),
-                        },
-                        indent=2,
-                        ensure_ascii=False,
-                    ),
-                    encoding="utf-8",
-                )
+                try:
+                    write_trajectory(Path(traj_out).expanduser(), agent.settings, res, finish_reason)
+                except OSError as exc:
+                    print(f"Could not save trajectory: {exc}", file=sys.stderr)
+                    print(res.get("final_response") or "")
+                    return 1
+            for issue in ("session_conflict", "session_save_error", "checkpoint_error"):
+                if res.get(issue):
+                    print(f"Warning: {issue}: {res[issue]}", file=sys.stderr)
             if res.get("error"):
                 print(f"Error: {res['error']}", file=sys.stderr, flush=True)
             print(res.get("final_response") or "")
@@ -1796,9 +1819,11 @@ def _run_cli_session(
         finally:
             agent.close()
 
+    from darkwing.cli.ui import DarkwingUI
+
     ui = DarkwingUI(
         history_path=get_darkwing_home() / "history.txt",
-        cwd_getter=lambda: str(Path(args.cwd).resolve()),
+        cwd_getter=lambda: agent.cwd,
     )
     pause_watch = threading.Event()
     stream_cb = None if args.no_stream else ui.on_token
