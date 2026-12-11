@@ -331,16 +331,47 @@ _AUDIT_JS = r"""
 """
 
 
-def find_chromium_binary() -> Optional[str]:
-    """Locate a local Chromium, Chrome, Edge, or Playwright Chromium binary."""
-    override = (os.environ.get("DARKWING_BROWSER_BIN") or "").strip()
-    if override and Path(override).is_file():
-        return str(Path(override).resolve())
+def find_chromium_binaries() -> list[str]:
+    """Return ordered list of locally installed headless-capable Chromium/Chrome/Edge binaries.
 
-    for cmd in ("chrome", "google-chrome", "chromium", "chromium-browser", "msedge", "brave"):
+    On Windows, dedicated ``chrome-headless-shell`` binaries (if present) are prioritized first
+    because full GUI browsers can exit early when delegating to an existing desktop session.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(path_like: str | Path) -> None:
+        try:
+            p = Path(path_like)
+            if p.is_file():
+                resolved = str(p.resolve())
+                key = resolved.lower() if os.name == "nt" else resolved
+                if key not in seen:
+                    seen.add(key)
+                    out.append(resolved)
+        except OSError:
+            pass
+
+    override = (os.environ.get("DARKWING_BROWSER_BIN") or "").strip()
+    if override:
+        _add(override)
+
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            pw_root = Path(local_app) / "ms-playwright"
+            if pw_root.is_dir():
+                for pat in (
+                    "chromium_headless_shell-*/chrome-headless-shell-win64/chrome-headless-shell.exe",
+                    "chromium_headless_shell-*/chrome-headless-shell-win/chrome-headless-shell.exe",
+                ):
+                    for m in sorted(pw_root.glob(pat), reverse=True):
+                        _add(m)
+
+    for cmd in ("chrome-headless-shell", "chrome", "google-chrome", "chromium", "chromium-browser", "msedge", "brave"):
         found = shutil.which(cmd)
         if found:
-            return found
+            _add(found)
 
     candidates: list[Path] = []
     if os.name == "nt":
@@ -361,10 +392,8 @@ def find_chromium_binary() -> Optional[str]:
                 for pat in (
                     "chromium-*/chrome-win64/chrome.exe",
                     "chromium-*/chrome-win/chrome.exe",
-                    "chromium_headless_shell-*/chrome-headless-shell-win64/chrome-headless-shell.exe",
                 ):
-                    matches = sorted(pw_root.glob(pat), reverse=True)
-                    candidates.extend(matches)
+                    candidates.extend(sorted(pw_root.glob(pat), reverse=True))
     else:
         candidates.extend([
             Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
@@ -380,16 +409,21 @@ def find_chromium_binary() -> Optional[str]:
         ):
             if pw_root.is_dir():
                 for pat in (
+                    "chromium_headless_shell-*/chrome-linux/headless_shell",
                     "chromium-*/chrome-linux/chrome",
                     "chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium",
-                    "chromium_headless_shell-*/chrome-linux/headless_shell",
                 ):
                     candidates.extend(sorted(pw_root.glob(pat), reverse=True))
 
     for p in candidates:
-        if p.is_file():
-            return str(p.resolve())
-    return None
+        _add(p)
+    return out
+
+
+def find_chromium_binary() -> Optional[str]:
+    """Locate a local Chromium, Chrome, Edge, or Playwright Chromium binary."""
+    bins = find_chromium_binaries()
+    return bins[0] if bins else None
 
 
 class _CDPWebSocket:
@@ -638,10 +672,18 @@ def _launch_browser_cdp(binary: str, user_data_dir: Path, *, timeout_s: float = 
     reader = threading.Thread(target=_read_stderr, daemon=True)
     reader.start()
 
+    active_port_file = user_data_dir / "DevToolsActivePort"
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if port_box:
             return proc, port_box[0]
+        if active_port_file.is_file():
+            try:
+                first_ln = active_port_file.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+                if first_ln.isdigit() and int(first_ln) > 0:
+                    return proc, int(first_ln)
+            except Exception:
+                pass
         if proc.poll() is not None:
             break
         time.sleep(0.05)
@@ -749,8 +791,8 @@ def web_inspect_tool(
     if err:
         return json.dumps({"ok": False, "error": err}, ensure_ascii=False)
 
-    binary = find_chromium_binary()
-    if not binary:
+    binaries = find_chromium_binaries()
+    if not binaries:
         return json.dumps(
             {
                 "ok": False,
@@ -783,7 +825,19 @@ def web_inspect_tool(
             assert resolved is not None
             url = resolved
 
-        proc, cdp_port = _launch_browser_cdp(binary, tmp_profile)
+        last_launch_err: Optional[Exception] = None
+        cdp_port = 0
+        for idx, cand_bin in enumerate(binaries[:4]):
+            cand_profile = tmp_profile / f"b{idx}"
+            cand_profile.mkdir(parents=True, exist_ok=True)
+            try:
+                proc, cdp_port = _launch_browser_cdp(cand_bin, cand_profile)
+                break
+            except Exception as exc:
+                last_launch_err = exc
+                proc = None
+        if proc is None:
+            raise last_launch_err or RuntimeError("Headless browser failed to expose CDP port.")
         ws_url = _get_page_ws_url(cdp_port)
         cdp = _CDPWebSocket(ws_url, timeout=20.0)
 
