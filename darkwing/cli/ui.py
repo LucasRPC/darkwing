@@ -57,13 +57,13 @@ _MODELS_COMMANDS = (
 _ACTIVITY_COMMANDS = (
     ("/status", "Inspect the model, workspace, GPU and session."),
     ("/thoughts", "Show the last reasoning trace."),
-    ("/trace", "Inspect tool results and timings."),
+    ("/trace", "Inspect tool results, progress notes and timings."),
     ("/think auto", "Choose effort for the task."),
     ("/think off", "Request an answer without a reasoning phase."),
     ("/think low", "Request brief reasoning."),
     ("/think high", "Request detailed reasoning."),
     ("/think xhigh", "Use the highest reasoning effort."),
-    ("/verbose on", "Print each tool step."),
+    ("/verbose on", "Print progress notes and each tool step."),
     ("/verbose off", "Summarize tools after each turn."),
     ("/paste", "Attach a clipboard image."),
     ("/image", "Attach a file with /image <path> [prompt]."),
@@ -338,6 +338,7 @@ class DarkwingUI:
         self._stream_buf: list[str] = []
         self._reasoning_buf: list[str] = []
         self._tool_steps: list[dict[str, Any]] = []
+        self._next_result = 0
         self._turn_start: float = 0.0
         self._first_tok_ts: float = 0.0
         self._stream_chars: int = 0
@@ -652,6 +653,7 @@ class DarkwingUI:
             self._stream_buf = []
             self._reasoning_buf = []
             self._tool_steps = []
+            self._next_result = 0
             self._phase = "reason"
             self._live_kind = ""
             self._last_status_label = "Routing & Thinking"
@@ -760,14 +762,59 @@ class DarkwingUI:
         el = max(0.0, time.monotonic() - self._turn_start)
         tps = self._live_tok_s()
         hdr = Text()
-        hdr.append(status_label, style="bold #5eead4")
+        hdr.append(status_label if self.verbose_tools else "Working", style="bold #5eead4")
         hdr.append(f"   {el:.1f}s", style="#cbd5e1")
         if tps >= 5.0:
             hdr.append(f"   ~{tps:.0f} tok/s", style="#94a3b8")
         if self._tool_steps:
             count = len(self._tool_steps)
-            hdr.append(f"   {count} tool{'s' if count != 1 else ''}", style="#94a3b8")
+            hdr.append(f"   {count} step{'s' if count != 1 else ''}", style="#94a3b8")
         return hdr
+
+    def _action_rows(self, *, final: bool = False) -> list[Text]:
+        """Share one compact timeline between tool activity, streaming and the final reply."""
+        if self.verbose_tools or not self._tool_steps:
+            return []
+        steps = self._tool_steps
+        # Each completed step knows its run length. Even a long turn costs three lookups.
+        shown = []
+        index = len(steps) - 1
+        while index >= 0 and len(shown) < 3:
+            step = steps[index]
+            shown.append(step)
+            index -= step.get("repeat", 1)
+        shown.reverse()
+        if final:
+            errors = [s for s in steps if s["status"] == "err"]
+            if errors and not any(s["status"] == "err" for s in shown):
+                shown = [errors[-1], *shown[-2:]]
+
+        verbs = {"read_file": "Read", "terminal": "Ran", "search_files": "Searched",
+                 "patch": "Edited", "write_file": "Wrote", "code_mode": "Code"}
+        rows = []
+        for step in shown:
+            repeat = step.get("repeat", 1)
+            state = step["status"]
+            label = verbs.get(step["name"], step["name"]) if state == "ok" else step["name"]
+            meta = step["meta"] or {"err": "failed", "run": "running"}.get(state, "")
+            if repeat > 1:
+                meta = f"{meta}  ×{repeat}".strip()
+            color = "#fbbf24" if state == "err" else "#5eead4"
+            row = Text(f"  {label:<9} ", style=f"bold {color}", no_wrap=True, overflow="ellipsis")
+            space = max(4, self.console.width - row.cell_len - cell_len(meta) - 3)
+            target = Text(step["brief"], style="#d5dfeb")
+            target.truncate(space, overflow="ellipsis")
+            row.append_text(target)
+            if meta:
+                row.append("  " + meta, style=color if state == "err" else "#a8bbce")
+            rows.append(row)
+        if final and (len(steps) > len(shown) or any(s.get("note") for s in steps)):
+            count = len(steps)
+            summary = f"  {count} step{'s' if count != 1 else ''}"
+            if errors:
+                summary += f"  ·  {len(errors)} failed"
+            rows.append(Text(summary + "  ·  /trace for details", style="#94a3b8"))
+        return rows
 
     def _render_activity_live(self, status_label: str = "Working...") -> None:
         """Compact transient Flight Deck live strip: phase pipeline, tok/s, rolling thought glass, tool steps, live type-ahead."""
@@ -776,7 +823,7 @@ class DarkwingUI:
             body = Table.grid(padding=(0, 0))
             body.add_row(Spinner("dots", text=self._phase_strip(status_label), style="#38bdf8"))
 
-            if self._reasoning_buf:
+            if self.verbose_tools and self._reasoning_buf:
                 r_text = tail_from_parts(self._reasoning_buf, 1600).strip()
                 r_lines = [ln.strip() for ln in r_text.splitlines() if ln.strip()][-3:]
                 if r_lines:
@@ -785,24 +832,8 @@ class DarkwingUI:
                     thought.append("\n  ┄ ".join(ln[:108] for ln in r_lines), style="italic dim #c4b5fd")
                     body.add_row(thought)
 
-            if not self.verbose_tools and self._tool_steps:
-                for st in self._tool_steps[-4:]:
-                    row = Text("  ")
-                    st_flag = st.get("status", "run")
-                    if st_flag == "ok":
-                        row.append("✓ ", style="#4ade80")
-                    elif st_flag == "err":
-                        row.append("✗ ", style="#fbbf24")
-                    else:
-                        row.append("▸ ", style="#38bdf8")
-                    row.append(f"{st['name']}", style=f"bold {st.get('color', '#fbbf24')}")
-                    if st.get("brief"):
-                        row.append(f"  {st['brief']}", style="#cbd5e1")
-                    if st.get("meta"):
-                        row.append(f"  ({st['meta']})", style="#fbbf24" if st_flag == "err" else "#b6c5d8")
-                    elif st.get("elapsed_s"):
-                        row.append(f"  ({st['elapsed_s']:.2f}s)", style="#b6c5d8")
-                    body.add_row(row)
+            for row in self._action_rows():
+                body.add_row(row)
 
             body = self._with_composer(body)
 
@@ -875,6 +906,8 @@ class DarkwingUI:
             self._preview = view_text
             self._preview_clipped |= clipped
             grid = Table.grid(padding=(0, 0))
+            for row in self._action_rows():
+                grid.add_row(row)
             if self._preview_clipped:
                 grid.add_row(Text("  Earlier lines hidden during streaming", style="#94a3b8"))
             grid.add_row(Markdown(view_text, code_theme="monokai"))
@@ -915,16 +948,17 @@ class DarkwingUI:
                 self._live = None
             self._live_kind = ""
 
-    def flush_assistant_block(self) -> None:
+    def flush_assistant_block(self, *, before_tool: bool = False) -> str:
         with self._live_lock:
             text = "".join(self._stream_buf)
             if self._live_kind == "stream":
                 self.stop_live()
             self._stream_buf = []
             self._reset_preview()
-            if text.strip():
+            if text.strip() and (self.verbose_tools or not before_tool):
                 self.console.print(Markdown(text, code_theme="monokai"))
                 self.console.print()
+            return text.strip()
 
     @staticmethod
     def _clean_brief(raw: str, limit: int = 76) -> str:
@@ -932,8 +966,7 @@ class DarkwingUI:
         return (one_line[: limit - 1] + "…") if len(one_line) > limit else one_line
 
     def show_tool_call(self, name: str, args: dict[str, Any]) -> None:
-        if self._stream_buf:
-            self.flush_assistant_block()
+        note = self.flush_assistant_block(before_tool=True) if self._stream_buf else ""
         self._phase = "tools"
         icon, color = _TOOL_ICONS.get(name, (">", "#7dd3fc"))
         raw_brief = ""
@@ -967,6 +1000,7 @@ class DarkwingUI:
             "icon": icon,
             "color": color,
             "brief": brief,
+            "note": note,
             "status": "run",
             "meta": "",
             "started_at": time.monotonic(),
@@ -986,7 +1020,9 @@ class DarkwingUI:
 
     def show_tool_result(self, name: str, result_str: str) -> None:
         data = decode_tool_receipt(result_str, history=True)
-        st_entry = self._tool_steps[-1] if self._tool_steps else None
+        # Parallel reads announce the entire batch, then deliver results in request order.
+        index = self._next_result
+        st_entry = self._tool_steps[index] if index < len(self._tool_steps) else None
         status = "ok"
         meta = ""
         if isinstance(data, dict):
@@ -1018,8 +1054,13 @@ class DarkwingUI:
                 status = "ok" if st == "passed" else "err"
                 meta = f"{st} (promoted={data.get('promoted')})"
         if st_entry is not None:
+            self._next_result += 1
             st_entry["status"] = status
             st_entry["meta"] = meta
+            if index:
+                prev = self._tool_steps[index - 1]
+                if all(prev[k] == st_entry[k] for k in ("name", "brief", "status", "meta")):
+                    st_entry["repeat"] = prev.get("repeat", 1) + 1
             st_entry["elapsed_s"] = round(max(0.0, time.monotonic() - float(st_entry.get("started_at", time.monotonic()))), 2)
 
         if self.verbose_tools:
@@ -1055,30 +1096,13 @@ class DarkwingUI:
         self._reasoning_buf = []
         self._phase = "idle"
 
-        if not self.verbose_tools and self._tool_steps:
-            verbs = {"read_file": "Read", "terminal": "Ran", "search_files": "Searched",
-                     "patch": "Edited", "write_file": "Wrote", "code_mode": "Code"}
-            steps = self._tool_steps
-            errors = [step for step in steps if step["status"] == "err"]
-            shown = steps[-3:]
-            if errors and errors[-1] not in shown:
-                shown = [errors[-1], *shown[-2:]]
-            for step in shown:
-                problem = step["status"] == "err"
-                label = step["name"] if problem else verbs.get(step["name"], step["name"])
-                action = Text(f"  {label}  ", style="bold #fbbf24" if problem else "#5eead4")
-                detail = step["meta"] or ("failed" if problem else "")
-                space = max(5, self.console.width - action.cell_len - cell_len(detail) - 4)
-                target = Text(step["brief"], style="#cbd5e1")
-                target.truncate(space, overflow="ellipsis")
-                action.append_text(target)
-                if detail:
-                    action.append("  " + detail, style="#fbbf24" if problem else "#94a3b8")
-                self.console.print(action)
-            if len(steps) > len(shown):
-                self.info(f"  {len(steps)} steps   {len(errors)} failed   /trace for details", "#94a3b8")
+        rows = self._action_rows(final=True)
+        for row in rows:
+            self.console.print(row)
+        if rows:
             self.console.print()
         self._tool_steps = []
+        self._next_result = 0
 
         for issue in ("session_conflict", "session_save_error", "checkpoint_error"):
             if res.get(issue):
@@ -1303,7 +1327,10 @@ class DarkwingUI:
             ok = st.get("status") == "ok"
             status = Text(str(st.get("meta") or st.get("status") or "unknown"),
                           style="#5eead4" if ok else "#fbbf24")
-            tbl.add_row(str(idx), Text(st["name"]), Text(str(st.get("brief") or "")),
+            target = Text(str(st.get("brief") or ""))
+            if st.get("note"):
+                target.append("\n" + st["note"], style="#a8bbce")
+            tbl.add_row(str(idx), Text(st["name"]), target,
                         status, f"{st.get('elapsed_s', 0.0):.2f}s")
         self.console.print(tbl)
 
