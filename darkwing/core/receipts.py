@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from darkwing.tools.turn_undo import extract_v4a_paths
@@ -44,7 +45,36 @@ def failure_detail(data: dict[str, Any]) -> str:
     if error:
         return error.split("\n", 1)[0][:100]
     output = str(data.get("output") or data.get("tail") or "").rstrip()
+    # Prefer the actionable diagnostic over a runner's timing/count footer.
+    tail = output[-4096:]
+    if ":" in tail or "assert " in tail:
+        for line in reversed(tail.splitlines()):
+            if re.match(r"^\s*(?:E\s+)?(?:[\w.]{1,120}(?:Error|Exception):|assert\s|error\[\w+\]:)", line):
+                from darkwing.tools.file_safety import redact_secrets
+                return redact_secrets(line.strip())[0][:160]
     return output.rpartition("\n")[2][:100] or ("tests failed" if data.get("reported_test_failure") else "")
+
+
+def check_key(command: str) -> str:
+    """Normalize pytest presentation flags without losing test selection."""
+    check = command.strip()
+    if check.startswith("python"):
+        check = re.sub(r"^python(?:3)?\s+-m\s+pytest\b", "pytest", check)
+    if check.startswith("pytest "):
+        check = re.sub(r"\s+-(?:q+|v+)(?=\s|$)", "", check)
+    return check
+
+
+def browser_failure(data: dict[str, Any]) -> str:
+    """A completed audit may have failed at runtime. Optional design findings are separate."""
+    for key in ("console_errors", "failed_requests"):
+        items = data.get(key)
+        if items:
+            return str(items[0] if isinstance(items, list) else items) or "Browser error"
+    measured = "issue_count" in data or ("console_errors" in data and "failed_requests" in data)
+    if data.get("ok") is not True or not measured:
+        return str(data.get("error") or "Browser check incomplete")
+    return ""
 
 
 def command_cutoff(data: dict[str, Any], count: int, *, mixed: bool) -> int:
@@ -56,7 +86,7 @@ def command_cutoff(data: dict[str, Any], count: int, *, mixed: bool) -> int:
 
 
 def _command_summary(run: dict[str, Any]) -> dict[str, Any]:
-    result = {k: run[k] for k in ("command", "exit_code", "reported_test_failure") if k in run}
+    result = {k: run[k] for k in ("command", "exit_code", "reported_test_failure", "isolated") if k in run}
     if failed(run):
         result["error"] = failure_detail(run) or "failed"
     return result
@@ -67,8 +97,10 @@ def archive_summary(data: dict[str, Any]) -> str:
     keys = ("success", "ok", "blocked", "exit_code", "reported_test_failure",
             "files_modified", "savepoint_rollbacks", "archive_digest")
     facts = {k: data[k] for k in keys if k in data}
-    if "issue_count" in data and "target" in data:
-        facts.update(target=str(data["target"])[:240], issue_count=data["issue_count"])
+    if "issue_count" in data or ("console_errors" in data and "failed_requests" in data):
+        facts.update(issue_count=data.get("issue_count", len(data.get("issues") or [])))
+        if data.get("target"):
+            facts["target"] = str(data["target"])[:240]
         for key in ("console_errors", "failed_requests", "issues"):
             if isinstance(data.get(key), list) and data[key]:
                 facts[key] = [str(data[key][0])[:300]]

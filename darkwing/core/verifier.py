@@ -25,7 +25,7 @@ from darkwing.runtime.adaptive_thinking import build_auxiliary_thinking_kwargs, 
 from darkwing.tools.file_safety import resolve_safe_path, walk_workspace_files
 from darkwing.tools.impact_tool import find_tests_for_modified_files
 from darkwing.tools.turn_undo import TurnUndoManager
-from darkwing.core.receipts import command_cutoff, decode_tool_receipt, edited_paths
+from darkwing.core.receipts import browser_failure, check_key, command_cutoff, decode_tool_receipt, edited_paths
 
 _CODE_EXTS = frozenset({
     ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
@@ -563,6 +563,7 @@ class TurnEvidenceTracker:
     _pending_pages: set[str] = field(default_factory=set)
     _browser_failures: dict[str, str] = field(default_factory=dict)
     _failed_checks: set[str] = field(default_factory=set)
+    rejected_trials: dict[str, str] = field(default_factory=dict)
     stop_reason: str = ""
     previous_cancelled: bool = False
     goal_note: str = ""
@@ -590,7 +591,7 @@ class TurnEvidenceTracker:
             return f"{len(self.terminal_runs)} command(s) ran"
         return "no verification command or browser inspection ran"
 
-    def _observe(self, key: str, score: tuple[int, ...], detail: str, cause: str = "") -> None:
+    def _observe(self, key: str, score: tuple[int, ...], detail: str, cause: str = "", *, trial: bool = False) -> None:
         if not any(score):
             self._outcomes.pop(key, None)
             return
@@ -605,18 +606,19 @@ class TurnEvidenceTracker:
             prev.revision = self._revision
             prev.stalled = 0
             return
-        if prev.revision == self._revision:
+        if not trial and prev.revision == self._revision:
             return
         prev.revision = self._revision
         prev.stalled += 1
+        attempts = "trials" if trial else "revisions"
         if prev.stalled >= 2:
             self._progress_note = (
-                f"[loop_guard: {prev.stalled} revisions without improvement on {key[:100]}. "
+                f"[loop_guard: {prev.stalled} {attempts} without improvement on {key[:100]}. "
                 f"{detail[:180]}. Check the cause before editing again. Stay within the user's request.]"
             )
         if prev.stalled >= 3:
             self.stop_reason = (
-                f"Stopped after three revisions failed to improve {key[:100]}. "
+                f"Stopped after three {attempts} failed to improve {key[:100]}. "
                 f"The last check still reported {detail[:180]}."
             )
 
@@ -672,10 +674,9 @@ class TurnEvidenceTracker:
         failed = data.get("failed_requests") or []
         issues = data.get("issues") or []
         count = int(data.get("issue_count") or len(issues))
-        measured = "issue_count" in data or ("console_errors" in data and "failed_requests" in data)
-        inspected = data.get("ok") is True and measured
-        clean = inspected and not errors and not failed
-        first = str(next(iter(errors or failed or issues), data.get("error") or "Browser check incomplete"))
+        failure = browser_failure(data)
+        clean = not failure
+        first = failure or str(next(iter(issues), ""))
         mobile = data.get("mobile") or {}
         edges = mobile.get("edge_cramped") or []
         overflow = max((max(0, -x["left"], -x["rightGap"]) for x in edges
@@ -694,7 +695,7 @@ class TurnEvidenceTracker:
         })
         # Geometry, runtime failures and remaining findings matter. Ignore screenshot
         # names, loopback ports assigned by the inspector, clocks and HUD counters.
-        score = (len(errors) + len(failed) + int(not inspected), count, int(overflow // 16))
+        score = (max(len(errors) + len(failed), int(not clean)), count, int(overflow // 16))
         cause = first.split(" at ", 1)[0][:120] if errors else ""
         if clean and overflow:
             first = f"mobile content outside the viewport by {overflow}px"
@@ -709,6 +710,9 @@ class TurnEvidenceTracker:
         if repeats > 1:
             return f"[loop_guard: Same browser outcome {repeats} times without an edit. Use the result already available.]"
         return None
+
+    def retrying_check(self, cmd: str) -> bool:
+        return cmd in self._failed_checks
 
     def _record_command(
         self, cmd: str, rc: int, tail: str, *, current: bool = True, checks: Optional[dict[str, Any]] = None,
@@ -727,9 +731,10 @@ class TurnEvidenceTracker:
         else:
             self.completed_cmd_deliverables.update(matched)
         if verification:
-            check = re.sub(r"^python(?:3)?\s+-m\s+pytest\b", "pytest", cmd.strip())
-            if check.startswith("pytest "):
-                check = re.sub(r"\s+-(?:q+|v+)\b", "", check)
+            check = check_key(cmd)
+            if self.rejected_trials:
+                self.rejected_trials.clear()
+            self._outcomes.pop("trial " + check, None)
             if rc:
                 self._failed_checks.add(check)
             else:
@@ -785,6 +790,10 @@ class TurnEvidenceTracker:
         self._progress_note = ""
         self.goal_note = ""
         data = decode_tool_receipt(result_str)
+
+        if tool_name == "patch" and data.get("status") == "rejected" and data.get("candidate"):
+            # Count attempts without attributing an edit or check to the live workspace.
+            self._observe("trial " + str(data.get("check")), (1,), str(data.get("error")), trial=True)
 
         touched = edited_paths(tool_name, args, data)
         # Restoring bytes also invalidates a verification run against the previous state.
@@ -936,7 +945,7 @@ class TurnEvidenceTracker:
                 out_tail = "\n".join(raw_out.splitlines()[-6:])[-400:]
                 failed_in_out = rc == 0 and (data.get("reported_test_failure") or output_shows_test_failure(raw_out))
                 eff_rc = 1 if failed_in_out else rc
-                self._record_command(cmd, eff_rc, out_tail)
+                self._record_command(cmd, eff_rc, out_tail, kind="speculate_verify" if data.get("isolated") else "shell")
                 if _TEST_SUITE_CMD_RE.search(cmd):
                     history = self._test_fail_history.setdefault(cmd, [])
                     if eff_rc == 0:

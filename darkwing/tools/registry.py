@@ -23,7 +23,7 @@ from darkwing.tools.file_ops import patch_tool, read_file_tool, read_files_batch
 from darkwing.tools.memory_tool import memory_tool
 from darkwing.tools.search_tool import search_files_tool
 from darkwing.tools.skill_tool import save_skill_tool
-from darkwing.tools.speculate_tool import speculate_patch_tool
+from darkwing.tools.speculate_tool import repair_trial, speculate_patch_tool
 from darkwing.tools.terminal_tool import TerminalManager
 from darkwing.tools.todo_tool import TodoTracker
 from darkwing.tools.turn_undo import TurnUndoManager
@@ -396,6 +396,7 @@ class ToolRegistry:
         llm_query_fn: Optional[Any] = None,
     ) -> None:
         self.cwd = cwd
+        self.repair_tracker = None
         self.terminal_mgr = terminal_mgr
         self.archive_store = archive_store
         self.memory_store = memory_store
@@ -546,7 +547,7 @@ class ToolRegistry:
             data = json.loads(edit_json)
         except json.JSONDecodeError:
             return edit_json
-        if not isinstance(data, dict) or not data.get("success") or data.get("diagnostics"):
+        if not isinstance(data, dict) or not data.get("success") or data.get("diagnostics") or "verification" in data:
             return edit_json
         v_raw = self.terminal_mgr.run_command(cmd, timeout=120, background=False)
         try:
@@ -588,6 +589,10 @@ class ToolRegistry:
             p_old = args.get("old_string") if args.get("old_string") is not None else args.get("old_text")
             p_new = args.get("new_string") if args.get("new_string") is not None else args.get("new_text")
             p_diff = args.get("patch") if args.get("patch") is not None else args.get("diff")
+            cmd = args.get("verify_command")
+            trial = None
+            if self.repair_tracker and isinstance(cmd, str) and self.repair_tracker.retrying_check(cmd.strip()):
+                trial = repair_trial(self.cwd, cmd.strip(), self.terminal_mgr, self.repair_tracker.rejected_trials)
             res = patch_tool(
                 cwd=self.cwd,
                 mode=str(args.get("mode") or "replace"),
@@ -598,6 +603,7 @@ class ToolRegistry:
                 replace_all=bool(args.get("replace_all", False)),
                 patch=p_diff,
                 undo_mgr=self.undo_mgr,
+                trial=trial,
             )
             return self._maybe_fuse_verify(res, args.get("verify_command"))
         if name == "search_files":

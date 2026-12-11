@@ -674,6 +674,7 @@ def patch_tool(
     replace_all: bool = False,
     patch: Optional[str] = None,
     undo_mgr: Optional[TurnUndoManager] = None,
+    trial: Optional[Callable[[Path, bytes], Optional[dict]]] = None,
 ) -> str:
     m = (mode or "replace").strip().lower()
     if m == "patch" or (patch and not path):
@@ -733,6 +734,14 @@ def patch_tool(
         written = work.encode(file_enc)
     except UnicodeEncodeError:
         return json.dumps({"error": f"Replacement cannot be represented in {file_enc} for {path}; file unchanged"})
+    probe = None
+    if trial:
+        try:
+            probe = trial(resolved, written)
+        except (OSError, ValueError) as exc:
+            return json.dumps({"error": f"Could not complete trial, no edit applied. {exc}"})
+        if probe and probe.get("error"):
+            return json.dumps(probe, ensure_ascii=False)
     newly_tracked = undo_mgr.record_before_write(resolved) if undo_mgr is not None else False
     try:
         publication = publish_patch(resolved, written, initial)
@@ -758,4 +767,7 @@ def patch_tool(
     if receipt is not None:
         res["write_receipt"] = receipt
     previous = raw.encode(file_enc) if _tracks_savepoint(resolved, undo_mgr) and initial.st_size <= undo_mgr.max_file_bytes else None
-    return _finish_file_edit(res, resolved, _norm_nl(work), before_diags, previous, written, undo_mgr)
+    result = _finish_file_edit(res, resolved, _norm_nl(work), before_diags, previous, written, undo_mgr)
+    if probe and res.get("success") and not res.get("diagnostics"):
+        return json.dumps(dict(res, verification=probe), ensure_ascii=False)
+    return result

@@ -371,7 +371,7 @@ def build_working_state_brief(
                     if d not in digests:
                         digests.append(d)
 
-            if tname not in ("patch", "write_file", "code_mode", "terminal", "memory"):
+            if tname not in ("patch", "write_file", "code_mode", "terminal", "memory", "web_inspect"):
                 continue
             data = decode_tool_receipt(txt, history=True)
             output_digest = data.get("archive_digest")
@@ -383,7 +383,7 @@ def build_working_state_brief(
                 note = str(args.get("content") or "").strip()[:120]
                 if note and note not in memory_notes:
                     memory_notes.append(note)
-            if not mmu_snapshot and tname != "terminal" and failed(data):
+            if not mmu_snapshot and tname not in ("terminal", "web_inspect") and failed(data):
                 target = args.get("path") or tname
                 entry = f"{target}: {failure_detail(data) or 'failed'}"
                 if entry not in failed_attempts:
@@ -397,12 +397,16 @@ def build_working_state_brief(
         lines.append(f"- Goal: {user_goals[-1]}")
     if edited_files and not mmu_snapshot:
         lines.append("- Edited files: " + ", ".join(edited_files[-12:]))
-    if evidence.status:
+    unresolved = evidence.unresolved()
+    if unresolved:
+        lines.extend("- " + failure for failure in unresolved)
+    elif evidence.status:
         lines.append("- Last recorded check: " + evidence.status)
     if evidence.recovery:
         lines.append("- " + evidence.recovery)
     if term_runs:
-        start = max(0, len(term_runs) - 5)
+        # Spend the existing handoff budget on open problems before routine passes.
+        start = max(0, len(term_runs) - (3 if unresolved else 5))
         if last_edit is None:
             lines.append("- Recent commands: " + "; ".join(term_runs[start:]))
         else:

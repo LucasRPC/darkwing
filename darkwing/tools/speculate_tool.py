@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -19,7 +20,7 @@ from typing import Any, Optional
 
 from darkwing.tools.command_guard import authorize_command
 from darkwing.tools.file_ops import patch_tool
-from darkwing.tools.file_safety import resolve_safe_path
+from darkwing.tools.file_safety import get_read_block_error, is_sensitive_env_file, resolve_safe_path
 from darkwing.tools.turn_undo import TurnUndoManager, extract_v4a_paths
 from darkwing.tools.windows_fast_exec import build_exec_argv
 
@@ -27,6 +28,92 @@ _IGNORE_COPY = shutil.ignore_patterns(
     ".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache",
     ".ruff_cache", ".mypy_cache", ".worktrees", "results", "dist", "build",
 )
+
+
+def _trial_inputs(root: Path) -> dict[Path, bytes] | None:
+    """Bound the snapshot before allocating it. Skip large or linked workspaces."""
+    files = {}
+    remaining = 8 << 20
+    pending = [root]
+    entries = 0
+    while pending:
+        folder = pending.pop()
+        for path in folder.iterdir():
+            entries += 1
+            if entries > 256:
+                return None
+            if _IGNORE_COPY(str(folder), [path.name]):
+                continue
+            st = path.lstat()
+            if path.is_symlink() or getattr(st, "st_file_attributes", 0) & 0x400:
+                return None
+            if path.is_dir():
+                pending.append(path)
+            elif (path.is_file() and st.st_size <= remaining and not get_read_block_error(path)
+                  and not is_sensitive_env_file(path)):
+                with path.open("rb") as stream:
+                    content = stream.read(st.st_size + 1)
+                if len(content) != st.st_size:
+                    return None
+                files[path.relative_to(root)] = content
+                remaining -= len(content)
+            else:
+                return None
+    return files
+
+
+def repair_trial(cwd: str, command: str, terminal, rejected: dict[str, str]):
+    """Try a previously failing, explicit local check once against proposed bytes."""
+    match = re.fullmatch(r"python3? ((?:check|verify|test)_\w+\.py)", command)
+    root = Path(cwd).resolve()
+    if not match or root == root.parent or root == Path.home().resolve():
+        return None
+    script = Path(match[1])
+    cancel = terminal.cancel_event
+
+    def stopped():
+        return terminal.cancel_event is not cancel or (cancel is not None and cancel.is_set())
+
+    def probe(target: Path, written: bytes) -> dict | None:
+        from darkwing.core.receipts import failed, failure_detail
+        from darkwing.tools.file_safety import redact_secrets
+
+        if not target.is_relative_to(root) or len(written) > (8 << 20):
+            return None
+        rel = target.relative_to(root)
+        files = _trial_inputs(root)
+        if not files or rel not in files or rel == script or script not in files:
+            return None
+        digest = hashlib.sha256(command.encode() + b"\0")
+        for path, content in sorted(files.items()):
+            digest.update(str(path).encode() + b"\0")
+            digest.update(hashlib.sha256(written if path == rel else content).digest())
+        key = digest.hexdigest()
+        failure = dict(status="rejected", workspace_touched=False, check=command, candidate=key[:12])
+        if key in rejected:
+            return dict(failure, error=rejected[key], reused_failure=True)
+        with tempfile.TemporaryDirectory(prefix="dw-trial-") as tmp:
+            for path, content in files.items():
+                copy = Path(tmp) / path
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                copy.write_bytes(written if path == rel else content)
+            if stopped():
+                return dict(failure, error="Cancelled, no edit applied.")
+            run = json.loads(terminal.run_command(command, workdir=tmp, timeout=120, elastic_detach_s=0))
+            if failed(run) or run.get("exit_code") != 0 or run.get("cancelled") or run.get("timed_out"):
+                reason = redact_secrets(failure_detail(run) or "check incomplete")[0]
+                error = f"Trial failed, no edit applied. {reason}"
+                if (run.get("exit_code") == 1 and "AssertionError" in reason
+                        and not run.get("cancelled") and len(rejected) < 16):
+                    rejected[key] = error
+                return dict(failure, error=error)
+            if _trial_inputs(root) != files or _trial_inputs(Path(tmp)) != {**files, rel: written}:
+                return dict(failure, error="Inputs changed during trial, no edit applied.")
+        if stopped():
+            return dict(failure, error="Cancelled, no edit applied.")
+        return dict(run, command=command, isolated=True)
+
+    return probe
 
 
 def _run_cmd_in_dir(command: str, cwd: str, timeout: int = 60) -> dict[str, Any]:

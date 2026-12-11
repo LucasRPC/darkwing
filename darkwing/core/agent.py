@@ -642,6 +642,7 @@ class DarkwingAgent:
     def _reset_turn_context(self) -> None:
         self._resume_pending = False
         self._last_turn_tracker = None
+        self.registry.repair_tracker = None
         self._last_user_prompt = ""
         self._last_reply = ""
         self.registry.active_user_prompt = ""
@@ -1253,6 +1254,7 @@ class DarkwingAgent:
         tracker = TurnEvidenceTracker(cwd=self.cwd, user_prompt=user_message)
         tracker.previous_cancelled = previous_cancelled
         self._last_turn_tracker = tracker
+        self.registry.repair_tracker = tracker
         self._last_user_prompt = user_message
         stats: dict[str, Any] = {
             "api_calls": 0,
@@ -2119,6 +2121,8 @@ class DarkwingAgent:
             except Exception as exc:
                 stats["session_save_error"] = str(exc) or type(exc).__name__
 
+        if self.registry.repair_tracker is tracker:
+            self.registry.repair_tracker = None
         stats["elapsed_s"] = round(time.monotonic() - t0, 2)
         stats["final_response"] = final_response
         stats["messages"] = list(turn_msgs)

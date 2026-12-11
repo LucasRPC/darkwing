@@ -89,7 +89,7 @@ def extract_session_digest(
                 goals.append(first_chunk)
         elif role == "tool":
             name, args = calls.pop(str(m.get("tool_call_id") or ""), (m.get("name"), {}))
-            if name in ("patch", "write_file", "terminal", "code_mode"):
+            if name in ("patch", "write_file", "terminal", "code_mode", "web_inspect"):
                 evidence.observe(name, args, decode_tool_receipt(txt, history=True))
         elif role == "assistant":
             if m.get("tool_calls"):
@@ -102,7 +102,9 @@ def extract_session_digest(
     parts: list[str] = []
     if title.strip():
         parts.append(f"Title: {title.strip()[:140]}")
-    if evidence.status:
+    if unresolved := evidence.unresolved(digest=True):
+        parts.extend(unresolved)
+    elif evidence.status:
         parts.append("Last recorded check: " + evidence.status)
     if evidence.recovery:
         parts.append(evidence.recovery)
