@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
+import ctypes
 from datetime import datetime
 import os
 from pathlib import Path
@@ -13,7 +15,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 from darkwing.cli.setup_wizard import quick_connect, run_setup_wizard
 from darkwing.cli.ui import DarkwingUI, git_dirty_snapshot
@@ -46,28 +48,104 @@ from darkwing.runtime.local_qwen import (
 _AT_FILE_RE = re.compile(r"(?:^|(?<=\s))@([A-Za-z0-9_./\\-]{1,180})")
 
 
+def _win32_clipboard_has_image_format() -> bool:
+    """Fast (<0.05ms) Win32 check for DIB/bitmap/PNG image formats on the clipboard."""
+    if os.name != "nt":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        # CF_BITMAP=2, CF_DIB=8, CF_DIBV5=17, plus registered "PNG" format used by browsers/Snipping Tool
+        for fmt in (2, 8, 17):
+            if user32.IsClipboardFormatAvailable(fmt):
+                return True
+        png_fmt = user32.RegisterClipboardFormatW("PNG")
+        if png_fmt and user32.IsClipboardFormatAvailable(png_fmt):
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def grab_clipboard_text() -> Optional[str]:
+    """Read plain Unicode text from the Windows clipboard in <1ms (fallback for Ctrl+V)."""
+    if os.name != "nt":
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        cf_unicodetext = 13
+        if not user32.IsClipboardFormatAvailable(cf_unicodetext):
+            return None
+        user32.GetClipboardData.argtypes = [ctypes.c_uint]
+        user32.GetClipboardData.restype = ctypes.c_void_p
+        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        if not user32.OpenClipboard(None):
+            return None
+        try:
+            handle = user32.GetClipboardData(cf_unicodetext)
+            if not handle:
+                return None
+            ptr = kernel32.GlobalLock(handle)
+            if not ptr:
+                return None
+            try:
+                val = ctypes.wstring_at(ptr)
+                return val if val else None
+            finally:
+                kernel32.GlobalUnlock(handle)
+        finally:
+            user32.CloseClipboard()
+    except Exception:
+        return None
+
+
 def grab_clipboard_image(home: Optional[Path] = None) -> Optional[Path]:
     """Capture a screenshot or copied image from the Windows clipboard into ``~/.darkwing/clipboard/``."""
+    out_dir = (home or get_darkwing_home()) / "clipboard"
     try:
         from PIL import Image, ImageGrab
-    except ImportError:
-        return None
-    data = ImageGrab.grabclipboard()
-    if data is None:
-        return None
-    if isinstance(data, list):
-        for item in data:
-            p = Path(str(item))
-            if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
-                return p
-        return None
-    if isinstance(data, Image.Image):
-        out_dir = (home or get_darkwing_home()) / "clipboard"
+        data = ImageGrab.grabclipboard()
+        if isinstance(data, list):
+            for item in data:
+                p = Path(str(item))
+                if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
+                    return p
+        elif isinstance(data, Image.Image):
+            out_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            out_path = out_dir / f"clip_{stamp}.png"
+            data.save(out_path, format="PNG")
+            return out_path
+    except Exception:
+        pass
+
+    # Windows fallback for PNG-stream / Snipping Tool / browser clipboard entries that PIL misses
+    if os.name == "nt" and _win32_clipboard_has_image_format():
         out_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         out_path = out_dir / f"clip_{stamp}.png"
-        data.save(out_path, format="PNG")
-        return out_path
+        ps_script = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "Add-Type -AssemblyName System.Drawing; "
+            "$img = [System.Windows.Forms.Clipboard]::GetImage(); "
+            "if ($null -ne $img) { "
+            f"$img.Save('{str(out_path).replace(chr(39), chr(39)*2)}', [System.Drawing.Imaging.ImageFormat]::Png); "
+            "exit 0 } else { exit 1 }"
+        )
+        try:
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+                check=False,
+            )
+            if r.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+                return out_path
+        except Exception:
+            pass
     return None
 
 
@@ -147,6 +225,176 @@ def _make_confirm_callback(ui: DarkwingUI, pause_watch: threading.Event) -> obje
     return _confirm
 
 
+class _TurnInputController:
+    """Thread-safe live type-ahead, screenshot paste, and Esc/Ctrl+C cancel controller during active turns."""
+
+    def __init__(
+        self,
+        *,
+        on_cancel: Callable[[], None],
+        on_ui_update: Optional[Callable[[str, list[str], int, str], None]] = None,
+        paste_image_fn: Optional[Callable[[], Optional[Path]]] = None,
+        paste_text_fn: Optional[Callable[[], Optional[str]]] = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._on_cancel = on_cancel
+        self._on_ui_update = on_ui_update
+        self._paste_image_fn = paste_image_fn
+        self._paste_text_fn = paste_text_fn
+        self._draft: list[str] = []
+        self._draft_images: list[Path] = []
+        self._queue: deque[tuple[str, list[str]]] = deque()
+        self.cancelled = False
+
+    def _emit_ui(self, notice: str = "") -> None:
+        if self._on_ui_update is None:
+            return
+        with self._lock:
+            draft_s = "".join(self._draft)
+            q_previews = [
+                (txt if txt else f"[{len(imgs)} image(s)]")
+                for txt, imgs in self._queue
+            ]
+            n_img = len(self._draft_images)
+        self._on_ui_update(draft_s, q_previews, n_img, notice)
+
+    def _attach_image_or_notice(self, *, fallback_text: bool) -> None:
+        img = self._paste_image_fn() if self._paste_image_fn is not None else None
+        if img is not None:
+            with self._lock:
+                self._draft_images.append(Path(img))
+            self._emit_ui(f"Attached {Path(img).name}")
+            return
+        if fallback_text and self._paste_text_fn is not None:
+            txt = self._paste_text_fn()
+            if txt:
+                clean = " ".join(txt.replace("\r", " ").replace("\n", " ").split())
+                if clean:
+                    with self._lock:
+                        self._draft.append(clean)
+                    self._emit_ui()
+                    return
+        self._emit_ui("No image on clipboard (Win+Shift+S first)")
+
+    def feed_char(self, ch: str, *, peek_next: Optional[Callable[[], Optional[str]]] = None) -> None:
+        if not ch:
+            return
+        if ch == "\x03":  # Ctrl+C always cancels immediately
+            self.cancelled = True
+            self._on_cancel()
+            return
+
+        if ch == "\x1b":  # Esc OR ANSI/Alt escape sequence (Windows Terminal VT mode)
+            nxt = peek_next() if peek_next is not None else None
+            if nxt is None:
+                # Standalone Esc: clear active draft first; if draft is empty, cancel turn!
+                with self._lock:
+                    had_draft = bool(self._draft or self._draft_images)
+                    self._draft.clear()
+                    self._draft_images.clear()
+                if had_draft:
+                    self._emit_ui("Draft cleared — press Esc again to cancel turn")
+                else:
+                    self.cancelled = True
+                    self._on_cancel()
+                return
+            if nxt in ("v", "V"):  # Alt+V pastes clipboard screenshot
+                self._attach_image_or_notice(fallback_text=False)
+                return
+            if nxt in ("x", "X"):  # Alt+X clears attached draft images
+                with self._lock:
+                    self._draft_images.clear()
+                self._emit_ui("Cleared attached draft image(s)")
+                return
+            if nxt in ("[", "O") and peek_next is not None:
+                # Drain CSI / SS3 sequences (arrow keys, Home/End/PgUp/Fn) without cancelling!
+                for _ in range(16):
+                    seq_ch = peek_next()
+                    if seq_ch is None:
+                        break
+                    if 0x40 <= ord(seq_ch) <= 0x7E:
+                        break
+            return
+
+        if ch in ("\x00", "\xe0"):  # Win32 console extended scan-code prefix
+            if peek_next is not None:
+                _ = peek_next()
+            return
+
+        if ch == "\x16":  # Ctrl+V smart paste (image first, else text)
+            self._attach_image_or_notice(fallback_text=True)
+            return
+
+        if ch in ("\r", "\n"):  # Enter commits draft into queued follow-up / mid-turn steering
+            with self._lock:
+                text = "".join(self._draft).strip()
+                imgs = [str(p) for p in self._draft_images]
+                if not text and not imgs:
+                    return
+                self._queue.append((text, imgs))
+                self._draft.clear()
+                self._draft_images.clear()
+            self._emit_ui("Queued — delivers between tool steps or next turn")
+            return
+
+        if ch in ("\x08", "\x7f"):  # Backspace
+            with self._lock:
+                if self._draft:
+                    # Pop single char even if last entry was a pasted multi-char chunk
+                    last = self._draft[-1]
+                    if len(last) > 1:
+                        self._draft[-1] = last[:-1]
+                    else:
+                        self._draft.pop()
+            self._emit_ui()
+            return
+
+        if ch == "\x17":  # Ctrl+W delete word
+            with self._lock:
+                cur = "".join(self._draft).rstrip()
+                idx = cur.rfind(" ")
+                new_s = cur[: idx + 1] if idx >= 0 else ""
+                self._draft = [new_s] if new_s else []
+            self._emit_ui()
+            return
+
+        if ch == "\x15":  # Ctrl+U clear draft
+            with self._lock:
+                self._draft.clear()
+                self._draft_images.clear()
+            self._emit_ui("Draft cleared")
+            return
+
+        if ch == "\t":
+            with self._lock:
+                self._draft.append(" ")
+            self._emit_ui()
+            return
+
+        if ch.isprintable():
+            with self._lock:
+                self._draft.append(ch)
+            self._emit_ui()
+
+    def pop_queued(self) -> Optional[tuple[str, list[str]]]:
+        with self._lock:
+            if not self._queue:
+                return None
+            item = self._queue.popleft()
+        self._emit_ui()
+        return item
+
+    def drain_remaining(self) -> tuple[list[tuple[str, list[str]]], str, list[Path]]:
+        with self._lock:
+            rem_q = list(self._queue)
+            self._queue.clear()
+            rem_draft = "".join(self._draft)
+            self._draft.clear()
+            rem_imgs = list(self._draft_images)
+            self._draft_images.clear()
+        return rem_q, rem_draft, rem_imgs
+
+
 def _run_with_cancel_keys(
     agent: DarkwingAgent,
     ui: DarkwingUI,
@@ -154,8 +402,10 @@ def _run_with_cancel_keys(
     *,
     image_paths: Optional[list[str]] = None,
     pause_watch: threading.Event,
+    pending_turns_out: Optional[deque[tuple[str, list[str]]]] = None,
+    leftover_out: Optional[dict[str, object]] = None,
 ) -> dict:
-    """Execute ``agent.run(...)`` while watching Windows Esc / Ctrl+C for instant (<0.2s) cancel."""
+    """Execute ``agent.run(...)`` with live type-ahead queuing, mid-turn steering, and instant Esc/Ctrl+C cancel."""
     stop_watch = threading.Event()
     notified = {"done": False}
 
@@ -169,6 +419,15 @@ def _run_with_cancel_keys(
     def _sigint_handler(_signum: int, _frame: object) -> None:
         _trigger_cancel()
 
+    ctrl = _TurnInputController(
+        on_cancel=_trigger_cancel,
+        on_ui_update=lambda d, q, n_img, note: ui.update_typeahead(
+            draft=d, queued=q, draft_images=n_img, notice=note
+        ),
+        paste_image_fn=lambda: grab_clipboard_image(agent.home),
+        paste_text_fn=grab_clipboard_text,
+    )
+
     def _key_watcher() -> None:
         if os.name != "nt" or not sys.stdin.isatty():
             return
@@ -176,6 +435,15 @@ def _run_with_cancel_keys(
             import msvcrt
         except ImportError:
             return
+
+        def _peek_next() -> Optional[str]:
+            deadline = time.monotonic() + 0.018
+            while time.monotonic() < deadline:
+                if msvcrt.kbhit():
+                    return msvcrt.getwch()
+                time.sleep(0.002)
+            return None
+
         while not stop_watch.is_set():
             if pause_watch.is_set():
                 time.sleep(0.05)
@@ -183,12 +451,13 @@ def _run_with_cancel_keys(
             try:
                 if msvcrt.kbhit():
                     ch = msvcrt.getwch()
-                    if ch in ("\x1b", "\x03"):  # Esc or Ctrl+C
-                        _trigger_cancel()
+                    ctrl.feed_char(ch, peek_next=_peek_next)
+                    if ctrl.cancelled:
                         return
+                    continue
             except Exception:
                 return
-            time.sleep(0.05)
+            time.sleep(0.02)
 
     prev_sig = None
     try:
@@ -201,7 +470,12 @@ def _run_with_cancel_keys(
     watcher = threading.Thread(target=_key_watcher, daemon=True)
     watcher.start()
     try:
-        return agent.run(prompt, image_paths=image_paths)
+        return agent.run(
+            prompt,
+            image_paths=image_paths,
+            pop_queued_message=ctrl.pop_queued,
+            on_steer_injected=ui.show_steer_injected,
+        )
     except KeyboardInterrupt:
         _trigger_cancel()
         return {
@@ -215,6 +489,13 @@ def _run_with_cancel_keys(
     finally:
         stop_watch.set()
         watcher.join(timeout=0.3)
+        rem_q, rem_draft, rem_imgs = ctrl.drain_remaining()
+        if not ctrl.cancelled:
+            if pending_turns_out is not None and rem_q:
+                pending_turns_out.extend(rem_q)
+            if leftover_out is not None:
+                leftover_out["draft"] = rem_draft
+                leftover_out["images"] = rem_imgs
         ui.stop_live()
         if prev_sig is not None:
             try:
@@ -366,6 +647,8 @@ def _run_repl(
     ui._on_toggle_verbose = _kb_toggle_verbose
     ui._on_inspect_trace = _kb_inspect_trace
     ui._on_clear_screen = _kb_clear
+    ui._on_paste_image = lambda: grab_clipboard_image(agent.home)
+    ui._on_paste_text = grab_clipboard_text
 
     _draw_banner(init_statuses)
 
@@ -404,16 +687,32 @@ def _run_repl(
             _refresh_engine_state()
             ui.error(f"Failed to start {spec['label']}: {exc}")
 
+    pending_turns: deque[tuple[str, list[str]]] = deque()
+    next_prompt_default = ""
+
     try:
         while True:
-            try:
-                raw = ui.prompt_user(_toolbar)
-            except (EOFError, KeyboardInterrupt):
-                print()
-                break
+            queued_images: list[str] = []
+            if pending_turns:
+                q_line, queued_images = pending_turns.popleft()
+                raw = q_line
+                ui.info(f"◈ ❯ {raw or '[attached image]'}", "#38bdf8")
+            else:
+                try:
+                    if next_prompt_default:
+                        raw = ui.prompt_user(_toolbar, default=next_prompt_default)
+                    else:
+                        raw = ui.prompt_user(_toolbar)
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    break
+                next_prompt_default = ""
+
+            composer_images = ui.pop_pending_images() if hasattr(ui, "pop_pending_images") else []
+            pre_attached_images = [*queued_images, *composer_images]
 
             line = raw.strip()
-            if not line:
+            if not line and not pre_attached_images:
                 continue
 
             # Zero-token direct local shell escape: !<command>
@@ -601,11 +900,23 @@ def _run_repl(
                     ui.info("Usage: /profile list | /profile save <name> | /profile use <name> | /profile delete <name>", "dim #94a3b8")
                 continue
 
-            # Universal model/engine switcher: /load [name], /unload, /use <name|off>
-            if low == "/unload":
-                hub.stop_all()
-                cached_engine_key = None
-                ui.success("All local GPU engines stopped (VRAM freed).")
+            # Universal model/engine switcher: /load [name], /unload [name], /use <name|off>
+            if low == "/unload" or low.startswith("/unload "):
+                target_arg = line[7:].strip().lower()
+                if not target_arg or target_arg in ("all", "off"):
+                    hub.stop_all()
+                    cached_engine_key = None
+                    ui.success("All local GPU engines stopped (VRAM freed).")
+                else:
+                    resolved_u = resolve_engine_key(target_arg)
+                    if resolved_u is not None:
+                        hub.controller(resolved_u).stop()
+                        _refresh_engine_state()
+                        ui.success(f"{ENGINE_SPECS[resolved_u]['label']} stopped (VRAM freed).")
+                    else:
+                        hub.stop_all()
+                        cached_engine_key = None
+                        ui.success("All local GPU engines stopped (VRAM freed).")
                 continue
 
             if low.startswith("/load") or low.startswith("/use") or low.startswith("/engine"):
@@ -800,12 +1111,12 @@ def _run_repl(
                 rest = line[8:].strip().lower()
                 if rest == "on":
                     ui.verbose_tools = True
-                    ui.success("Verbose tool logging enabled (Ctrl+V to toggle).")
+                    ui.success("Verbose tool logging enabled (F2 to toggle).")
                 elif rest == "off":
                     ui.verbose_tools = False
-                    ui.success("Compact rolling cockpit drawer enabled (Ctrl+V to toggle).")
+                    ui.success("Compact rolling cockpit drawer enabled (F2 to toggle).")
                 else:
-                    ui.info(f"Verbose tools: {'ON' if ui.verbose_tools else 'OFF (compact)'}. Use /verbose on or /verbose off.")
+                    ui.info(f"Verbose tools: {'ON' if ui.verbose_tools else 'OFF (compact)'}. Use /verbose on or /verbose off (or F2).")
                 continue
 
             if low.startswith("/hybrid"):
@@ -964,13 +1275,13 @@ def _run_repl(
                     ui.info(f"Auto-sharpen is currently {'ON' if sharpen_on else 'OFF'}.")
                     continue
 
-            images: list[str] = []
+            images: list[str] = list(pre_attached_images)
             if low.startswith("/paste"):
                 clip_path = grab_clipboard_image(agent.home)
                 if clip_path is None:
-                    ui.error("No image found on clipboard. Take a screenshot (Win+Shift+S) and try /paste again.")
+                    ui.error("No image found on clipboard. Take a screenshot (Win+Shift+S) and press Alt+V or try /paste again.")
                     continue
-                images = [str(clip_path)]
+                images.append(str(clip_path))
                 line = line[6:].strip() or "Inspect this pasted image and explain what you see."
                 ui.success(f"Attached clipboard image: {clip_path.name}")
             elif low.startswith("/image"):
@@ -978,10 +1289,12 @@ def _run_repl(
                 if not img_path or not Path(img_path).expanduser().is_file():
                     ui.error(f"Image file not found: {img_path}")
                     continue
-                images = [img_path]
+                images.append(img_path)
                 line = prompt
                 ui.success(f"Attached image: {Path(img_path).name}")
             else:
+                if not line and images:
+                    line = "Inspect this pasted image and explain what you see."
                 if "@" in line:
                     line, mentioned = expand_at_mentions(line, agent.cwd)
                     if mentioned:
@@ -991,13 +1304,23 @@ def _run_repl(
 
             before_git = git_dirty_snapshot(agent.cwd)
             ui.last_reasoning = ""
+            leftover: dict[str, object] = {}
             res = _run_with_cancel_keys(
                 agent,
                 ui,
                 line,
                 image_paths=images or None,
                 pause_watch=pause_watch,
+                pending_turns_out=pending_turns,
+                leftover_out=leftover,
             )
+            rem_draft = str(leftover.get("draft") or "")
+            rem_imgs = leftover.get("images") or []
+            if rem_draft:
+                next_prompt_default = rem_draft
+            if isinstance(rem_imgs, list) and rem_imgs and hasattr(ui, "attach_pending_image"):
+                for rip in rem_imgs:
+                    ui.attach_pending_image(Path(str(rip)))
             after_git = git_dirty_snapshot(agent.cwd)
             touched = sorted(
                 path for path, state in after_git.items() if before_git.get(path) != state

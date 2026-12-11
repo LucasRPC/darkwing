@@ -31,6 +31,7 @@ _CODE_EXTS = frozenset({
     ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
     ".go", ".rs", ".java", ".cs", ".c", ".cpp", ".h", ".hpp",
 })
+_FRONTEND_ASSET_EXTS = frozenset({".html", ".htm", ".css", ".scss", ".sass", ".less", ".svg"})
 _TEST_INTENT_RE = re.compile(
     r"\b(?:add\s+tests?|write\s+tests?|update\s+tests?|edit\s+tests?|modify\s+tests?|fix\s+tests?|new\s+test|unit\s+test|pytest\s+file)\b",
     re.IGNORECASE,
@@ -525,6 +526,7 @@ class TurnEvidenceTracker:
     verified_after_last_edit: bool = True
     test_suite_verified_after_last_edit: bool = False
     behavioral_verified_after_last_edit: bool = False
+    browser_verified_after_last_edit: bool = False
     last_failed_cmd: str = ""
     terminal_runs: list[dict[str, Any]] = field(default_factory=list)
     browser_observations: list[dict[str, Any]] = field(default_factory=list)
@@ -650,6 +652,8 @@ class TurnEvidenceTracker:
             elif tool_name == "patch" and isinstance(args.get("patch"), str):
                 touched.extend(extract_v4a_paths(args["patch"]))
 
+            if touched:
+                self.browser_verified_after_last_edit = False
             touched_scratch: list[str] = []
             touched_real_code = False
             for raw in touched:
@@ -778,9 +782,12 @@ class TurnEvidenceTracker:
         elif tool_name == "web_inspect" and data.get("ok") is True:
             console_errs = list(data.get("console_errors") or [])
             failed_reqs = list(data.get("failed_requests") or [])
+            issue_count = int(data.get("issue_count") or 0)
             clean = not console_errs and not failed_reqs
             if clean:
                 self.verified_after_last_edit = True
+                if issue_count == 0:
+                    self.browser_verified_after_last_edit = True
             self.browser_observations.append({
                 "kind": "browser_inspection",
                 "target": str(args.get("target") or data.get("url") or ""),
@@ -1054,11 +1061,30 @@ def read_immutable_review_rubric(cwd: str) -> tuple[str, str]:
     return "", "none"
 
 
+def _truncate_diff_with_notice(text: str, max_chars: int) -> str:
+    """Bound diff size while keeping both head and tail + an explicit truncation banner.
+
+    Prevents fresh-context auditors from misreading a collector-truncated large file
+    as a syntactically truncated file on disk.
+    """
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    omitted = len(text) - max_chars
+    banner = (
+        f"\n\n... [DIFF VIEWER TRUNCATED: ~{omitted:,} chars omitted from the middle — "
+        "the file on disk is COMPLETE; DO NOT report the file as truncated or missing closing tags] ...\n\n"
+    )
+    budget = max(256, max_chars - len(banner))
+    head_len = int(budget * 0.65)
+    tail_len = max(128, budget - head_len)
+    return text[:head_len].rstrip() + banner + text[-tail_len:].lstrip()
+
+
 def collect_workspace_diff(
     cwd: str,
     undo_mgr: Optional[TurnUndoManager] = None,
     target_files: Optional[list[str]] = None,
-    max_chars: int = 12000,
+    max_chars: int = 32000,
 ) -> str:
     """Collect real ground-truth diff (git diff + untracked files, else TurnUndoManager diff, else modified code snapshots)."""
     root = Path(cwd).resolve()
@@ -1095,7 +1121,7 @@ def collect_workspace_diff(
                         git_chunks.append("\n".join(ud))
         joined_git = "\n".join(git_chunks).strip()
         if joined_git:
-            return joined_git[:max_chars]
+            return _truncate_diff_with_notice(joined_git, max_chars)
     except Exception:
         pass
 
@@ -1111,12 +1137,12 @@ def collect_workspace_diff(
                 chunks.append("\n".join(ud))
         joined = "\n".join(chunks)
         if joined:
-            return joined[:max_chars]
+            return _truncate_diff_with_notice(joined, max_chars)
 
     # Fallback for non-git workspaces or newly created/audited code files: read exact file snapshots with line numbers!
     if target_files:
         snaps: list[str] = []
-        per_file = max(1500, max_chars // max(1, len(target_files)))
+        per_file = max(4000, max_chars // max(1, len(target_files)))
         for raw in target_files:
             p = Path(raw)
             if not p.is_absolute():
@@ -1128,9 +1154,12 @@ def collect_workspace_diff(
             except OSError:
                 continue
             numbered = "\n".join(f"{i + 1:4d}: {ln}" for i, ln in enumerate(lines))
-            snaps.append(f"=== FILE: {_rel_display(str(p), str(root))} ===\n{numbered[:per_file]}")
+            snaps.append(
+                f"=== FILE: {_rel_display(str(p), str(root))} ({len(lines)} lines total) ===\n"
+                f"{_truncate_diff_with_notice(numbered, per_file)}"
+            )
         if snaps:
-            return "\n\n".join(snaps)[:max_chars]
+            return _truncate_diff_with_notice("\n\n".join(snaps), max_chars)
 
     return "(no file diffs detected)"
 
@@ -1146,6 +1175,7 @@ _VERIFIER_SYSTEM = (
     "- Check EVERY explicit prompt requirement, config/build flag, and boundary/overload case (e.g. N > limit, interrupts/cancellations) against on-disk code/evidence — NOT just happy-path tests.\n"
     "- [NIT]: minor style/formatting/naming preference only.\n"
     "- ONLY output `VERDICT: FAIL` if there is at least one [CRITICAL] or [BUG] finding. NEVER fail a diff solely for [NIT] items.\n"
+    "- NEVER flag a file as truncated, incomplete, or missing closing tags when the diff snapshot contains a `[DIFF VIEWER TRUNCATED]` marker.\n"
     "- Claims in the assistant's reply are NOT proof — trust ONLY the code/diff and command evidence.\n"
     "- Cite exact filenames, line numbers, and symbols for every finding.\n"
     "- Respond in this exact format:\n"
@@ -1205,6 +1235,14 @@ def should_run_fresh_audit(
         return False
     if len(files_for_diff) > 6 or long_horizon_shell:
         return True
+    frontend_only = bool(files_for_diff) and not tracker.edited_code_files and all(
+        Path(f).suffix.lower() in _FRONTEND_ASSET_EXTS for f in files_for_diff
+    )
+    if frontend_only and tracker.browser_verified_after_last_edit:
+        if tracker.unresolved_diagnostics or tracker.modified_test_files:
+            return True
+        rubric_text, _ = read_immutable_review_rubric(cwd)
+        return bool(rubric_text)
     if not (tracker.verified_after_last_edit and tracker.test_suite_verified_after_last_edit):
         return True
     if tracker.unresolved_diagnostics or tracker.modified_test_files:

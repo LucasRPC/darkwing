@@ -326,7 +326,7 @@ def test_real_prompt_toolkit_e2e_keystroke_latency_and_bindings(tmp_path: Path) 
         th.start()
         time.sleep(0.05)
 
-        keys = list("/use qwen4") + ["\x7f"] * 10 + list("edit @sample") + ["\x14", "\x16", "\x0a"] + list("line2") + ["\r"]
+        keys = list("/use qwen4") + ["\x7f"] * 10 + list("edit @sample") + ["\x14", "\x1b", "l", "\x0a"] + list("line2") + ["\r"]
         t0 = time.perf_counter()
         for ch in keys:
             pipe_in.send_text(ch)

@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable, Optional
 
@@ -64,9 +65,9 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/think low", "Qwen4 native brief thinking (fast + concise planning)"),
     ("/think high", "Qwen4 native default deep thinking (unclipped 32K, coding sweet spot)"),
     ("/think xhigh", "Qwen4 native max reasoning (unclipped 32K, hard logic & audits)"),
-    ("/verbose on", "Stream every tool call permanently (Ctrl+V)"),
-    ("/verbose off", "Compact rolling cockpit drawer (clean default) (Ctrl+V)"),
-    ("/paste", "Attach Windows clipboard screenshot to Vision"),
+    ("/verbose on", "Stream every tool call permanently (F2)"),
+    ("/verbose off", "Compact rolling cockpit drawer (clean default) (F2)"),
+    ("/paste", "Attach Windows clipboard screenshot to Vision (or press Alt+V / Ctrl+V)"),
     ("/image", "Attach a local image file: /image <path> [prompt]"),
     ("/verify", "Run fresh-context independent verifier on last turn"),
     ("/verify auto on", "Auto-verify after every code-editing turn"),
@@ -338,6 +339,8 @@ class DarkwingUI:
         on_toggle_verbose: Optional[Callable[[], str]] = None,
         on_inspect_trace: Optional[Callable[[], None]] = None,
         on_clear_screen: Optional[Callable[[], None]] = None,
+        on_paste_image: Optional[Callable[[], Optional[Path]]] = None,
+        on_paste_text: Optional[Callable[[], Optional[str]]] = None,
     ) -> None:
         self.console = Console(highlight=False)
         self.history_path = history_path
@@ -347,7 +350,10 @@ class DarkwingUI:
         self._on_toggle_verbose = on_toggle_verbose
         self._on_inspect_trace = on_inspect_trace
         self._on_clear_screen = on_clear_screen
+        self._on_paste_image = on_paste_image
+        self._on_paste_text = on_paste_text
 
+        self._live_lock = threading.RLock()
         self._live: Optional[Live] = None
         self._stream_buf: list[str] = []
         self._reasoning_buf: list[str] = []
@@ -358,9 +364,17 @@ class DarkwingUI:
         self._reasoning_chars: int = 0
         self._phase: str = "idle"  # reason | tools | write | idle
         self._live_kind: str = ""  # "" | "activity" | "stream"
+        self._last_status_label: str = "Working..."
         self._last_stream_render_ts: float = 0.0
         self._last_reason_render_ts: float = 0.0
         self._stream_dirty: bool = False
+
+        # Pending composer image attachments (Alt+V / Ctrl+V) & live type-ahead queue state
+        self.pending_images: list[Path] = []
+        self._typeahead_draft: str = ""
+        self._typeahead_queued: list[str] = []
+        self._typeahead_images: int = 0
+        self._typeahead_notice: tuple[str, float] = ("", 0.0)
 
         # Retained X-ray archives from the most recent turn (for /thoughts, /trace, Ctrl+O)
         self.last_reasoning: str = ""
@@ -395,6 +409,21 @@ class DarkwingUI:
                 style=style,
             )
 
+    def attach_pending_image(self, img_path: Path) -> int:
+        p = Path(img_path)
+        self.pending_images.append(p)
+        return len(self.pending_images)
+
+    def clear_pending_images(self) -> int:
+        n = len(self.pending_images)
+        self.pending_images.clear()
+        return n
+
+    def pop_pending_images(self) -> list[str]:
+        out = [str(p) for p in self.pending_images]
+        self.pending_images.clear()
+        return out
+
     def _build_keybindings(self) -> Any:
         kb = KeyBindings()
 
@@ -410,12 +439,57 @@ class DarkwingUI:
                 self._flash_notice = (msg, time.monotonic() + 3.5)
                 event.app.invalidate()
 
-        @kb.add("c-v")
+        @kb.add("f2")
+        @kb.add("escape", "l")
         def _toggle_verbose(event) -> None:
             if self._on_toggle_verbose is not None:
                 msg = self._on_toggle_verbose()
                 self._flash_notice = (msg, time.monotonic() + 3.5)
                 event.app.invalidate()
+
+        def _try_attach_clipboard_image(event, *, fallback_text: bool) -> None:
+            img_path = self._on_paste_image() if self._on_paste_image is not None else None
+            if img_path is not None:
+                cnt = self.attach_pending_image(img_path)
+                self._flash_notice = (
+                    f"Attached {img_path.name} ({cnt} img) · Enter to send · Alt+X clear",
+                    time.monotonic() + 5.0,
+                )
+                event.app.invalidate()
+                return
+            if fallback_text:
+                txt = self._on_paste_text() if self._on_paste_text is not None else None
+                if not txt:
+                    try:
+                        txt = event.app.clipboard.get_data().text
+                    except Exception:
+                        txt = None
+                if txt:
+                    event.current_buffer.insert_text(txt.replace("\r\n", "\n").replace("\r", "\n"))
+                    event.app.invalidate()
+                    return
+            self._flash_notice = (
+                "No image on clipboard (take a screenshot with Win+Shift+S, then press Alt+V)",
+                time.monotonic() + 4.0,
+            )
+            event.app.invalidate()
+
+        @kb.add("escape", "v")
+        @kb.add("escape", "V")
+        def _paste_image_alt_v(event) -> None:
+            _try_attach_clipboard_image(event, fallback_text=False)
+
+        @kb.add("c-v")
+        def _smart_paste_ctrl_v(event) -> None:
+            _try_attach_clipboard_image(event, fallback_text=True)
+
+        @kb.add("escape", "x")
+        @kb.add("escape", "X")
+        def _clear_images(event) -> None:
+            n = self.clear_pending_images()
+            msg = f"Cleared {n} attached image{'s' if n != 1 else ''}" if n else "No attached images"
+            self._flash_notice = (msg, time.monotonic() + 3.0)
+            event.app.invalidate()
 
         @kb.add("c-o")
         def _inspect_last(event) -> None:
@@ -572,18 +646,29 @@ class DarkwingUI:
 
         self.console.print(meta)
         rail = Text(
-            "  /load  ·  /models  ·  @file  ·  !cmd  ·  /paste  ·  /status  ·  /help   │   ^T think · ^O trace · Esc cancel",
+            "  /load · /models · @file · !cmd · Alt+V img · /status · /help   │   ^T think · F2 verbose · ^O trace · type while thinking",
             style="dim #64748b",
         )
         self.console.print(rail)
         self.console.print(Rule(style="#1e293b"))
         self.console.print()
 
-    def prompt_user(self, toolbar_fn: Callable[[], Any]) -> str:
+    def prompt_user(self, toolbar_fn: Callable[[], Any], *, default: str = "") -> str:
         if self._ptk_session is not None:
+            def _prompt_msg():
+                n_img = len(self.pending_images)
+                if n_img:
+                    return HTML(
+                        f"<prompt.edge>◈</prompt.edge> "
+                        f"<bottom-toolbar.flash>[📎{n_img}]</bottom-toolbar.flash> "
+                        f"<prompt.arrow>❯</prompt.arrow> "
+                    )
+                return HTML("<prompt.edge>◈</prompt.edge> <prompt.arrow>❯</prompt.arrow> ")
+
             return self._ptk_session.prompt(
-                HTML("<prompt.edge>◈</prompt.edge> <prompt.arrow>❯</prompt.arrow> "),
+                _prompt_msg,
                 bottom_toolbar=toolbar_fn,
+                default=default,
             )
         return input("◈ ❯ ")
 
@@ -651,36 +736,108 @@ class DarkwingUI:
             pills.append("sharpen")
         if web_on:
             pills.append("web")
+        if self.pending_images:
+            pills.append(f"📎{len(self.pending_images)} img")
 
         flash_msg, flash_until = self._flash_notice
         if flash_msg and time.monotonic() < flash_until:
             right = f"<bottom-toolbar.warn>★ {flash_msg}</bottom-toolbar.warn>"
         elif cols >= 140:
-            right = "<bottom-toolbar.dim>@file · !sh · ^T think · ^O trace · Alt+Enter newline</bottom-toolbar.dim>"
+            right = "<bottom-toolbar.dim>Alt+V img · @file · !sh · ^T think · F2 verbose · ^O trace</bottom-toolbar.dim>"
         elif cols >= 112:
-            right = "<bottom-toolbar.dim>@file · !sh · ^T · ^O · /help</bottom-toolbar.dim>"
+            right = "<bottom-toolbar.dim>Alt+V img · @file · ^T · F2 · ^O · /help</bottom-toolbar.dim>"
+        elif cols >= 96:
+            right = "<bottom-toolbar.dim>Alt+V · ^T · ^O · /help</bottom-toolbar.dim>"
         else:
-            right = "<bottom-toolbar.dim>^T · ^O · /help</bottom-toolbar.dim>"
+            right = "<bottom-toolbar.dim>Alt+V · /help</bottom-toolbar.dim>"
 
         return HTML(
             f" {eng_html} │ {ctx_s} │ <bottom-toolbar.key>{' · '.join(pills)}</bottom-toolbar.key> │ {right} "
         )
 
     def start_turn_display(self) -> None:
-        self._turn_start = time.monotonic()
-        self._first_tok_ts = 0.0
-        self._stream_chars = 0
-        self._reasoning_chars = 0
-        self._stream_buf = []
-        self._reasoning_buf = []
-        self._tool_steps = []
-        self._phase = "reason"
-        self._live_kind = ""
-        self._last_stream_render_ts = 0.0
-        self._last_reason_render_ts = 0.0
-        self._stream_dirty = False
-        self.console.print()
-        self._render_activity_live("Routing & Thinking")
+        with self._live_lock:
+            self._turn_start = time.monotonic()
+            self._first_tok_ts = 0.0
+            self._stream_chars = 0
+            self._reasoning_chars = 0
+            self._stream_buf = []
+            self._reasoning_buf = []
+            self._tool_steps = []
+            self._phase = "reason"
+            self._live_kind = ""
+            self._last_status_label = "Routing & Thinking"
+            self._last_stream_render_ts = 0.0
+            self._last_reason_render_ts = 0.0
+            self._stream_dirty = False
+            self._typeahead_draft = ""
+            self._typeahead_queued = []
+            self._typeahead_images = 0
+            self._typeahead_notice = ("", 0.0)
+            self.console.print()
+            self._render_activity_live("Routing & Thinking")
+
+    def _build_typeahead_rows(self) -> list[Text]:
+        rows: list[Text] = []
+        if self._typeahead_queued:
+            q_cnt = len(self._typeahead_queued)
+            for idx, qtxt in enumerate(self._typeahead_queued[-2:], 1):
+                qrow = Text("  ↳ ", style="bold #22d3ee")
+                lbl = f"Queued ({q_cnt}): " if idx == 1 else "          "
+                qrow.append(lbl, style="bold #22d3ee")
+                qrow.append(self._clean_brief(qtxt, 86), style="#cbd5e1")
+                rows.append(qrow)
+        if self._typeahead_draft or self._typeahead_images:
+            drow = Text("  ❯ ", style="bold #38bdf8")
+            if self._typeahead_images:
+                drow.append(f"[📎{self._typeahead_images}] ", style="bold #c084fc")
+            shown = self._typeahead_draft[-92:] if len(self._typeahead_draft) > 92 else self._typeahead_draft
+            drow.append(shown, style="bold #f1f5f9")
+            drow.append("▌", style="bold #38bdf8")
+            drow.append("   Enter queue · Esc clear", style="dim #64748b")
+            rows.append(drow)
+        else:
+            n_msg, n_until = self._typeahead_notice
+            if n_msg and time.monotonic() < n_until:
+                nrow = Text("  · ", style="#fbbf24")
+                nrow.append(n_msg, style="#fbbf24")
+                rows.append(nrow)
+            else:
+                hint = Text("  ↳ ", style="dim #334155")
+                hint.append("Type anytime to queue/steer · Alt+V img · Esc cancel", style="dim #475569")
+                rows.append(hint)
+        return rows
+
+    def update_typeahead(
+        self,
+        *,
+        draft: str,
+        queued: list[str],
+        draft_images: int = 0,
+        notice: str = "",
+    ) -> None:
+        """Thread-safely echo live user typing & queued follow-ups while the agent is working."""
+        with self._live_lock:
+            self._typeahead_draft = draft
+            self._typeahead_queued = list(queued)
+            self._typeahead_images = int(draft_images or 0)
+            if notice:
+                self._typeahead_notice = (notice, time.monotonic() + 3.0)
+            if self._live is not None:
+                if self._live_kind == "stream":
+                    self._render_stream_markdown()
+                else:
+                    self._render_activity_live(self._last_status_label)
+
+    def show_steer_injected(self, text: str, image_count: int = 0) -> None:
+        with self._live_lock:
+            self.stop_live()
+            row = Text("  ↳ Steered: ", style="bold #22d3ee")
+            row.append(self._clean_brief(text, 90), style="#e2e8f0")
+            if image_count:
+                row.append(f" (+{image_count} img)", style="bold #c084fc")
+            self.console.print(row)
+            self._render_activity_live("Applying follow-up")
 
     def _live_tok_s(self) -> float:
         total_chars = self._stream_chars + self._reasoning_chars
@@ -725,109 +882,149 @@ class DarkwingUI:
         return hdr
 
     def _render_activity_live(self, status_label: str = "Working...") -> None:
-        """Compact transient Flight Deck live strip: phase pipeline, tok/s, rolling thought glass, tool steps."""
-        body = Table.grid(padding=(0, 0))
-        body.add_row(Spinner("dots", text=self._phase_strip(status_label), style="#38bdf8"))
+        """Compact transient Flight Deck live strip: phase pipeline, tok/s, rolling thought glass, tool steps, live type-ahead."""
+        with self._live_lock:
+            self._last_status_label = status_label
+            body = Table.grid(padding=(0, 0))
+            body.add_row(Spinner("dots", text=self._phase_strip(status_label), style="#38bdf8"))
 
-        if self._reasoning_buf:
-            r_text = "".join(self._reasoning_buf).strip()
-            r_lines = [ln.strip() for ln in r_text.splitlines() if ln.strip()][-3:]
-            if r_lines:
-                thought = Text()
-                thought.append("  ┄ ", style="#7c3aed")
-                thought.append("\n  ┄ ".join(ln[:108] for ln in r_lines), style="italic dim #c4b5fd")
-                body.add_row(thought)
+            if self._reasoning_buf:
+                r_text = "".join(self._reasoning_buf).strip()
+                r_lines = [ln.strip() for ln in r_text.splitlines() if ln.strip()][-3:]
+                if r_lines:
+                    thought = Text()
+                    thought.append("  ┄ ", style="#7c3aed")
+                    thought.append("\n  ┄ ".join(ln[:108] for ln in r_lines), style="italic dim #c4b5fd")
+                    body.add_row(thought)
 
-        if not self.verbose_tools and self._tool_steps:
-            for st in self._tool_steps[-4:]:
-                row = Text("  ")
-                st_flag = st.get("status", "run")
-                if st_flag == "ok":
-                    row.append("✓ ", style="#4ade80")
-                elif st_flag == "err":
-                    row.append("✗ ", style="#fbbf24")
-                else:
-                    row.append("▸ ", style="#38bdf8")
-                row.append(f"{st['name']}", style=f"bold {st.get('color', '#fbbf24')}")
-                if st.get("brief"):
-                    row.append(f"  {st['brief']}", style="#cbd5e1")
-                if st.get("meta"):
-                    row.append(f"  ({st['meta']})", style="dim #64748b")
-                elif st.get("elapsed_s"):
-                    row.append(f"  ({st['elapsed_s']:.2f}s)", style="dim #64748b")
-                body.add_row(row)
+            if not self.verbose_tools and self._tool_steps:
+                for st in self._tool_steps[-4:]:
+                    row = Text("  ")
+                    st_flag = st.get("status", "run")
+                    if st_flag == "ok":
+                        row.append("✓ ", style="#4ade80")
+                    elif st_flag == "err":
+                        row.append("✗ ", style="#fbbf24")
+                    else:
+                        row.append("▸ ", style="#38bdf8")
+                    row.append(f"{st['name']}", style=f"bold {st.get('color', '#fbbf24')}")
+                    if st.get("brief"):
+                        row.append(f"  {st['brief']}", style="#cbd5e1")
+                    if st.get("meta"):
+                        row.append(f"  ({st['meta']})", style="dim #64748b")
+                    elif st.get("elapsed_s"):
+                        row.append(f"  ({st['elapsed_s']:.2f}s)", style="dim #64748b")
+                    body.add_row(row)
 
-        if self._stream_buf:
-            self.flush_assistant_block()
+            for ta_row in self._build_typeahead_rows():
+                body.add_row(ta_row)
 
-        if self._live is None or self._live_kind != "activity":
-            self.stop_live()
-            self._live = Live(body, console=self.console, refresh_per_second=14, transient=True)
-            self._live_kind = "activity"
-            self._live.start()
-        else:
-            self._live.update(body)
+            if self._stream_buf:
+                self.flush_assistant_block()
+
+            if self._live is None or self._live_kind != "activity":
+                self.stop_live()
+                self._live = Live(body, console=self.console, refresh_per_second=12, transient=True)
+                self._live_kind = "activity"
+                self._live.start()
+            else:
+                self._live.update(body, refresh=True)
 
     def on_reasoning(self, tok: str) -> None:
         now = time.monotonic()
-        if self._first_tok_ts <= 0.0:
-            self._first_tok_ts = now
-        self._phase = "reason"
-        self._reasoning_buf.append(tok)
-        self._reasoning_chars += len(tok)
-        # Throttle live redraws to ~20 Hz so 300+ tok/s streaming stays O(1) CPU per token
-        if (now - self._last_reason_render_ts) >= 0.05:
-            self._last_reason_render_ts = now
-            self._render_activity_live("Reasoning")
+        with self._live_lock:
+            if self._first_tok_ts <= 0.0:
+                self._first_tok_ts = now
+            self._phase = "reason"
+            self._reasoning_buf.append(tok)
+            self._reasoning_chars += len(tok)
+            # Throttle live redraws to ~14 Hz so 300+ tok/s streaming stays smooth & O(1) CPU per token
+            if (now - self._last_reason_render_ts) >= 0.07:
+                self._last_reason_render_ts = now
+                self._render_activity_live("Reasoning")
+
+    def _window_stream_text(self, text: str) -> tuple[str, bool]:
+        """Keep the visible streaming tail inside terminal height so new tokens never freeze below crop."""
+        max_lines = max(10, int(getattr(self.console.size, "height", 30) or 30) - 7)
+        lines = text.splitlines()
+        if len(lines) <= max_lines:
+            return text, False
+        dropped = lines[:-max_lines]
+        tail = lines[-max_lines:]
+        in_fence = False
+        fence_lang = ""
+        for ln in dropped:
+            s = ln.strip()
+            if s.startswith("```"):
+                if not in_fence:
+                    in_fence = True
+                    fence_lang = s[3:].strip()
+                else:
+                    in_fence = False
+                    fence_lang = ""
+        body = "\n".join(tail)
+        if in_fence:
+            body = f"```{fence_lang}\n{body}"
+        return body, True
 
     def _render_stream_markdown(self) -> None:
-        text = "".join(self._stream_buf)
-        md = Markdown(text, code_theme="monokai")
-        if self._live is None or self._live_kind != "stream":
-            self.stop_live()
-            self._live = Live(
-                md,
-                console=self.console,
-                refresh_per_second=14,
-                transient=True,
-                vertical_overflow="crop",
-            )
-            self._live_kind = "stream"
-            self._live.start()
-        else:
-            self._live.update(md)
-        self._stream_dirty = False
+        with self._live_lock:
+            text = "".join(self._stream_buf)
+            view_text, clipped = self._window_stream_text(text)
+            grid = Table.grid(padding=(0, 0))
+            if clipped:
+                grid.add_row(Text("  ↑ earlier lines streaming cleanly — full output prints on completion", style="dim #475569"))
+            grid.add_row(Markdown(view_text, code_theme="monokai"))
+            for ta_row in self._build_typeahead_rows():
+                grid.add_row(ta_row)
+            if self._live is None or self._live_kind != "stream":
+                self.stop_live()
+                self._live = Live(
+                    grid,
+                    console=self.console,
+                    refresh_per_second=12,
+                    transient=True,
+                    vertical_overflow="crop",
+                )
+                self._live_kind = "stream"
+                self._live.start()
+            else:
+                self._live.update(grid, refresh=True)
+            self._stream_dirty = False
 
     def on_token(self, tok: str) -> None:
         now = time.monotonic()
-        if self._first_tok_ts <= 0.0:
-            self._first_tok_ts = now
-        self._phase = "write"
-        self._stream_buf.append(tok)
-        self._stream_chars += len(tok)
-        self._stream_dirty = True
-        if self._live is None or self._live_kind != "stream" or (now - self._last_stream_render_ts) >= 0.05:
-            self._last_stream_render_ts = now
-            self._render_stream_markdown()
+        with self._live_lock:
+            if self._first_tok_ts <= 0.0:
+                self._first_tok_ts = now
+            self._phase = "write"
+            self._stream_buf.append(tok)
+            self._stream_chars += len(tok)
+            self._stream_dirty = True
+            if self._live is None or self._live_kind != "stream" or (now - self._last_stream_render_ts) >= 0.075:
+                self._last_stream_render_ts = now
+                self._render_stream_markdown()
 
     def stop_live(self) -> None:
-        if self._live is not None:
-            try:
-                self._live.stop()
-            except Exception:
-                pass
-            self._live = None
-        self._live_kind = ""
+        with self._live_lock:
+            if self._live is not None:
+                try:
+                    self._live.stop()
+                except Exception:
+                    pass
+                self._live = None
+            self._live_kind = ""
 
     def flush_assistant_block(self) -> None:
-        text = "".join(self._stream_buf)
-        if self._live_kind == "stream":
-            self.stop_live()
-        self._stream_buf = []
-        self._stream_dirty = False
-        if text.strip():
-            self.console.print(Markdown(text, code_theme="monokai"))
-            self.console.print()
+        with self._live_lock:
+            text = "".join(self._stream_buf)
+            if self._live_kind == "stream":
+                self.stop_live()
+            self._stream_buf = []
+            self._stream_dirty = False
+            if text.strip():
+                self.console.print(Markdown(text, code_theme="monokai"))
+                self.console.print()
 
     @staticmethod
     def _clean_brief(raw: str, limit: int = 76) -> str:
@@ -1028,7 +1225,10 @@ class DarkwingUI:
         tbl.add_row("@path/to/file", "Fuzzy-attach workspace file path directly in any prompt (Tab)")
         tbl.add_row("!<shell cmd>", "Run a local shell command immediately without calling the LLM")
         tbl.add_row("Alt+Enter / Ctrl+J", "Insert newline in multiline prompt")
-        tbl.add_row("Ctrl+T / Ctrl+V / Ctrl+O", "Toggle Thinking / Verbose tools / Inspect last Trace & Thoughts")
+        tbl.add_row("Alt+V / Ctrl+V", "Paste clipboard screenshot into prompt (Ctrl+V falls back to text)")
+        tbl.add_row("Alt+X", "Clear pending attached screenshot(s)")
+        tbl.add_row("Type while thinking", "Queue follow-up or steer mid-turn (Enter to queue, Esc to clear/cancel)")
+        tbl.add_row("Ctrl+T / F2 / Ctrl+O", "Toggle Thinking / Verbose tools / Inspect last Trace & Thoughts")
         for cmd, desc in SLASH_COMMANDS:
             tbl.add_row(cmd, desc)
         self.console.print(tbl)

@@ -149,6 +149,34 @@ def build_user_content(text: str, image_paths: Optional[list[str | Path]] = None
     return parts
 
 
+def _prune_superseded_web_inspect_images(messages: list[dict[str, Any]]) -> int:
+    """Replace older ``web_inspect`` base64 screenshot payloads with compact text placeholders.
+
+    Keeps user-pasted screenshots and ``view_image`` reference images intact while
+    preventing repeated ``web_inspect`` calls from accumulating 10+ full-res PNGs in KV context.
+    """
+    pruned = 0
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        has_img = any(isinstance(p, dict) and p.get("type") == "image_url" for p in content)
+        if not has_img:
+            continue
+        texts = [str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+        joined = " ".join(texts)
+        if "[web_inspect screenshots attached:" not in joined:
+            continue
+        messages[idx] = {
+            "role": "user",
+            "content": "[Earlier web_inspect screenshots superseded by newer browser inspection]",
+        }
+        pruned += 1
+    return pruned
+
+
 def _estimate_tokens(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> int:
     total_chars = len(json.dumps(tools, ensure_ascii=False)) if tools else 0
     for m in messages:
@@ -1148,6 +1176,8 @@ class DarkwingAgent:
         max_iterations: Optional[int] = None,
         trajectory_out: Optional[str | Path] = None,
         wall_budget_s: Optional[float] = None,
+        pop_queued_message: Optional[Callable[[], Optional[tuple[str, list[str]]]]] = None,
+        on_steer_injected: Optional[Callable[[str, int], None]] = None,
     ) -> dict[str, Any]:
         """Run one user turn to completion (including multi-step tool loops & reactive wakeups)."""
         t0 = time.monotonic()
@@ -1969,6 +1999,7 @@ class DarkwingAgent:
                             continue
                     if v_parts:
                         if "web_inspect" in pending_vision_sources:
+                            _prune_superseded_web_inspect_images(turn_msgs)
                             caption = (
                                 f"[web_inspect screenshots attached: {', '.join(v_labels)}. "
                                 "Visually inspect layout, contrast, nav alignment, hierarchy, and mobile fit alongside the DOM audit above; "
@@ -1981,6 +2012,27 @@ class DarkwingAgent:
                             )
                         v_parts.append({"type": "text", "text": caption})
                         turn_msgs.append({"role": "user", "content": v_parts})
+                # Live mid-turn user steering: if the user typed & queued a message while tools ran,
+                # inject it cleanly before the next LLM iteration so the model pivots immediately!
+                if pop_queued_message is not None and not stopped():
+                    while True:
+                        queued_item = pop_queued_message()
+                        if not queued_item:
+                            break
+                        q_text, q_imgs = queued_item
+                        q_text = (q_text or "").strip()
+                        q_imgs = list(q_imgs or [])
+                        if not q_text and not q_imgs:
+                            continue
+                        steer_text = q_text or "Inspect the newly attached image."
+                        turn_msgs.append({
+                            "role": "user",
+                            "content": build_user_content(steer_text, image_paths=q_imgs or None),
+                        })
+                        stats["steered_messages"] = int(stats.get("steered_messages") or 0) + 1
+                        consecutive_loop_guards = 0
+                        if on_steer_injected is not None:
+                            on_steer_injected(steer_text, len(q_imgs))
             else:
                 stats["max_iterations_reached"] = True
                 note = f"[Stopped after reaching max_iterations={limit_iters}. Send another message to continue or adjust strategy.]"
