@@ -1098,6 +1098,12 @@ class DarkwingAgent:
             reas_chars = 0
             last_loop_check = 0
             loop_guard_on = allow_reasoning_loop_guard and env_flag("DARKWING_REASONING_LOOP_GUARD", True)
+            # Don't stream an unsupported completion before the evidence gate
+            # has reviewed it. Tool activity and reasoning still stream live.
+            tracker = self._last_turn_tracker
+            hold_reply = bool(tracker and (tracker.verification_gap() or (
+                tracker.browser_observations and tracker.browser_observations[-1].get("issue_count")
+            )))
             try:
                 for chunk in stream:
                     if cancel_event.is_set():
@@ -1133,7 +1139,7 @@ class DarkwingAgent:
                     tok = getattr(delta, "content", None)
                     if tok:
                         content_parts.append(tok)
-                        if self.on_token is not None:
+                        if self.on_token is not None and not hold_reply:
                             self.on_token(tok)
                     for tc in getattr(delta, "tool_calls", None) or []:
                         idx = int(getattr(tc, "index", 0) or 0)
@@ -1179,6 +1185,7 @@ class DarkwingAgent:
                     native_batches.add(tuple(tc["id"] for tc in msg_dict["tool_calls"]))
             stream_usage: dict[str, Any] = _extract_usage(usage_obj)
             stream_usage["finish_reason"] = stream_finish_reason
+            stream_usage["held_reply"] = hold_reply
             return msg_dict, stream_usage
         except Exception as exc:
             if is_dead_loopback_connection_error(active_base_url, exc):
@@ -1211,6 +1218,8 @@ class DarkwingAgent:
         turn_expected_rev = self._session_revision
         turn_base_len = self._session_base_len
         turn_msgs = self.messages
+        previous_cancelled = bool(turn_msgs and turn_msgs[-1].get("role") == "assistant"
+                                  and str(turn_msgs[-1].get("content") or "").endswith("[Cancelled by user]"))
         turn_local_only = self._requires_local(turn_msgs, user_message)
         self.registry.active_user_prompt = user_message
         self.registry.force_local_only = turn_local_only
@@ -1242,6 +1251,7 @@ class DarkwingAgent:
         raw_limit = max_iterations if max_iterations is not None else self.settings.max_iterations
         limit_iters = int(raw_limit) if raw_limit is not None else 0  # 0 = unlimited
         tracker = TurnEvidenceTracker(cwd=self.cwd, user_prompt=user_message)
+        tracker.previous_cancelled = previous_cancelled
         self._last_turn_tracker = tracker
         self._last_user_prompt = user_message
         stats: dict[str, Any] = {
@@ -1713,7 +1723,10 @@ class DarkwingAgent:
                             )
                             final_response = (candidate_reply + escalation).strip()
                             break
-                    final_response = str(assistant_msg.get("content") or "").strip()
+                    final_response = tracker.checked_reply(str(assistant_msg.get("content") or "").strip())
+                    assistant_msg["content"] = final_response
+                    if usage.get("held_reply") and self.on_token is not None:
+                        self.on_token(final_response)
                     break
 
                 # Execute requested tool calls (parallelize pure read-only batches; pair call/result cleanly when sequential)
@@ -1753,6 +1766,12 @@ class DarkwingAgent:
                 pending_vision_shots: list[tuple[str, str]] = []
                 pending_vision_sources: set[str] = set()
                 for idx, (tc, tname, raw_args, parsed_args) in enumerate(prepared):
+                    if tracker.stop_reason and not stopped() and not all_read_only:
+                        turn_msgs.append({
+                            "role": "tool", "tool_call_id": tc.get("id"), "name": tname,
+                            "content": json.dumps({"error": "Skipped after repeated unsuccessful repairs."}),
+                        })
+                        continue
                     if not all_read_only and not stopped() and not parsed_args.get("_corrupted_arguments"):
                         if tname == "tool_call":
                             inner_tool, tool_args = unwrap_deferred_tool_call(parsed_args)
@@ -1832,17 +1851,20 @@ class DarkwingAgent:
                     if inner_name in ("write_file", "patch") and '"verification"' in result_str:
                         v_rec = decode_tool_receipt(result_str).get("verification")
                         if isinstance(v_rec, dict) and v_rec.get("command"):
-                            tracker.record_tool_result(
+                            verify_note = tracker.record_tool_result(
                                 "terminal",
                                 {"command": str(v_rec["command"])},
                                 json.dumps(v_rec, ensure_ascii=False),
                             )
+                            loop_note = verify_note or loop_note
                     if inner_name in _WRITE_TOOLS or tracker.last_write_paths:
                         no_write_streak = 0
                         next_explore_nudge_at = explore_nudge_step
                     else:
                         no_write_streak += 1
                     content_out = result_str
+                    if tracker.goal_note:
+                        content_out += "\n" + tracker.goal_note
                     if inner_name in ("write_file", "patch", "code_mode") and "savepoint_rollbacks" in result_str:
                         stats["savepoint_rollbacks"] += len(decode_tool_receipt(result_str).get("savepoint_rollbacks", []))
                     if tracker.last_write_paths and self._host_provenance_active() and self.mmu is not None:
@@ -1980,6 +2002,11 @@ class DarkwingAgent:
                     wait_credits += 1
                     stats["wait_iterations_refunded"] = wait_credits
                 _flush_trajectory_checkpoint()
+                if tracker.stop_reason:
+                    final_response = tracker.stop_reason
+                    stats["progress_stop"] = final_response
+                    turn_msgs.append({"role": "assistant", "content": final_response})
+                    break
                 if consecutive_loop_guards >= 4:
                     final_response = (
                         "Stopped automatically because the model repeated stuck tool calls 4 times in a row "
@@ -2001,8 +2028,8 @@ class DarkwingAgent:
                             _prune_superseded_web_inspect_images(turn_msgs)
                             caption = (
                                 f"[web_inspect screenshots attached: {', '.join(v_labels)}. "
-                                "Visually inspect layout, contrast, nav alignment, hierarchy, and mobile fit alongside the DOM audit above; "
-                                "fix any real visual or a11y defects in one focused pass.]"
+                                "Compare the screenshot with the requested result and the DOM measurements. "
+                                "Report unrelated findings separately. Do not expand the task into optional redesigns.]"
                             )
                         else:
                             caption = (
@@ -2029,6 +2056,7 @@ class DarkwingAgent:
                             "content": build_user_content(steer_text, image_paths=q_imgs or None),
                         })
                         stats["steered_messages"] = int(stats.get("steered_messages") or 0) + 1
+                        tracker.user_prompt += "\n" + steer_text
                         consecutive_loop_guards = 0
                         if on_steer_injected is not None:
                             on_steer_injected(steer_text, len(q_imgs))
@@ -2041,10 +2069,17 @@ class DarkwingAgent:
             final_response = f"Error: {error_msg}"
 
         still_same_session = self._session_epoch == turn_epoch
+        if stats["cancelled"] and still_same_session:
+            if not turn_msgs or turn_msgs[-1].get("role") != "assistant" or not str(turn_msgs[-1].get("content")).endswith("[Cancelled by user]"):
+                turn_msgs.append({"role": "assistant", "content": "[Cancelled by user]"})
+        if gap := tracker.verification_gap():
+            stats["verification_gap"] = gap
         if still_same_session:
             self._last_reply = final_response
             if (
                 not error_msg
+                and not stats["cancelled"]
+                and not tracker.stop_reason
                 and not stats.get("max_iterations_reached")
                 and audit_strikes == 0
                 and self._auto_verify_active()

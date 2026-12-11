@@ -8,7 +8,7 @@ from typing import Any
 from darkwing.tools.turn_undo import extract_v4a_paths
 
 LESSON_FOOTER = "\n\n[STREAMED SCAR-TISSUE MEMORY]\n"
-_NOTES = (LESSON_FOOTER, "\n[clock:", "\n[hud:", "\n[loop_guard:", "\n[mmu_thermostat:",
+_NOTES = (LESSON_FOOTER, "\n[clock:", "\n[hud:", "\n[loop_guard:", "\n[goal:", "\n[mmu_thermostat:",
           "\n[exploration_nudge:", "\n[host_provenance:", "\n[budget_checkpoint:")
 _DECODER = json.JSONDecoder()
 
@@ -67,6 +67,11 @@ def archive_summary(data: dict[str, Any]) -> str:
     keys = ("success", "ok", "blocked", "exit_code", "reported_test_failure",
             "files_modified", "savepoint_rollbacks", "archive_digest")
     facts = {k: data[k] for k in keys if k in data}
+    if "issue_count" in data and "target" in data:
+        facts.update(target=str(data["target"])[:240], issue_count=data["issue_count"])
+        for key in ("console_errors", "failed_requests", "issues"):
+            if isinstance(data.get(key), list) and data[key]:
+                facts[key] = [str(data[key][0])[:300]]
     if failed(data):
         facts["error"] = failure_detail(data) or "failed"
     check = data.get("verification")

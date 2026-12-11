@@ -22,7 +22,7 @@ from typing import Any, Optional
 from darkwing.config import env_flag
 from darkwing.core.reliability import format_reliability_checks_block, select_reliability_checks
 from darkwing.runtime.adaptive_thinking import build_auxiliary_thinking_kwargs, is_llamacpp_model, is_qwen4_model
-from darkwing.tools.file_safety import walk_workspace_files
+from darkwing.tools.file_safety import resolve_safe_path, walk_workspace_files
 from darkwing.tools.impact_tool import find_tests_for_modified_files
 from darkwing.tools.turn_undo import TurnUndoManager
 from darkwing.core.receipts import command_cutoff, decode_tool_receipt, edited_paths
@@ -85,13 +85,13 @@ def _is_code_path(path_str: str) -> bool:
 
 
 def invalidates_verification(path: str) -> bool:
-    return _is_code_path(path) and not _is_test_path(path)
+    return (_is_code_path(path) or Path(path).suffix.lower() in _FRONTEND_ASSET_EXTS) and not _is_test_path(path)
 
 
 def _rel_display(path_str: str, cwd: str) -> str:
     try:
         root = Path(cwd).resolve()
-        return (root / path_str).resolve().relative_to(root).as_posix()
+        return resolve_safe_path(path_str, root).relative_to(root).as_posix()
     except Exception:
         return path_str.replace("\\", "/")
 
@@ -512,6 +512,15 @@ def _is_trivial_smoke_command(cmd: str) -> bool:
 
 
 @dataclass
+class _Outcome:
+    """Compare the same check across distinct revisions, independently of intervening calls."""
+    best: tuple[int, ...]
+    revision: int
+    stalled: int = 0
+    causes: set[str] = field(default_factory=set)
+
+
+@dataclass
 class TurnEvidenceTracker:
     """Tracks objective ground-truth edits, diagnostics, test runs, browser inspections, and failure loops."""
 
@@ -547,7 +556,17 @@ class TurnEvidenceTracker:
     _scratch_rewrite_counts: dict[str, int] = field(default_factory=dict)
     _sdk_probe_streak: int = 0
     _code_mode_err_streak: int = 0
-    _test_fail_history: list[int] = field(default_factory=list)
+    _test_fail_history: dict[str, list[int]] = field(default_factory=dict)
+    _outcomes: dict[str, _Outcome] = field(default_factory=dict)
+    _revision: int = 0
+    _progress_note: str = ""
+    _pending_pages: set[str] = field(default_factory=set)
+    _browser_failures: dict[str, str] = field(default_factory=dict)
+    _failed_checks: set[str] = field(default_factory=set)
+    stop_reason: str = ""
+    previous_cancelled: bool = False
+    goal_note: str = ""
+    _browser_repeats: dict[tuple, int] = field(default_factory=dict)
     gate_fired: bool = False
 
     def __post_init__(self) -> None:
@@ -571,6 +590,126 @@ class TurnEvidenceTracker:
             return f"{len(self.terminal_runs)} command(s) ran"
         return "no verification command or browser inspection ran"
 
+    def _observe(self, key: str, score: tuple[int, ...], detail: str, cause: str = "") -> None:
+        if not any(score):
+            self._outcomes.pop(key, None)
+            return
+        prev = self._outcomes.get(key)
+        if prev is None or score < prev.best:
+            self._outcomes[key] = _Outcome(score, self._revision, causes={cause})
+            return
+        # A genuinely different exception can be the next failure exposed by
+        # a repair. Alternating between previously seen failures is still a loop.
+        if cause and cause not in prev.causes and score == prev.best:
+            prev.causes.add(cause)
+            prev.revision = self._revision
+            prev.stalled = 0
+            return
+        if prev.revision == self._revision:
+            return
+        prev.revision = self._revision
+        prev.stalled += 1
+        if prev.stalled >= 2:
+            self._progress_note = (
+                f"[loop_guard: {prev.stalled} revisions without improvement on {key[:100]}. "
+                f"{detail[:180]}. Check the cause before editing again. Stay within the user's request.]"
+            )
+        if prev.stalled >= 3:
+            self.stop_reason = (
+                f"Stopped after three revisions failed to improve {key[:100]}. "
+                f"The last check still reported {detail[:180]}."
+            )
+
+    def verification_gap(self) -> str:
+        if self._pending_pages:
+            return "No browser check covers the latest edit to " + ", ".join(sorted(self._pending_pages)[:3]) + "."
+        if self._browser_failures:
+            return "Browser check failed. " + next(iter(self._browser_failures.values()))[:240]
+        if self._failed_checks:
+            return "Verification failed for " + sorted(self._failed_checks)[0][:100] + "."
+        if self.unresolved_diagnostics:
+            return "Unresolved diagnostics remain in " + next(iter(self.unresolved_diagnostics)) + "."
+        if not (self.verified_after_last_edit or self.behavioral_verified_after_last_edit) and (
+            self.edited_code_files or any(invalidates_verification(p) for p in self.edited_files)
+        ):
+            return "No successful check covers the latest code edits."
+        if self.previous_cancelled and not (self.browser_observations or self.behavioral_verified_after_last_edit):
+            return "The previous turn was cancelled. Its result has not been verified."
+        return ""
+
+    def checked_reply(self, reply: str) -> str:
+        """Keep useful handoff details, but never endorse a missing or failed check."""
+        gap = self.verification_gap()
+        if not gap and self.browser_observations and self.browser_observations[-1]["issue_count"]:
+            if re.search(r"\b(?:no (?:clipping|overflow|issues)|perfect|fully (?:visible|responsive)|all (?:fixed|clear))\b", reply, re.I):
+                gap = "The latest browser inspection still reported issues."
+        if not gap:
+            return reply
+        claim = re.compile(
+            r"\b(?:verified|successfully|(?:tests?|checks?) (?:all )?pass(?:ed)?|(?:all|everything) (?:works|fixed|passed)|"
+            r"(?:now |is |are |should (?:now )?be )(?:working|running|fixed|perfect|fully visible)|"
+            r"no (?:clipping|overflow|issues)|all clear|fully responsive)\b|^(?:fixed|done|perfect)[.! ]*$", re.I)
+        negative = re.compile(r"\b(?:not|never|isn't|couldn't|can't|cannot|unverified|failed|pending|unable)\b", re.I)
+        kept = []
+        removed = False
+        code = False
+        for line in reply.splitlines():
+            if line.lstrip().startswith(("```", "~~~")):
+                code = not code
+            elif not code and claim.search(line.strip()) and not negative.search(line):
+                removed = True
+                continue
+            kept.append(line)
+        if not removed:
+            return reply
+        return ("\n".join(kept).strip() + "\n\nVerification pending. " + gap).strip()
+
+    def _browser_result(self, args: dict[str, Any], data: dict[str, Any]) -> Optional[str]:
+        target = str(args.get("target") or data.get("target") or data.get("url") or "")
+        remote = target.startswith(("http://", "https://"))
+        key = target if remote else _rel_display(target, self.cwd)
+        errors = data.get("console_errors") or []
+        failed = data.get("failed_requests") or []
+        issues = data.get("issues") or []
+        count = int(data.get("issue_count") or len(issues))
+        measured = "issue_count" in data or ("console_errors" in data and "failed_requests" in data)
+        inspected = data.get("ok") is True and measured
+        clean = inspected and not errors and not failed
+        first = str(next(iter(errors or failed or issues), data.get("error") or "Browser check incomplete"))
+        mobile = data.get("mobile") or {}
+        edges = mobile.get("edge_cramped") or []
+        overflow = max((max(0, -x["left"], -x["rightGap"]) for x in edges
+                        if isinstance(x, dict) and all(isinstance(x.get(k), (float, int)) for k in ("left", "rightGap"))), default=0)
+        self._pending_pages.discard(key)
+        if clean:
+            self._browser_failures.pop(key, None)
+        else:
+            self._browser_failures[key] = first
+        self.browser_verified_after_last_edit = clean and count == 0 and not self._pending_pages and not self._browser_failures
+        self.verified_after_last_edit = clean and not self._pending_pages and not self._browser_failures and not self._failed_checks
+        self.browser_observations.append({
+            "kind": "browser_inspection", "target": target, "console_errors": len(errors),
+            "failed_requests": len(failed), "clean": clean, "issue_count": count,
+            "screenshots": len(data.get("screenshots") or []), "revision": self._revision,
+        })
+        # Geometry, runtime failures and remaining findings matter. Ignore screenshot
+        # names, loopback ports assigned by the inspector, clocks and HUD counters.
+        score = (len(errors) + len(failed) + int(not inspected), count, int(overflow // 16))
+        cause = first.split(" at ", 1)[0][:120] if errors else ""
+        if clean and overflow:
+            first = f"mobile content outside the viewport by {overflow}px"
+        self._observe("browser " + key, score, first, cause)
+        signature = (key, score, re.sub(r"127\.0\.0\.1:\d+", "localhost", first))
+        repeats = self._browser_repeats.get(signature, 0) + 1
+        self._browser_repeats[signature] = repeats
+        if clean and re.search(r"\b(?:not readable|access (?:to .*? was |was )?denied|can(?:not|'?t) (?:still )?open|file permissions)\b", self.user_prompt, re.I):
+            self.goal_note = "[goal: Check access to the original file. An HTTP preview does not establish file permissions. Leave unrelated layout suggestions alone.]"
+        if self._progress_note:
+            return self._progress_note
+        if repeats > 1:
+            return f"[loop_guard: Same browser outcome {repeats} times without an edit. Use the result already available.]"
+        return None
+
     def _record_command(
         self, cmd: str, rc: int, tail: str, *, current: bool = True, checks: Optional[dict[str, Any]] = None,
         kind: str = "shell",
@@ -588,7 +727,16 @@ class TurnEvidenceTracker:
         else:
             self.completed_cmd_deliverables.update(matched)
         if verification:
-            self.verified_after_last_edit = rc == 0
+            check = re.sub(r"^python(?:3)?\s+-m\s+pytest\b", "pytest", cmd.strip())
+            if check.startswith("pytest "):
+                check = re.sub(r"\s+-(?:q+|v+)\b", "", check)
+            if rc:
+                self._failed_checks.add(check)
+            else:
+                self._failed_checks.discard(check)
+            fc = extract_failed_test_count(tail) if rc else 0
+            self._observe("command " + check, (fc or int(bool(rc)),), f"{fc} failing tests" if fc else f"exit code {rc}")
+            self.verified_after_last_edit = rc == 0 and not (self._pending_pages or self._browser_failures or self._failed_checks)
             if _TEST_SUITE_CMD_RE.search(cmd):
                 self.test_suite_verified_after_last_edit = rc == 0
                 if rc == 0:
@@ -634,6 +782,8 @@ class TurnEvidenceTracker:
     def record_tool_result(self, tool_name: str, args: dict[str, Any], result_str: str) -> Optional[str]:
         """Update evidence state and return an optional semantic loop-breaker warning."""
         self.last_write_paths.clear()
+        self._progress_note = ""
+        self.goal_note = ""
         data = decode_tool_receipt(result_str)
 
         touched = edited_paths(tool_name, args, data)
@@ -642,6 +792,8 @@ class TurnEvidenceTracker:
         if tool_name in ("patch", "write_file", "code_mode") and isinstance(restores, list):
             touched.extend(p for p in restores if isinstance(p, str) and p)
         if touched:
+            self._revision += 1
+            self._browser_repeats.clear()
             self.browser_verified_after_last_edit = False
             touched_scratch: list[str] = []
             touched_real_code = False
@@ -650,6 +802,12 @@ class TurnEvidenceTracker:
                 if rel in self.last_write_paths:
                     continue
                 self.last_write_paths.append(rel)
+                if Path(rel).suffix.lower() in _FRONTEND_ASSET_EXTS:
+                    self.verified_after_last_edit = False
+                    self.behavioral_verified_after_last_edit = False
+                    self.test_suite_verified_after_last_edit = False
+                    if Path(rel).suffix.lower() in (".html", ".htm"):
+                        self._pending_pages.add(rel)
                 if _is_scratch_probe_path(rel):
                     touched_scratch.append(rel)
                 elif _is_code_path(rel):
@@ -766,23 +924,8 @@ class TurnEvidenceTracker:
                     "exit_code": 0,
                     "tail": str(data.get("verify_tail") or "")[-300:],
                 })
-        elif tool_name == "web_inspect" and data.get("ok") is True:
-            console_errs = list(data.get("console_errors") or [])
-            failed_reqs = list(data.get("failed_requests") or [])
-            issue_count = int(data.get("issue_count") or 0)
-            clean = not console_errs and not failed_reqs
-            if clean:
-                self.verified_after_last_edit = True
-                if issue_count == 0:
-                    self.browser_verified_after_last_edit = True
-            self.browser_observations.append({
-                "kind": "browser_inspection",
-                "target": str(args.get("target") or data.get("url") or ""),
-                "console_errors": len(console_errs),
-                "failed_requests": len(failed_reqs),
-                "clean": clean,
-                "screenshots": len(data.get("screenshots") or []),
-            })
+        elif tool_name == "web_inspect":
+            return self._browser_result(args, data)
 
         elif tool_name == "terminal":
             cmd = str(args.get("command") or "").strip()
@@ -795,19 +938,20 @@ class TurnEvidenceTracker:
                 eff_rc = 1 if failed_in_out else rc
                 self._record_command(cmd, eff_rc, out_tail)
                 if _TEST_SUITE_CMD_RE.search(cmd):
+                    history = self._test_fail_history.setdefault(cmd, [])
                     if eff_rc == 0:
-                        self._test_fail_history.clear()
+                        history.clear()
                     else:
                         fc = extract_failed_test_count(raw_out)
                         if fc > 0:
-                            self._test_fail_history.append(fc)
+                            history.append(fc)
                             if (
-                                len(self._test_fail_history) >= 3
-                                and self._test_fail_history[-1] >= self._test_fail_history[-2] >= self._test_fail_history[-3]
+                                len(history) >= 3
+                                and history[-1] >= history[-2] >= history[-3]
                             ):
-                                hist_s = " -> ".join(str(x) for x in self._test_fail_history[-3:])
+                                hist_s = " -> ".join(str(x) for x in history[-3:])
                                 # Keep only latest count so it doesn't spam every turn unless stalled again
-                                self._test_fail_history = [self._test_fail_history[-1]]
+                                history[:] = history[-1:]
                                 stall_note = (
                                     f"[loop_guard: test-convergence stall ({hist_s} failing tests across 3 consecutive runs) — "
                                     "pause micro-tweaking the same approach; re-read the exact failing assertion & root contract "
@@ -826,6 +970,8 @@ class TurnEvidenceTracker:
                         "character-by-character against the first compiler error.]"
                     )
 
+        if self._progress_note:
+            return self._progress_note
         # Background wait/status heartbeats legitimately return identical `still_running` receipts.
         if tool_name == "process_manage" and str(args.get("action") or "").strip().lower() in ("wait", "status", "list", "output"):
             return None
@@ -920,7 +1066,7 @@ def format_live_hud_footer(
         parts.append(f"edited={shown}")
     if tracker.unresolved_diagnostics:
         parts.append(f"diags={len(tracker.unresolved_diagnostics)} file(s)")
-    elif tracker.edited_code_files and not tracker.verified_after_last_edit:
+    elif tracker.edited_files and not tracker.verified_after_last_edit:
         parts.append("unverified_edits")
     if tracker.last_failed_cmd:
         parts.append(f"last_fail={tracker.last_failed_cmd}")
@@ -938,6 +1084,11 @@ def check_pre_finish_gate(tracker: TurnEvidenceTracker) -> Optional[str]:
         return None
 
     reasons: list[str] = []
+
+    if tracker._pending_pages or tracker._browser_failures:
+        reasons.append(tracker.verification_gap() + " Verify the requested behavior with web_inspect on that file, or report what remains unverified. Leave optional polish alone.")
+    elif tracker._failed_checks:
+        reasons.append(tracker.verification_gap() + " Recheck the failing command or report the failure.")
 
     if tracker.unresolved_diagnostics:
         files_s = ", ".join(tracker.unresolved_diagnostics.keys())
@@ -960,7 +1111,7 @@ def check_pre_finish_gate(tracker: TurnEvidenceTracker) -> Optional[str]:
         elif (
             not has_tests_dir
             and not tracker.behavioral_verified_after_last_edit
-            and not tracker.browser_observations
+            and not tracker.browser_verified_after_last_edit
         ):
             reasons.append(
                 f"You edited {', '.join(tracker.edited_code_files)} in a workspace with no visible test suite "

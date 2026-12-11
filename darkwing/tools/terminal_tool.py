@@ -7,6 +7,7 @@ import ctypes
 from dataclasses import dataclass, field
 import json
 import os
+import re
 import select
 import sqlite3
 from pathlib import Path
@@ -22,8 +23,9 @@ from darkwing.config import env_flag
 from darkwing.core.epoch_archive import EpochArchiveStore
 from darkwing.core.verifier import output_shows_test_failure
 from darkwing.tools.command_guard import ApprovalCallback, authorize_command
+from darkwing.tools.file_safety import resolve_safe_path
 from darkwing.tools.output_distiller import distill_terminal_output
-from darkwing.tools.windows_fast_exec import build_exec_argv
+from darkwing.tools.windows_fast_exec import build_exec_argv, find_git_bash
 
 
 _POST_EXIT_IDLE_GRACE_S = 0.15
@@ -227,6 +229,33 @@ def _is_persistent_service_command(cmd: str) -> bool:
     return bool(_PERSISTENT_SERVICE_RE.search(cmd or ""))
 
 
+def _local_file_argv(command: str, cwd: str) -> Optional[list[str]]:
+    """Route a single literal file operand without passing Windows separators through Bash."""
+    match = re.fullmatch(r"(dir|ls|cat|type)\s+(.+)", command)
+    if not match:
+        return None
+    verb, operand = match.groups()
+    if operand[0] in ("'", '"') and operand.endswith(operand[0]) and operand.count(operand[0]) == 2:
+        operand = operand[1:-1]
+    elif re.search(r"""[;&|<>'"\x60$*()]""", operand):
+        return None
+    if not (operand[:5].lower() == "file:" or (os.name == "nt" and re.match(r"^[a-zA-Z]:[\\/]", operand))):
+        return None
+    path = str(resolve_safe_path(operand, cwd))
+    if os.name == "nt" and verb in ("ls", "cat"):
+        bash = find_git_bash()
+        if bash:
+            return [bash, "-c", f'{verb} -- "$1"', "darkwing", Path(path).as_posix()]
+        verb = "dir" if verb == "ls" else "type"
+    if os.name == "nt" and verb in ("dir", "type"):
+        if re.search(r'["%!\r\n]', path):
+            raise ValueError("Use read_file for this literal path.")
+        return ["cmd", "/c", f'{verb} "{path}"']
+    if verb != "type":
+        return [verb, path]
+    return None
+
+
 def _service_tail(log: BinaryIO, limit: int = 16384) -> str:
     """Read independently of the service's write cursor, even while it logs."""
     log.seek(max(0, log.seek(0, os.SEEK_END) - limit))
@@ -405,7 +434,11 @@ class TerminalManager:
         if not os.path.isdir(run_cwd):
             return json.dumps({"error": f"Working directory not found: {run_cwd}"})
 
-        argv, used_fast = build_exec_argv(cmd)
+        try:
+            literal = _local_file_argv(cmd, run_cwd)
+            argv, used_fast = (literal, True) if literal else build_exec_argv(cmd)
+        except (ValueError, OSError) as exc:
+            return json.dumps({"error": str(exc), "exit_code": 2})
         # On Windows, passing ["cmd", "/c", "..."] through list2cmdline escapes inner quotes as \",
         # which breaks cmd.exe paths containing spaces. Pass a raw string when invoking cmd.exe.
         popen_arg: Any = f"cmd.exe /d /c {argv[2]}" if (os.name == "nt" and len(argv) == 3 and argv[0].lower() == "cmd" and argv[1].lower() == "/c") else argv

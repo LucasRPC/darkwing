@@ -30,6 +30,8 @@ from typing import Any, Optional
 import urllib.parse
 import urllib.request
 
+from darkwing.tools.file_safety import resolve_safe_path
+
 
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
 
@@ -237,7 +239,9 @@ _AUDIT_JS = r"""
       }
     }
 
-    if (['H1', 'H2', 'H3'].includes(el.tagName)) {
+    const visuallyHidden = r.width <= 1 && r.height <= 1 &&
+      (st.clip !== 'auto' || st.clipPath !== 'none');
+    if (!visuallyHidden && ['H1', 'H2', 'H3'].includes(el.tagName)) {
       if ((st.overflowX === 'hidden' || st.overflow === 'hidden') && el.scrollWidth > el.clientWidth + 2) {
         clippedHeadings += 1;
       }
@@ -283,14 +287,25 @@ _AUDIT_JS = r"""
   let mobileWideTable = null;
   if (vw <= 500) {
     for (const el of document.querySelectorAll('h1,h2,h3,p,button,a.btn,a.cta')) {
-      if (!isVisible(el) || el.closest('header,nav,table')) continue;
+      if (!isVisible(el)) continue;
       const r = el.getBoundingClientRect();
+      if (el.closest('header,nav,table') && r.left >= 0 && r.right <= vw) continue;
       if (r.width > 40 && (r.left < 10 || (vw - r.right) < 10)) {
+        // The element may be shifted by a transformed ancestor, not its padding.
+        let node = el;
+        while (node.parentElement && getComputedStyle(node).transform === 'none' &&
+               !['fixed','absolute'].includes(getComputedStyle(node).position)) {
+          node = node.parentElement;
+        }
+        const css = getComputedStyle(node);
         edgeCramped.push({
           tag: el.tagName.toLowerCase(),
           text: (el.textContent || '').trim().slice(0, 28),
           left: Math.round(r.left),
           rightGap: Math.round(vw - r.right),
+          container: node.id ? '#' + node.id : node.tagName.toLowerCase(),
+          css: {position:css.position, left:css.left, right:css.right, width:css.width,
+                transform:css.transform, overflow:css.overflow, flexWrap:css.flexWrap},
         });
       }
     }
@@ -605,27 +620,18 @@ def _resolve_target(target: str, *, cwd: str, root_dir: Optional[str] = None) ->
             return None, None, f"web_inspect only allows local files or localhost URLs (blocked host: {host!r})."
         return raw, None, None
 
-    if raw.lower().startswith("file:"):
-        try:
-            uri = urllib.parse.urlsplit(raw)
-            raw = urllib.request.url2pathname(uri.path)
-        except (ValueError, OSError) as exc:
-            return None, None, f"Invalid local file URL: {exc}"
-        if (uri.netloc.lower() not in ("", "localhost") or "\0" in raw
-                or raw.replace("\\", "/").startswith("//") or not Path(raw).is_absolute()):
-            return None, None, "Expected an absolute local file URL without a remote host."
-    p = Path(raw)
-    if not p.is_absolute():
-        p = Path(cwd) / p
-    p = p.resolve()
+    try:
+        p = resolve_safe_path(raw, cwd)
+    except (ValueError, OSError) as exc:
+        return None, None, str(exc)
     if not p.is_file():
         return None, None, f"Local HTML file not found: {p}"
 
     if root_dir:
-        r = Path(root_dir)
-        if not r.is_absolute():
-            r = Path(cwd) / r
-        serve_root = r.resolve()
+        try:
+            serve_root = resolve_safe_path(root_dir, cwd)
+        except (ValueError, OSError) as exc:
+            return None, None, str(exc)
         if not serve_root.is_dir():
             return None, None, f"root_dir is not a directory: {serve_root}"
     else:
@@ -757,7 +763,7 @@ def _summarize_issues(desktop: dict[str, Any], mobile: dict[str, Any], console_e
         issues.append(
             f"mobile_edge_cramp: {len(mobile['edge_cramped'])} element(s) flush against mobile edge "
             f"(e.g. {sample['tag']} '{sample['text']}' left={sample['left']}px rightGap={sample['rightGap']}px; "
-            "use padding-block instead of shorthand padding: Y 0 so container horizontal gutter stays >=16px)"
+            f"{sample.get('container', '')} transform={sample.get('css', {}).get('transform', 'unknown')})"
         )
     if mobile.get("wide_table"):
         wt = mobile["wide_table"]
@@ -915,8 +921,14 @@ def web_inspect_tool(
             m = ev.get("method")
             params = ev.get("params") or {}
             if m == "Runtime.exceptionThrown":
-                exc = (params.get("exceptionDetails") or {}).get("text") or "Uncaught JS exception"
-                console_errors.append(str(exc)[:180])
+                detail = params.get("exceptionDetails") or {}
+                exc = detail.get("exception") or {}
+                reason = exc.get("description") or exc.get("value") or detail.get("text") or "Uncaught JS exception"
+                source = detail.get("url") or url
+                line = int(detail.get("lineNumber") or 0) + 1
+                column = int(detail.get("columnNumber") or 0) + 1
+                message = str(reason).partition("\n")[0][:300]
+                console_errors.append(f"{message} at {source[:200]}:{line}:{column}")
             elif m == "Runtime.consoleAPICalled" and params.get("type") == "error":
                 args_txt = " ".join(str(a.get("value") or a.get("description") or "") for a in (params.get("args") or []))
                 console_errors.append((args_txt or "console.error")[:180])

@@ -96,6 +96,17 @@ def is_nt_namespace_path(raw: str) -> bool:
 def resolve_safe_path(raw: str, cwd: str | Path) -> Path:
     if not raw or not isinstance(raw, str):
         raise ValueError("Path must be a non-empty string")
+    if raw[:5].lower() == "file:":
+        from urllib.parse import urlsplit
+        from urllib.request import url2pathname
+        uri = urlsplit(raw)
+        try:
+            raw = url2pathname(uri.path)
+        except OSError as exc:
+            raise ValueError("Invalid local file URL") from exc
+        if (uri.netloc.lower() not in ("", "localhost") or "\0" in raw
+                or raw.replace("\\", "/").startswith("//") or not Path(raw).is_absolute()):
+            raise ValueError("Expected an absolute local file URL without a remote host.")
     if is_nt_namespace_path(raw):
         raise ValueError(f"Refusing NT/UNC namespace path: {raw}")
     p = Path(raw).expanduser()

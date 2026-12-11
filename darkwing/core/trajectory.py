@@ -34,7 +34,7 @@ def write_trajectory(path: Path, settings: AgentSettings, result: dict, finish_r
         "final_response": result.get("final_response"),
         "messages": result.get("messages"),
     }
-    for key in ("session_conflict", "session_save_error", "checkpoint_error"):
+    for key in ("session_conflict", "session_save_error", "checkpoint_error", "verification_gap", "progress_stop"):
         if key in result:
             payload[key] = result[key]
     # Compact checkpoints use the fast JSON encoder. Preserve readable final exports.

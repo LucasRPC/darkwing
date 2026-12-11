@@ -1817,6 +1817,8 @@ def _run_cli_session(
                     if res.get("cancelled")
                     else "max_iterations"
                     if res.get("max_iterations_reached")
+                    else "progress_stop"
+                    if res.get("progress_stop")
                     else "completed"
                 )
                 try:
@@ -1831,7 +1833,7 @@ def _run_cli_session(
             if res.get("error"):
                 print(f"Error: {res['error']}", file=sys.stderr, flush=True)
             print(res.get("final_response") or "")
-            return 1 if (res.get("error") or res.get("cancelled") or res.get("max_iterations_reached")) else 0
+            return 1 if (res.get("error") or res.get("cancelled") or res.get("max_iterations_reached") or res.get("progress_stop")) else 0
         finally:
             agent.close()
 
