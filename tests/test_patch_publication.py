@@ -167,3 +167,19 @@ def test_posix_executable_and_user_attributes_survive(tmp_path):
     if hasattr(os, "getxattr"):
         assert os.getxattr(path, "user.checksum") == hashlib.sha256(b"tag").digest()
 
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows inherited file permissions")
+def test_windows_overwrites_keep_inherited_and_explicit_access(tmp_path):
+    # Even when elevated, keep a distinct inherited grant for the signed-in user.
+    account = subprocess.check_output(["whoami"], text=True).strip()
+    subprocess.run(["icacls", str(tmp_path), "/grant", account + ":(OI)(CI)(R)"], check=True)
+    path = tmp_path / "page.html"
+    path.write_bytes(b"END")
+    subprocess.run(["icacls", str(path), "/grant", account + ":(W)"], check=True)
+    before = subprocess.check_output(["icacls", str(path)])
+    assert edit(path)["success"]
+    assert subprocess.check_output(["icacls", str(path)]) == before
+    assert json.loads(write_file_tool(path.name, "another version", cwd=str(tmp_path)))["success"]
+    assert subprocess.check_output(["icacls", str(path)]) == before
+    assert list(tmp_path.iterdir()) == [path]
+

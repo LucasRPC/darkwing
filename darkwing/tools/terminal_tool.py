@@ -12,9 +12,10 @@ import sqlite3
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, BinaryIO, Optional
 import uuid
 
 from darkwing.config import env_flag
@@ -212,14 +213,24 @@ def _is_persistent_service_command(cmd: str) -> bool:
         import re as _re
 
         _PERSISTENT_SERVICE_RE = _re.compile(
-            r"(?:^|[\s;&|\"'/\\])(?:"
+            # Match the launched executable or Python module, not a word
+            # inside an argument such as "rg uvicorn" or "echo nginx".
+            r"(?:^|[;&|])\s*(?:"
+            r"(?:\"[^\"]+\"|'[^']+'|[^\s;&|]+)(?:\s+-[a-z]+)*\s+-m\s+(?:http\.server|uvicorn|gunicorn)"
+            r"|[\"']?(?:[^\s;|&]*[/\\])?(?:"
             r"nginx|apache2|httpd|caddy|fcgiwrap|gunicorn|uvicorn|supervisord|redis-server|mongod|postgres|sshd"
             r"|nohup|setsid"
             r"|flask\s+run|service\s+\S+\s+start|systemctl\s+start"
-            r")\b|\s-m\s+http\.server\b",
+            r"))\b",
             _re.IGNORECASE,
         )
     return bool(_PERSISTENT_SERVICE_RE.search(cmd or ""))
+
+
+def _service_tail(log: BinaryIO, limit: int = 16384) -> str:
+    """Read independently of the service's write cursor, even while it logs."""
+    log.seek(max(0, log.seek(0, os.SEEK_END) - limit))
+    return log.read(limit).decode("utf-8", "replace")
 
 
 @dataclass
@@ -238,6 +249,12 @@ class BackgroundJob:
     exit_code: Optional[int] = None
     finished_at: Optional[float] = None
     notified: bool = False
+    service_log: Optional[BinaryIO] = None
+
+    def output(self) -> str:
+        if self.service_log is not None:
+            return _service_tail(self.service_log)
+        return "".join(self.output_chunks)
 
 
 class TerminalManager:
@@ -296,10 +313,16 @@ class TerminalManager:
     ) -> None:
         try:
             reader = existing_reader
-            if reader is None:
+            if reader is None and job.service_log is None:
                 reader, _ = _start_nonblocking_pipe_reader(job.proc, job.output_chunks)
             job.proc.wait()
-            reader.join(timeout=_POST_EXIT_MAX_DRAIN_S + 0.5)
+            if reader is not None:
+                reader.join(timeout=_POST_EXIT_MAX_DRAIN_S + 0.5)
+            with self._lock:
+                if job.service_log is not None:
+                    with job.service_log as log:
+                        job.service_log = None
+                        job.output_chunks.append(_service_tail(log))
             job.exit_code = int(job.proc.returncode or 0)
         except Exception as exc:
             job.output_chunks.append(f"\n[job watcher error: {exc}]")
@@ -388,21 +411,55 @@ class TerminalManager:
         popen_arg: Any = f"cmd.exe /d /c {argv[2]}" if (os.name == "nt" and len(argv) == 3 and argv[0].lower() == "cmd" and argv[1].lower() == "/c") else argv
         env = self._build_env()
 
+        if elastic_detach_s is None:
+            detach_after = _default_elastic_detach_s()
+            if detach_after > 0.0 and float(timeout) >= 180.0:
+                detach_after = max(detach_after, min(120.0, float(timeout) * 0.4))
+        else:
+            detach_after = max(0.0, float(elastic_detach_s))
+        can_elastic_detach = (
+            not background and detach_after > 0.0
+            and float(timeout) > detach_after
+            and not _is_sleep_only_command(cmd)
+        )
+        persist = (background and not notify) or (
+            (background or can_elastic_detach) and _is_persistent_service_command(cmd)
+        )
+        t0 = time.monotonic()
+        service_log = None
+        writer = None
+        try:
+            launch = subprocess.Popen
+            if persist:
+                # A pipe loses its reader on harness exit. A temporary file
+                # stays writable until the last inherited handle is closed.
+                writer = tempfile.NamedTemporaryFile(buffering=0, delete=os.name == "nt")
+                try:
+                    flags = os.O_RDONLY | getattr(os, "O_TEMPORARY", 0) | getattr(os, "O_BINARY", 0)
+                    service_log = os.fdopen(os.open(writer.name, flags), "rb", buffering=0)
+                finally:
+                    if os.name != "nt":
+                        os.unlink(writer.name)
+            elif os.name == "nt" and not background:
+                from darkwing.tools.windows_foreground import start_foreground
+                launch = start_foreground
+            proc = launch(
+                popen_arg, cwd=run_cwd, env=env, stdin=subprocess.DEVNULL,
+                stdout=writer if persist else subprocess.PIPE,
+                stderr=subprocess.STDOUT, bufsize=0,
+                start_new_session=persist and os.name != "nt",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError as exc:
+            if service_log is not None:
+                service_log.close()
+            return json.dumps({"error": f"Failed to execute command: {exc}", "exit_code": 127})
+        finally:
+            if writer is not None:
+                writer.close()
+
         if background:
-            persist = (not notify) or _is_persistent_service_command(cmd)
-            eff_notify = False if _is_persistent_service_command(cmd) else bool(notify)
-            popen_kw: dict[str, Any] = {
-                "cwd": run_cwd,
-                "env": env,
-                "stdin": subprocess.DEVNULL,
-                "stdout": subprocess.PIPE,
-                "stderr": subprocess.STDOUT,
-                "bufsize": 0,
-                "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            }
-            if os.name != "nt" and persist:
-                popen_kw["start_new_session"] = True
-            proc = subprocess.Popen(popen_arg, **popen_kw)
+            eff_notify = not persist
             jid = f"bg_{uuid.uuid4().hex[:8]}"
             job = BackgroundJob(
                 job_id=jid,
@@ -413,6 +470,7 @@ class TerminalManager:
                 session_id=owner,
                 notify=eff_notify,
                 persist_on_exit=persist,
+                service_log=service_log,
             )
             with self._lock:
                 self._jobs[jid] = job
@@ -436,27 +494,11 @@ class TerminalManager:
                 "note": note,
             })
 
-        t0 = time.monotonic()
-        try:
-            if os.name == "nt":
-                from darkwing.tools.windows_foreground import start_foreground
-            else:
-                start_foreground = subprocess.Popen
-            proc = start_foreground(
-                popen_arg,
-                cwd=run_cwd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                bufsize=0,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except OSError as exc:
-            return json.dumps({"error": f"Failed to execute command: {exc}", "exit_code": 127})
-
         out_buf: list[str] = []
-        reader, pipe_state = _start_nonblocking_pipe_reader(proc, out_buf)
+        reader = None
+        pipe_state = {"detached_pipe": False}
+        if service_log is None:
+            reader, pipe_state = _start_nonblocking_pipe_reader(proc, out_buf)
 
         def _kill_tree(pid: int) -> None:
             try:
@@ -475,17 +517,6 @@ class TerminalManager:
                     pass
 
         deadline = t0 + max(1, int(timeout))
-        if elastic_detach_s is None:
-            detach_after = _default_elastic_detach_s()
-            if detach_after > 0.0 and float(timeout) >= 180.0:
-                detach_after = max(detach_after, min(120.0, float(timeout) * 0.4))
-        else:
-            detach_after = max(0.0, float(elastic_detach_s))
-        can_elastic_detach = (
-            detach_after > 0.0
-            and float(timeout) > detach_after
-            and not _is_sleep_only_command(cmd)
-        )
         detach_at = (t0 + detach_after) if can_elastic_detach else None
         timed_out = False
         cancelled = False
@@ -513,7 +544,6 @@ class TerminalManager:
         if elastic_detached and proc.poll() is None:
             jid = f"bg_{uuid.uuid4().hex[:8]}"
             elapsed_now = round(time.monotonic() - t0, 2)
-            persist = _is_persistent_service_command(cmd)
             eff_notify = not persist
             job = BackgroundJob(
                 job_id=jid,
@@ -524,6 +554,7 @@ class TerminalManager:
                 session_id=owner,
                 notify=eff_notify,
                 persist_on_exit=persist,
+                service_log=service_log,
                 output_chunks=out_buf,
             )
             with self._lock:
@@ -534,7 +565,8 @@ class TerminalManager:
                 kwargs={"existing_reader": reader},
                 daemon=True,
             ).start()
-            tail_so_far = "".join(out_buf)[-2000:]
+            with self._lock:
+                tail_so_far = job.output()[-2000:]
             note_txt = (
                 f"Service still running after {elapsed_now:.1f}s — auto-detached as persistent service `{jid}` "
                 f"(pid={proc.pid}); it will stay running after Darkwing exits."
@@ -561,7 +593,11 @@ class TerminalManager:
             proc.wait(timeout=2)
         except Exception:
             pass
-        reader.join(timeout=_POST_EXIT_MAX_DRAIN_S + 0.5)
+        if reader is not None:
+            reader.join(timeout=_POST_EXIT_MAX_DRAIN_S + 0.5)
+        if service_log is not None:
+            with service_log:
+                out_buf.append(_service_tail(service_log, 4 * 1024 * 1024))
         detached_child_pipe = bool(pipe_state["detached_pipe"])
         raw_out = "".join(out_buf)
 
@@ -636,7 +672,7 @@ class TerminalManager:
                     if rem <= 0:
                         break
                     self._lock.wait(min(rem, 0.1))
-                raw = "".join(job.output_chunks)
+                raw = job.output()
                 elapsed_now = round((job.finished_at or time.time()) - job.started_at, 2)
                 if job.done:
                     # Consume pending notification so the agent does not receive a duplicate event next turn.
@@ -663,7 +699,7 @@ class TerminalManager:
                     ),
                 }, ensure_ascii=False)
             if act in ("output", "poll", "status"):
-                raw = "".join(job.output_chunks)
+                raw = job.output()
                 return json.dumps({
                     "job_id": job.job_id,
                     "done": job.done,

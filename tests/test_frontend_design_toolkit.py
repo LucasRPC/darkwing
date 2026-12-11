@@ -15,7 +15,17 @@ from darkwing.core.skills import discover_skills
 from darkwing.core.verifier import TurnEvidenceTracker
 from darkwing.tools.registry import ALL_TOOL_SCHEMAS, DEFAULT_DEFERRED, ToolRegistry
 from darkwing.tools.terminal_tool import TerminalManager
-from darkwing.tools.web_inspect import find_chromium_binary, web_inspect_tool
+from darkwing.tools.web_inspect import _resolve_target, find_chromium_binary, web_inspect_tool
+
+
+def test_local_file_url_matches_path_and_rejects_remote_hosts(tmp_path):
+    page = tmp_path / "my page #1.html"
+    page.write_text("hello")
+    expected = _resolve_target(str(page), cwd=str(tmp_path))
+    assert expected[2] is None
+    assert _resolve_target(page.as_uri() + "?v=2#top", cwd=str(tmp_path)) == expected
+    assert _resolve_target("file://server/share/index.html", cwd=str(tmp_path))[2]
+    assert _resolve_target("file:////server/share/index.html", cwd=str(tmp_path))[2]
 
 
 def test_bundled_design_skills_discovered() -> None:

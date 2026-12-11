@@ -605,6 +605,15 @@ def _resolve_target(target: str, *, cwd: str, root_dir: Optional[str] = None) ->
             return None, None, f"web_inspect only allows local files or localhost URLs (blocked host: {host!r})."
         return raw, None, None
 
+    if raw.lower().startswith("file:"):
+        try:
+            uri = urllib.parse.urlsplit(raw)
+            raw = urllib.request.url2pathname(uri.path)
+        except (ValueError, OSError) as exc:
+            return None, None, f"Invalid local file URL: {exc}"
+        if (uri.netloc.lower() not in ("", "localhost") or "\0" in raw
+                or raw.replace("\\", "/").startswith("//") or not Path(raw).is_absolute()):
+            return None, None, "Expected an absolute local file URL without a remote host."
     p = Path(raw)
     if not p.is_absolute():
         p = Path(cwd) / p

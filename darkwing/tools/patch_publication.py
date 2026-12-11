@@ -128,12 +128,17 @@ def publish_patch(path: Path, data: bytes, initial: os.stat_result) -> str:
             preserve_recovery = False
             return in_place
         if os.name == "nt":
+            # ReplaceFileW takes inherited permissions from the replacement's
+            # parent. A private mkdtemp directory would strip normal user access
+            # when Darkwing runs elevated. Rename only the flushed file beside
+            # the target. Windows rename fails if the sibling already exists.
+            staged = staged.rename(folder.with_name(folder.name + ".tmp"))
             try:
                 _publish_windows(path, staged, backup)
             except OSError as exc:
                 if backup.exists() or getattr(exc, "winerror", None) in (1176, 1177):
                     preserve_recovery = True
-                    raise OSError(f"Publication failed. Inspect recovery files in {folder}: {exc}") from exc
+                    raise OSError(f"Publication failed. Inspect {folder} and {staged}: {exc}") from exc
                 raise
         else:
             os.replace(staged, path)
