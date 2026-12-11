@@ -464,9 +464,10 @@ def _run_with_cancel_keys(
     except Exception:
         prev_sig = None
 
-    ui.start_turn_display()
+    listen = os.name == "nt" and sys.stdin.isatty() and sys.stdout.isatty()
+    ui.start_turn_display(typeahead=listen)
     watcher = None
-    if os.name == "nt" and sys.stdin.isatty() and sys.stdout.isatty():
+    if listen:
         watcher = threading.Thread(target=_key_watcher, daemon=True)
         watcher.start()
     try:

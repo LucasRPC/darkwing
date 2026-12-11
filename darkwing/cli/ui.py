@@ -18,6 +18,7 @@ from rich.live import Live
 from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.rule import Rule
+from rich.segment import Segment
 from rich.spinner import Spinner
 from rich.syntax import Syntax
 from rich.table import Table
@@ -292,6 +293,19 @@ def _fuel_bar(pct: float, width: int = 10) -> tuple[str, str]:
     return filled + empty, color
 
 
+class _LiveTail:
+    """Keep the composer on screen when Markdown or tool rows wrap past the viewport."""
+
+    def __init__(self, grid: Table):
+        self.grid = grid
+
+    def __rich_console__(self, console, options):
+        lines = list(Segment.split_lines(console.render(self.grid, options)))
+        for line in lines[-max(1, options.size.height - 1):]:
+            yield from line
+            yield Segment.line()
+
+
 class DarkwingUI:
     """Cohesive, high-signal 'Flight Deck' terminal cockpit for standalone Darkwing."""
 
@@ -339,6 +353,7 @@ class DarkwingUI:
 
         # Pending composer image attachments (Alt+V / Ctrl+V) & live type-ahead queue state
         self.pending_images: list[Path] = []
+        self._typeahead_enabled = False
         self._typeahead_draft: str = ""
         self._typeahead_queued: list[str] = []
         self._typeahead_images: int = 0
@@ -627,8 +642,9 @@ class DarkwingUI:
         add("/help", "dim")
         return parts
 
-    def start_turn_display(self) -> None:
+    def start_turn_display(self, *, typeahead: bool = False) -> None:
         with self._live_lock:
+            self._typeahead_enabled = typeahead
             self._turn_start = time.monotonic()
             self._first_tok_ts = 0.0
             self._stream_chars = 0
@@ -650,35 +666,56 @@ class DarkwingUI:
             self._render_activity_live("Routing & Thinking")
 
     def _build_typeahead_rows(self) -> list[Text]:
+        if not self._typeahead_enabled:
+            return []
+        width = max(1, self.console.width - 1)
         rows: list[Text] = []
-        if self._typeahead_queued:
-            q_cnt = len(self._typeahead_queued)
-            for idx, qtxt in enumerate(self._typeahead_queued[-2:], 1):
-                qrow = Text("  ↳ ", style="bold #22d3ee")
-                lbl = f"Queued ({q_cnt}): " if idx == 1 else "          "
-                qrow.append(lbl, style="bold #22d3ee")
-                qrow.append(self._clean_brief(qtxt, 86), style="#cbd5e1")
-                rows.append(qrow)
-        if self._typeahead_draft or self._typeahead_images:
-            drow = Text("  ❯ ", style="bold #38bdf8")
-            if self._typeahead_images:
-                drow.append(f"[{self._typeahead_images} img] ", style="bold #5eead4")
-            shown = self._typeahead_draft[-92:] if len(self._typeahead_draft) > 92 else self._typeahead_draft
-            drow.append(shown, style="bold #f1f5f9")
-            drow.append("▌", style="bold #38bdf8")
-            drow.append("   Enter queue · Esc clear", style="dim #64748b")
-            rows.append(drow)
-        else:
-            n_msg, n_until = self._typeahead_notice
-            if n_msg and time.monotonic() < n_until:
-                nrow = Text("  · ", style="#fbbf24")
-                nrow.append(n_msg, style="#fbbf24")
-                rows.append(nrow)
-            else:
-                hint = Text("  ↳ ", style="dim #334155")
-                hint.append("Type anytime to queue/steer · Alt+V img · Esc cancel", style="dim #475569")
-                rows.append(hint)
+        queued = self._typeahead_queued
+        for idx, text in enumerate(queued[-2:]):
+            label = f"  Queued ({len(queued)})  " if idx == 0 else "    "
+            row = Text(label, style="bold #5eead4")
+            row.append(self._clean_brief(text, 86), style="#e2e8f0")
+            row.truncate(width, overflow="ellipsis")
+            rows.append(row)
+
+        active = bool(self._typeahead_draft or self._typeahead_images)
+        notice, until = self._typeahead_notice
+        if not active and notice and time.monotonic() < until:
+            row = Text("  " + notice, style="#fbbf24")
+            row.truncate(width, overflow="ellipsis")
+            rows.append(row)
+
+        field = Text("  ›  ", style="bold #f8fafc on #1e3347", no_wrap=True)
+        field.stylize("#5eead4")
+        if self._typeahead_images:
+            field.append(f"[{self._typeahead_images} img] ", style="#5eead4")
+        if self._typeahead_draft:
+            # Show the insertion point and the newest text, even after a multiline paste.
+            room = max(1, width - field.cell_len - 2)
+            draft = self._typeahead_draft[-width:].replace("\n", "↵").replace("\r", "").replace("\t", " ")
+            if cell_len(draft) > room:
+                draft = "…" + set_cell_size(draft[::-1], room - 1).rstrip()[::-1]
+            field.append(draft)
+        field.append("▌", style="#5eead4")
+        if not active:
+            field.append("Type a follow-up here" if width >= 28 else "Type here", style="#e2e8f0")
+        field.truncate(width, pad=True)
+        rows.append(field)
+
+        keys = Text("  Enter send" if width >= 24 else " Enter send", style="#cbd5e1")
+        keys.append("  Esc clear" if active else "  Esc cancel")
+        if width >= 40:
+            keys.append("  Alt+V image")
+        keys.truncate(width)
+        rows.append(keys)
         return rows
+
+    def _with_composer(self, grid: Table):
+        if not self._typeahead_enabled:
+            return grid
+        for row in self._build_typeahead_rows():
+            grid.add_row(row)
+        return _LiveTail(grid)
 
     def update_typeahead(
         self,
@@ -728,7 +765,8 @@ class DarkwingUI:
         if tps >= 5.0:
             hdr.append(f"   ~{tps:.0f} tok/s", style="#94a3b8")
         if self._tool_steps:
-            hdr.append(f"   {len(self._tool_steps)} tools", style="#94a3b8")
+            count = len(self._tool_steps)
+            hdr.append(f"   {count} tool{'s' if count != 1 else ''}", style="#94a3b8")
         return hdr
 
     def _render_activity_live(self, status_label: str = "Working...") -> None:
@@ -761,13 +799,12 @@ class DarkwingUI:
                     if st.get("brief"):
                         row.append(f"  {st['brief']}", style="#cbd5e1")
                     if st.get("meta"):
-                        row.append(f"  ({st['meta']})", style="dim #64748b")
+                        row.append(f"  ({st['meta']})", style="#fbbf24" if st_flag == "err" else "#b6c5d8")
                     elif st.get("elapsed_s"):
-                        row.append(f"  ({st['elapsed_s']:.2f}s)", style="dim #64748b")
+                        row.append(f"  ({st['elapsed_s']:.2f}s)", style="#b6c5d8")
                     body.add_row(row)
 
-            for ta_row in self._build_typeahead_rows():
-                body.add_row(ta_row)
+            body = self._with_composer(body)
 
             if self._stream_buf:
                 self.flush_assistant_block()
@@ -841,8 +878,7 @@ class DarkwingUI:
             if self._preview_clipped:
                 grid.add_row(Text("  Earlier lines hidden during streaming", style="#94a3b8"))
             grid.add_row(Markdown(view_text, code_theme="monokai"))
-            for ta_row in self._build_typeahead_rows():
-                grid.add_row(ta_row)
+            grid = self._with_composer(grid)
             if self._live is None or self._live_kind != "stream":
                 self.stop_live()
                 self._live = Live(
