@@ -56,8 +56,10 @@ def failure_detail(data: dict[str, Any]) -> str:
 
 
 def check_key(command: str) -> str:
-    """Normalize pytest presentation flags without losing test selection."""
+    """Ignore a no-op directory change and pytest verbosity, retaining test selection."""
     check = command.strip()
+    if check.startswith("cd "):
+        check = re.sub(r"^cd +\. *&& *", "", check, count=1)
     if check.startswith("python"):
         check = re.sub(r"^python(?:3)?\s+-m\s+pytest\b", "pytest", check)
     if check.startswith("pytest "):

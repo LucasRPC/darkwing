@@ -134,6 +134,18 @@ def test_trial_scope_is_bounded(tmp_path, monkeypatch):
     assert repair_trial(str(tmp_path), CHECK, None, {}) is None
 
 
+def test_only_noop_directory_change_can_clear_a_failure(tmp_path):
+    history = SessionEvidence()
+    tracker = TurnEvidenceTracker(str(tmp_path), "Run pytest")
+    for cmd, rc, unresolved in [("pytest -q", 1, True), ("cd other && pytest", 0, True),
+                                ("cd . && python -m pytest -v", 0, False)]:
+        args, run = {"command": cmd}, {"exit_code": rc}
+        history.observe("terminal", args, run)
+        tracker.record_tool_result("terminal", args, json.dumps(run))
+        assert bool(history.unresolved()) == unresolved
+        assert tracker.verified_after_last_edit != unresolved
+
+
 def test_open_checks_survive_noise_and_close_only_on_matching_pass():
     evidence = SessionEvidence()
     evidence.observe("terminal", {"command": "python -m pytest -q a.py"},
