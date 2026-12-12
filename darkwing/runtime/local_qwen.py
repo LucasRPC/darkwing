@@ -582,13 +582,17 @@ class StrataControl(_BaseLocalControl):
 
 QWEN4_PORT = int(os.environ.get("DARKWING_QWEN4_PORT", "8084") or 8084)
 _QWEN4_V0229_DIR = LAB_ROOT / "Strata-v0.2.29"
+_QWEN4_XS_CFG = _QWEN4_V0229_DIR / "strata-v0229-iq4xs-dflash2.json"
 _QWEN4_V0229_DF2_CFG = _QWEN4_V0229_DIR / "strata-v0229-q4kxl-dflash2.json"
 _QWEN4_V0229_MTP_CFG = _QWEN4_V0229_DIR / "strata-v0229-q4kxl-mtp1207.json"
 _QWEN4_V0228_DIR = LAB_ROOT / "Strata-v0.2.28"
 _QWEN4_V0228_Q4KXL_CFG = _QWEN4_V0228_DIR / "strata-qwen4-35b-a3b-abliterated-q4kxl.json"
 _QWEN4_V0226_DIR = LAB_ROOT / "Strata-v0.2.26"
 _QWEN4_LEGACY_DIR = LAB_ROOT / "Strata-qwen4"
-if _QWEN4_V0229_DF2_CFG.is_file():
+if _QWEN4_XS_CFG.is_file():
+    QWEN4_DIR = _QWEN4_V0229_DIR
+    QWEN4_CONFIG = _QWEN4_XS_CFG
+elif _QWEN4_V0229_DF2_CFG.is_file():
     QWEN4_DIR = _QWEN4_V0229_DIR
     QWEN4_CONFIG = _QWEN4_V0229_DF2_CFG
 elif _QWEN4_V0229_MTP_CFG.is_file():
@@ -604,6 +608,8 @@ else:
     QWEN4_DIR = _QWEN4_LEGACY_DIR
     QWEN4_CONFIG = _QWEN4_LEGACY_DIR / "strata-qwen4-35b-a3b.json"
 
+if _config_override := os.environ.get("DARKWING_QWEN4_CONFIG", "").strip():
+    QWEN4_CONFIG = Path(_config_override)
 _QWEN4_CFG_MODEL = str(_read_json(QWEN4_CONFIG).get("model_name") or "").strip() if QWEN4_CONFIG.is_file() else ""
 QWEN4_MODEL = (
     os.environ.get("DARKWING_QWEN4_MODEL", "").strip()
@@ -620,15 +626,18 @@ _QWEN4_SERVER_CANDIDATES = (
 )
 QWEN4_SERVER = next((p for p in _QWEN4_SERVER_CANDIDATES if p.is_file()), _QWEN4_SERVER_CANDIDATES[0])
 
-# Only the managed Strata DFlash2 profile has been tested with a pinned system prefix.
+# Keep custom servers and non-DFlash2 fallbacks on their own defaults.
 QWEN4_PREFIX_TARGET = (
     (QWEN4_MODEL, QWEN4_PORT)
-    if QWEN4_CONFIG == _QWEN4_V0229_DF2_CFG
+    if QWEN4_CONFIG in (_QWEN4_XS_CFG, _QWEN4_V0229_DF2_CFG)
     and QWEN4_MODEL == _QWEN4_CFG_MODEL
     and not os.environ.get("DARKWING_QWEN4_SERVER")
     and not os.environ.get("DARKWING_QWEN4_CONFIG")
     else None
 )
+
+
+_TUNED_XS = QWEN4_CONFIG == _QWEN4_XS_CFG and QWEN4_PREFIX_TARGET is not None
 
 
 def _qwen4_state_root() -> Path:
@@ -660,7 +669,7 @@ def build_qwen4_command(port: int = QWEN4_PORT) -> list[str]:
 
 
 class Qwen4Control(_BaseLocalControl):
-    """Own and cleanly manage the local Qwen4-35B-A3B (Official Strata v0.2.26, 256K int8 KV + MTP + CPU Vision) server."""
+    """Manage the local Qwen4 server with Strata, INT8 KV and CPU vision."""
 
     backend_name = "qwen4"
     display_name = "Local Qwen4-35B-A3B"
@@ -700,6 +709,9 @@ class Qwen4Control(_BaseLocalControl):
             "CUDA_VISIBLE_DEVICES": "0",
             "STRATA_ARENA_RAM_WAIT_S": os.environ.get("STRATA_ARENA_RAM_WAIT_S", "0"),
         }
+        if _TUNED_XS:
+            # Preallocate enough KV for mixed short/long turns without evicting XS experts.
+            extra["STRATA_KV_GROW_INIT"] = os.environ.get("STRATA_KV_GROW_INIT") or "40960"
         if path_dirs:
             extra["PATH"] = os.pathsep.join((*path_dirs, os.environ.get("PATH", "")))
         return extra
@@ -709,7 +721,7 @@ class Qwen4Control(_BaseLocalControl):
         out["model"] = str(cfg_data.get("model_name") or QWEN4_MODEL)
         out["n_ctx"] = int(_extract_strata_arg(cfg_data, "--max-context", "262144") or 262144)
         out["kv_cache"] = _extract_strata_arg(cfg_data, "--kv", "int8")
-        out["max_output_tokens"] = 32768
+        out["max_output_tokens"] = ENGINE_SPECS["qwen4"]["max_output_tokens"]
         out["vision_enabled"] = bool(isinstance(cfg_data.get("vision"), dict) and cfg_data["vision"].get("mmproj"))
         return out
 
@@ -819,12 +831,13 @@ class Qwen35Control(_BaseLocalControl):
 ENGINE_SPECS: dict[str, dict[str, object]] = {
     "qwen4": {
         "key": "qwen4",
-        "label": "Qwen4 35B-A3B",
+        "label": "Qwen4 35B-A3B · IQ4_XS" if _TUNED_XS else "Qwen4 35B-A3B",
         "short": "Qwen4 35B",
         "model": QWEN4_MODEL,
         "port": QWEN4_PORT,
         "context_length": 262144,
-        "max_output_tokens": 32768,
+        "max_output_tokens": 16384 if _TUNED_XS else 32768,
+        "thinking_effort": "xhigh" if _TUNED_XS else None,
         "kv": "int8",
         "speed": "~260–308 tok/s",
         "note": "256K int8 KV · Strata v0.2.29 DFlash2 · Vision · Flagship coder",
@@ -1030,14 +1043,23 @@ class LocalEngineHub:
             model = str(st.get("model") or spec["model"])
             n_ctx = int(st.get("n_ctx") or spec["context_length"])
             max_out = int(st.get("max_output_tokens") or spec["max_output_tokens"])
+            effort = spec.get("thinking_effort") if model == spec["model"] else None
             if agent is not None:
+                # Avoid carrying the managed XS default into unrelated local engines.
+                previous = getattr(agent, "settings", None)
+                if (_TUNED_XS and resolved != "qwen4" and getattr(previous, "model", None) == QWEN4_MODEL
+                        and getattr(previous, "thinking_effort", None) == "xhigh"):
+                    effort = "auto"
                 agent.switch_backend(
                     base_url=base_url,
                     model=model,
                     context_length=n_ctx,
                     max_output_tokens=max_out,
+                    **({"thinking_effort": effort} if effort else {}),
                 )
             out = dict(st)
+            if effort:
+                out["thinking_effort"] = effort
             out["engine_key"] = resolved
             out["label"] = spec["label"]
             out["base_url"] = base_url

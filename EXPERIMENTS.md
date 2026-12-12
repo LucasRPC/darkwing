@@ -1,4 +1,39 @@
-# Darkwing-Clean optimization goal
+# Darkwing experiments
+
+## Current work
+
+The goal is to finish real work with fewer wrong answers, wasted calls and unverified edits. Keep one hypothesis in progress. Move it to the decision log before starting another. Keep this page out of runtime prompts.
+
+| State | Question | Evidence needed for a decision |
+| --- | --- | --- |
+| Next | Can an agent recover from a stale browser result after a patch or cancellation? | Replay the last verified state, invalidate it with an edit, then test cancellation and resume. Require a fresh check before claiming success. |
+| Explore | Can the same evidence that verifies a result tell us which capabilities a turn needs? | Replay saved turns offline. Count unnecessary calls avoided and required calls lost. Test ambiguous requests and task changes before a live trial. |
+
+## How to run a cycle
+
+1. Write one question, the user-visible failure, the existing owner and the metric that would change the decision. Record a failure case that must keep working.
+2. Freeze the cases and grader. Record the source revision, local differences, model, engine, hardware, sampling, context, reply limit, tool policy and cache state. Separate direct model measurements from harness runs.
+3. Run the baseline before editing. Change one variable, rerun the same cases and reverse run order when possible. Include failures, retries, timeouts and cancellations. Stop on missing measurements and label partial runs.
+4. Compare correctness by case first. Divide total time, calls and tokens, including failed attempts, by successes. Report successful turns separately. Measure native decode speed separately from elapsed task time. Check inactive overhead with `python benchmarks/receipt_replay.py .` when relevant.
+5. Keep, revert or defer. Record the decision, its limits and the next falsifying test below. Save a compact, reproducible result under `docs/benchmarks/`. Keep private transcripts and raw logs in ignored `results/`. Check affected entry points and run `python -m pytest -q tests` and `ruff check darkwing tests`.
+
+## Decision log
+
+| Date | Decision | Basis and revisit condition |
+| --- | --- | --- |
+| 2026-12-12 | Extend inline extraction and keep document pinning opt-in. | [Selective routing and prefix tests](docs/benchmarks/qwen4-selective-20261212.md). Extraction improved from 16/32 to 32/32. Repeated questions took 54% less time, but the installed control showed an 8.6% follow-up penalty. Require consistent results under 5% before enabling automatically. |
+| 2026-12-12 | Keep system prefix pinning on for Qwen4 XS. | [Two run orders and a history experiment](docs/benchmarks/qwen4-prefix-20261212.md). Both settings passed 30/30 Gym tasks. Removing the hint cost 27% on long prompts. Pinning shared history saved 56% on alternate questions but cost 16% on appended turns. Test it only where repeated use of one prior state is known in advance. |
+| 2026-12-12 | Extend the opt-in to automatic tool selection. | [Automatic tool selection](docs/benchmarks/qwen4-capabilities-20261212.md). Repeats preserved 20/20 workspace results and improved numerical tasks from 10/13 to 13/13 and mixed tasks from 37/44 to 41/44. Monitor ambiguous requests and prefix reuse. |
+| 2026-12-12 | Keep current inference settings and tool routing defaults. | [Tool choice and cache controls](docs/benchmarks/qwen4-tool-choice-20261212.md). Manually selecting short guidance and no tools passed 8/8 twice versus 5/8 twice on fresh questions. The router has yet to classify those questions. |
+| 2026-12-12 | Keep single-file questions opt-in. | [File reads and verified edits](docs/benchmarks/qwen4-file-input-20261212.md). Two focused runs reached 16/16 from 14/16 with no unexpected actions. Both mixed runs lost the same timing puzzle. Fresh prompt tokens rose despite smaller requests. |
+| 2026-12-12 | Keep DFlash2, lookup and prefix pinning. Normalize corroborated integer answers. | [Cache and formatting investigation](docs/benchmarks/qwen4-cache-20261212.md). The same repeated request can change without a competing task. Disabling drafting slowed decoding. Keep tool visibility opt-in while separate runs still vary. |
+| 2026-12-12 | Leave inline answers opt-in. | [Mixed tool-visibility trial](docs/benchmarks/inline-answers-20261212.md). 35/44 strict passes, up from 31/44, with all required reads and verified edits preserved. Both enabled runs lost the same formatting case. |
+| 2026-12-12 | Keep the current reasoning default. Investigate tool visibility first. | [Paired English panel and recovery checks](docs/benchmarks/qwen4-reasoning-20261212.md). Adaptive and high each lost a previously passing case. Hiding schemas preserved all baseline passes on self-contained tasks but still led to four tool attempts. Revisit after a mixed panel with real tool requirements. |
+| 2026-12-12 | Keep the local IQ4_XS preset available through `/load qwen4`. | With matched accelerated Strata settings both XS and XL matched 23/24 answers and 7/24 strict outputs. XS decoded at 316.6 tokens/s and XL at 290.5. Compare again if the engine, weights or context mix changes. |
+
+## Earlier development campaigns
+
+The following notes describe past experiments. Machine availability and pending work refer to the dates of those runs.
 
 Build a local-first harness that lets an agent finish and verify unfamiliar work with fewer failed actions, model requests and tokens. Keep direct tools and Code Mode interoperable. Use Qwen 27B and Luna low to distinguish harness behavior from model-specific behavior.
 

@@ -17,6 +17,56 @@ from darkwing.runtime.stream_resilience import (
 )
 
 
+def test_document_boundary_expires_after_first_followup(tmp_path, monkeypatch):
+    from darkwing.core import agent as core
+
+    model = "qwen4-local"
+    monkeypatch.setattr(core, "QWEN4_PREFIX_TARGET", (model, 8084))
+    monkeypatch.setattr(core, "is_loopback_listening", lambda *a, **kw: True)
+    monkeypatch.setattr(core, "wait_for_slot_idle", lambda *a, **kw: True)
+    monkeypatch.setenv("DARKWING_STRATA_PREFIX", "1")
+    agent = DarkwingAgent(home=tmp_path / "home", cwd=str(tmp_path), base_url="http://127.0.0.1:8084/v1",
+                          model=model, enable_memory=False, enable_sessions=False, force_local_only=True)
+    sent = []
+
+    def capture(**kwargs):
+        sent.append(kwargs)
+        msg = SimpleNamespace(content="ok")
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg, finish_reason="stop")], usage=None)
+
+    monkeypatch.setattr(agent._client.chat.completions, "create", capture)
+    doc = {"role": "user", "content": "Long reference document\n" * 1000}
+    question = {"role": "user", "content": "Which item?"}
+    ack = {"role": "assistant", "content": "Ready."}
+
+    def send(*history):
+        messages = [{"role": "system", "content": "System"}, *history, question]
+        agent._call_model(full_messages=messages, tools=[], iteration=1, user_text=question["content"])
+        assert sent[-1]["messages"] == messages
+        return sent[-1]["extra_body"].get("strata_prefix")
+
+    try:
+        assert send(doc, ack) == {"messages": 1}
+        monkeypatch.delenv("DARKWING_STRATA_PREFIX")
+        assert send(doc, ack) == {"messages": 1}
+        monkeypatch.setenv("DARKWING_STRATA_PREFIX", "document")
+        assert send(question, ack) == {"messages": 1}
+        assert send(doc, ack) == {"messages": 2}
+        assert send(doc, ack, question, ack) == {"messages": 1}
+        assert send(doc, ack, doc, ack) == {"messages": 4}
+        assert send(doc, dict(ack, content="[Cancelled by user]")) == {"messages": 1}
+        assert send(doc, dict(ack, tool_calls=[{"id": "x"}])) == {"messages": 1}
+        assert send(dict(doc, content=[{"type": "text", "text": doc["content"]}]), ack) == {"messages": 1}
+        assert send(question, ack, doc, ack) == {"messages": 4}
+        monkeypatch.setenv("DARKWING_STRATA_PREFIX", "0")
+        assert send(doc, ack) is None
+        agent.settings.extra_body = {"strata_prefix": {"tokens": 123}}
+        monkeypatch.setenv("DARKWING_STRATA_PREFIX", "document")
+        assert send(doc, ack) == {"tokens": 123}
+    finally:
+        agent.close()
+
+
 def test_strata_prefix_is_local_and_preserves_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from darkwing.core import agent as core
 

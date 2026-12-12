@@ -31,9 +31,13 @@ _SUMMARY_PROMPT = (
 _INTERNAL_USER_PREFIXES = (
     "[Compacted session context]",
     "[System recovery:",
+    "[system_nudge:",
+    "[Background Job Progress Heartbeat",
+    "[Host Provenance Contract Audit",
     "[Fresh-Context Bug Audit",
     "[Pre-finish check:",
     "[Background process finished]",
+    "[Background job completed]",
 )
 
 
@@ -58,11 +62,12 @@ def _message_text(msg: dict[str, Any]) -> str:
 
 
 _STANDING_CONSTRAINT_RE = re.compile(
-    r"\b(?:"
+    r"\b(?=[a-z]{2})(?:"
     r"must|never|always|do not|don't|cannot|can't|forbid|prohibit|require[ds]?|requirement|"
+    r"(?:return|output|give|answer with|respond with) (?:just|only)|json only|"
     r"constraint|rule|standing|invariant|preserve|backward[- ]?compat|public api|"
     r"units?|millimeters?|centimeters?|meters?|inches?|metric|imperial|celsius|fahrenheit|"
-    r"correction|actually|override|instead of|switch(?:ing)? .* to|use .* instead|format"
+    r"correction|actually|override|instead of|switch(?:ing)? [^.?!]{1,120} to|use [^.?!]{1,120} instead|format"
     r")\b",
     re.IGNORECASE,
 )
@@ -110,14 +115,21 @@ def _extract_user_instructions(messages: list[dict[str, Any]], max_chars: int = 
                         break
                     if s.startswith("- "):
                         item = s[2:].strip()
-                        if item and item not in raw_items:
+                        if item and not item.startswith(_INTERNAL_USER_PREFIXES) and item not in raw_items:
                             raw_items.append(item)
             continue
         if text.startswith(_INTERNAL_USER_PREFIXES):
             continue
         compact_txt = " ".join(text.split())
         if len(compact_txt) > 900:
-            compact_txt = compact_txt[:500] + " ... " + compact_txt[-350:]
+            # Reserve space inside the existing limit for instructions buried in long inputs.
+            match = _STANDING_CONSTRAINT_RE.search(compact_txt, 400, len(compact_txt) - 300)
+            if match:
+                # Include the surrounding clause even when a long sentence has no punctuation.
+                start = min(len(compact_txt) - 490, max(400, match.start() - 45))
+                compact_txt = compact_txt[:400] + " ... " + compact_txt[start:start + 190] + " ... " + compact_txt[-300:]
+            else:
+                compact_txt = compact_txt[:500] + " ... " + compact_txt[-350:]
         if compact_txt and (not raw_items or raw_items[-1] != compact_txt):
             raw_items.append(compact_txt)
 

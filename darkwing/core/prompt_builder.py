@@ -137,6 +137,7 @@ def build_system_prompt(
     project_context_block: str = "",
     deferred_tools_summary: str = "",
     extra_instructions: str = "",
+    include_tools: bool = True,
 ) -> str:
     """Build a lean, byte-frozen system prompt optimized for local Qwen KV-cache reuse and low turn counts."""
     os_name = f"{platform.system()} {platform.release()}"
@@ -153,7 +154,10 @@ def build_system_prompt(
         ),
     ]
 
-    if deferred_tools_summary:
+    if not include_tools:
+        # Only omit harness-owned guidance. Project, memory and user instructions stay intact.
+        parts[-1] = _PLAN_LEAD
+    elif deferred_tools_summary:
         parts.append(
             f"## Additional Deferred Tools\n"
             f"Available via `tool_search` / `tool_call` (or direct invocation): {deferred_tools_summary}."
@@ -167,7 +171,7 @@ def build_system_prompt(
         if mem_block:
             parts.append(mem_block)
 
-    if skills:
+    if include_tools and skills:
         sk_block = format_skills_index(skills)
         if sk_block:
             parts.append(sk_block)

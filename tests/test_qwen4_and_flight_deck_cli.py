@@ -115,7 +115,55 @@ def test_build_qwen4_command_and_engine_aliases() -> None:
     assert resolve_engine_key("flash") == "strata"
     assert resolve_engine_key("unknown-xyz") is None
     assert ENGINE_SPECS["qwen4"]["context_length"] == 262144
-    assert ENGINE_SPECS["qwen4"]["max_output_tokens"] == 32768
+    spec = ENGINE_SPECS["qwen4"]
+    if spec["thinking_effort"] == "xhigh":
+        assert spec["max_output_tokens"] == 16384
+        assert Qwen4Control()._extra_env()["STRATA_KV_GROW_INIT"]
+    else:
+        assert spec["max_output_tokens"] == 32768
+
+
+def test_load_qwen4_restores_xs_defaults_after_auto(tmp_path: Path, monkeypatch) -> None:
+    from darkwing.runtime import local_qwen
+
+    model = "qwen4-35b-a3b-abliterated-ud-iq4_xs"
+    monkeypatch.setattr(local_qwen, "_TUNED_XS", True)
+    monkeypatch.setattr(local_qwen, "QWEN4_MODEL", model)
+    monkeypatch.setitem(ENGINE_SPECS, "qwen4", dict(
+        ENGINE_SPECS["qwen4"], model=model, max_output_tokens=16384, thinking_effort="xhigh",
+    ))
+    monkeypatch.delenv("STRATA_KV_GROW_INIT", raising=False)
+    ctrl = Qwen4Control(state_root=tmp_path / "service")
+    assert ctrl._extra_env()["STRATA_KV_GROW_INIT"] == "40960"
+    monkeypatch.setenv("STRATA_KV_GROW_INIT", "8192")
+    assert ctrl._extra_env()["STRATA_KV_GROW_INIT"] == "8192"
+
+    ui = DarkwingUI(history_path=tmp_path / "history", cwd_getter=lambda: str(tmp_path))
+    ui.console = Console(file=io.StringIO(), force_terminal=False)
+    agent = DarkwingAgent(home=tmp_path / "home", cwd=str(tmp_path), enable_memory=False, enable_sessions=False)
+    commands = iter(["/load qwen4", "/think auto", "/load qwen4", "/load qwen", "/exit"])
+    seen = []
+
+    def prompt(toolbar):
+        s = agent.settings
+        seen.append((s.model, s.thinking_effort, s.enable_thinking, s.max_output_tokens))
+        return next(commands)
+
+    monkeypatch.setattr(ui, "prompt_user", prompt)
+    try:
+        assert cli_main._run_repl(
+            agent, ui, qwen4=_FakeCtrl("qwen4", model=model),
+            qwen=_FakeCtrl("qwen", model="huihui", port=8082, max_out=12288),
+            strata=_FakeCtrl("strata", port=8080), pause_watch=threading.Event(),
+        ) == 0
+    finally:
+        agent.close()
+    assert seen[1:] == [
+        (model, "xhigh", True, 16384),
+        (model, "auto", False, 16384),
+        (model, "xhigh", True, 16384),
+        ("huihui", "auto", False, 12288),
+    ]
 
 
 def test_local_engine_hub_enforces_3way_vram_mutual_exclusion(tmp_path: Path) -> None:

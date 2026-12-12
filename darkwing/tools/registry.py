@@ -47,6 +47,18 @@ def _tool_def(name: str, description: str, properties: dict[str, Any], required:
     }
 
 
+SINGLE_FILE_READ = _tool_def(
+    "read_file", "Read one file.", {"path": {"type": "string"}}, required=["path"],
+)
+
+
+def check_schema(command: str) -> dict[str, Any]:
+    return _tool_def(
+        "terminal", "Run the requested check and return its exit code.",
+        {"command": {"type": "string", "enum": [command]}}, required=["command"],
+    )
+
+
 ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "read_file": _tool_def(
         "read_file",

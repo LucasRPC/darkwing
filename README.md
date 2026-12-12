@@ -24,6 +24,14 @@ darkwing --web     # Launch Local Browser Web UI (http://127.0.0.1:8765)
 
 ---
 
+## Adaptive tools for local Qwen4
+
+Set `DARKWING_INLINE_ANSWERS=1` before launching Darkwing to try [automatic tool selection](docs/benchmarks/qwen4-capabilities-20261212.md). Use `/load qwen4` and start a new conversation. Recognized self-contained questions get a shorter prompt and no tools. Supported file questions, symbol lookups and explicit exit-code checks get only the relevant tools. Ambiguous requests and edits retain ordinary access. Set the variable to `0` to opt out.
+
+The selector also recognizes literal word requests and a single matching field supplied in the prompt. For multiline input through a Windows batch launcher, pipe the prompt to `darkwing -q -`.
+
+The supported local Qwen4 Strata preset pins the system message by default. For repeated questions from the same document snapshot, set `DARKWING_STRATA_PREFIX=document` before launch to try [document reuse](docs/benchmarks/qwen4-selective-20261212.md). It can slow ordinary follow-ups. Unset the variable to restore the default or set it to `0` to disable explicit pinning.
+
 ## Benchmarks
 
 Every score below comes from reproducible Harbor/local runs with zero task-specific hardcoding. Conditions and hardware are stated transparently so comparisons stay honest.
@@ -114,6 +122,8 @@ The CLI restores the saved workspace and transcript, keeps your current model an
 [How Darkwing remembers checks and retrieves earlier observations](docs/SESSION_MEMORY.md)
 
 ## Development, Benchmarks & License
+
+See the [current backlog, measurement protocol and decisions](EXPERIMENTS.md) before starting an experiment.
 
 ```bash
 pip install -e ".[dev]"

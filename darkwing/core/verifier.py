@@ -20,6 +20,7 @@ import time
 from typing import Any, Optional
 
 from darkwing.config import env_flag
+from darkwing.core.answer import ReplyConstraint
 from darkwing.core.reliability import format_reliability_checks_block, select_reliability_checks
 from darkwing.runtime.adaptive_thinking import build_auxiliary_thinking_kwargs, is_llamacpp_model, is_qwen4_model
 from darkwing.tools.file_safety import resolve_safe_path, walk_workspace_files
@@ -570,7 +571,24 @@ class TurnEvidenceTracker:
     _browser_repeats: dict[tuple, int] = field(default_factory=dict)
     gate_fired: bool = False
 
+    reply_constraint: ReplyConstraint | None = field(default=None, init=False)
+    reply_status: str = field(default="", init=False)
+
     def __post_init__(self) -> None:
+        self.reply_constraint = ReplyConstraint.parse(self.user_prompt)
+        self._refresh_deliverables()
+
+    def steer(self, text: str) -> None:
+        self.user_prompt += "\n" + text
+        updated = ReplyConstraint.parse(text)
+        if updated or re.search(r"\b(?:ignore (?:the )?(?:earlier|previous) (?:format|instruction)|explain|use prose|(?:markdown|prose|plain text) instead)\b", text, re.I):
+            self.reply_constraint = updated
+        elif self.reply_constraint and self.reply_constraint.expected is not None:
+            kind = self.reply_constraint.kind
+            self.reply_constraint = None if kind == "calculation" else ReplyConstraint(kind)
+        self._refresh_deliverables()
+
+    def _refresh_deliverables(self) -> None:
         files, cmds = extract_prompt_deliverables(self.user_prompt)
         self.prompt_file_deliverables = files
         self.prompt_cmd_deliverables = cmds
@@ -622,6 +640,16 @@ class TurnEvidenceTracker:
                 f"The last check still reported {detail[:180]}."
             )
 
+    def ready_for_verification(self) -> bool:
+        """Only a pending runtime check can narrow the next pre-finish request."""
+        return bool(
+            (self._pending_pages or self.edited_code_files and not self.verified_after_last_edit)
+            and not (self.unresolved_diagnostics or self._failed_checks or self._browser_failures
+                     or self.modified_test_files or self.prompt_boundary_principals
+                     or self.prompt_boundary_ports or self.prompt_boundary_protocols
+                     or missing_prompt_deliverables(self))
+        )
+
     def verification_gap(self) -> str:
         if self._pending_pages:
             return "No browser check covers the latest edit to " + ", ".join(sorted(self._pending_pages)[:3]) + "."
@@ -639,13 +667,15 @@ class TurnEvidenceTracker:
             return "The previous turn was cancelled. Its result has not been verified."
         return ""
 
-    def checked_reply(self, reply: str) -> str:
+    def checked_reply(self, reply: str, *, complete: bool = True) -> str:
         """Keep useful handoff details, but never endorse a missing or failed check."""
         gap = self.verification_gap()
         if not gap and self.browser_observations and self.browser_observations[-1]["issue_count"]:
             if re.search(r"\b(?:no (?:clipping|overflow|issues)|perfect|fully (?:visible|responsive)|all (?:fixed|clear))\b", reply, re.I):
                 gap = "The latest browser inspection still reported issues."
         if not gap:
+            if self.reply_constraint and complete:
+                reply, self.reply_status = self.reply_constraint.check(reply)
             return reply
         claim = re.compile(
             r"\b(?:verified|successfully|(?:tests?|checks?) (?:all )?pass(?:ed)?|(?:all|everything) (?:works|fixed|passed)|"

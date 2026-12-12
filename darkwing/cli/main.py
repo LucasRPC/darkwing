@@ -558,6 +558,7 @@ def _run_repl(
     pause_watch: threading.Event,
     auto_sharpen: bool = False,
     auto_attach_live: bool = False,
+    reasoning_override: Optional[str] = None,
 ) -> int:
     from darkwing.cli.setup_wizard import quick_connect, run_setup_wizard
     from darkwing.cli.ui import git_dirty_snapshot
@@ -595,6 +596,7 @@ def _run_repl(
             model=str(spec["model"]),
             context_length=int(spec["context_length"]),
             max_output_tokens=int(spec["max_output_tokens"]),
+            thinking_effort=spec.get("thinking_effort") if reasoning_override is None else None,
         )
 
     def _draw_banner(sts: Optional[dict[str, dict]] = None) -> None:
@@ -1754,6 +1756,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         m_cfg = dict(cfg.get("model") or {})
         engine_ctx = int(launch.get("n_ctx") or spec["context_length"])
         m_cfg["context_length"] = min(engine_ctx, args.context_window or engine_ctx)
+        if args.reasoning_effort is None and launch.get("thinking_effort") and args.model == launch["model"]:
+            m_cfg["thinking_effort"] = launch["thinking_effort"]
+            m_cfg["enable_thinking"] = True
         if args.max_output_tokens is None:
             m_cfg["max_output_tokens"] = int(launch.get("max_output_tokens") or spec["max_output_tokens"])
         cfg["model"] = m_cfg
@@ -1877,6 +1882,7 @@ def _run_cli_session(
             strata=strata,
             pause_watch=pause_watch,
             auto_sharpen=bool((cfg.get("features") or {}).get("auto_sharpen", False)),
+            reasoning_override=args.reasoning_effort,
             auto_attach_live=not bool(
                 args.model or args.base_url or args.engine or args.auto_qwen or args.auto_qwen4
                 or getattr(args, "profile", None) or getattr(args, "provider", None) or cfg.get("active_profile")

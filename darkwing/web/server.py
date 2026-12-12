@@ -1490,6 +1490,7 @@ def run_web_server(
                 model=str(launch["model"]),
                 context_length=int(launch["n_ctx"]),
                 max_output_tokens=int(launch["max_output_tokens"]),
+                thinking_effort=launch.get("thinking_effort"),
             )
         elif profile and getattr(app.state, "agent", None) is not None:
             prof = get_profile(profile)

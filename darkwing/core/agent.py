@@ -101,13 +101,14 @@ from darkwing.runtime.stream_resilience import (
     extract_available_reply_tokens,
     is_context_overflow_error,
     rescue_leaked_xml_tool_calls,
+    strata_prefix_length,
     tail_from_parts,
 )
 from darkwing.tools.command_guard import ApprovalCallback
 from darkwing.tools.delegate_tool import DelegationManager
 from darkwing.tools.file_ops import patch_receipt_sink
 from darkwing.tools.patch_publication import prepared_write_journal
-from darkwing.tools.registry import DEFAULT_DEFERRED, ToolRegistry, unwrap_deferred_tool_call
+from darkwing.tools.registry import ALL_TOOL_SCHEMAS, DEFAULT_DEFERRED, ToolRegistry, unwrap_deferred_tool_call
 from darkwing.tools.terminal_tool import TerminalManager, reactive_wakeup_enabled
 from darkwing.tools.todo_tool import TodoTracker, last_checklist_receipt
 from darkwing.tools.turn_undo import TurnUndoManager
@@ -562,13 +563,14 @@ class DarkwingAgent:
                 pass
         return res
 
-    def _build_system_prompt(self) -> str:
+    def _build_system_prompt(self, *, include_tools: bool = True) -> str:
         return build_system_prompt(
             cwd=self.cwd,
             memory_store=self.memory_store,
             skills=self.skills,
             project_context_block=format_project_context_block(self.project_context),
-            deferred_tools_summary=self.registry.deferred_summary(),
+            deferred_tools_summary=self.registry.deferred_summary() if include_tools else "",
+            include_tools=include_tools,
             extra_instructions=self.extra_instructions,
         )
 
@@ -799,6 +801,7 @@ class DarkwingAgent:
         stats: dict[str, Any],
         *,
         messages: Optional[list[dict[str, Any]]] = None,
+        system_prompt: Optional[str] = None,
     ) -> list[dict[str, Any]]:
         """Keep KV cache hot via SQLite MMU (when active), else micro-compact/epoch-archive, then hybrid compact."""
         msgs = self.messages if messages is None else messages
@@ -819,7 +822,7 @@ class DarkwingAgent:
             return msgs
         threshold_pct = float(comp_cfg.get("threshold_percent") or 0.72)
 
-        full_msgs = self._primary_request_messages([{"role": "system", "content": self.system_prompt}, *msgs])
+        full_msgs = self._primary_request_messages([{"role": "system", "content": system_prompt or self.system_prompt}, *msgs])
         exact = None
         if env_flag("DARKWING_EXACT_LOCAL_ADMISSION", True) and parse_loopback_base(self.settings.base_url) is not None:
             exact = measure_exact_local_context(
@@ -857,7 +860,7 @@ class DarkwingAgent:
                     msgs[:] = masked.messages
                     self._last_actual_prompt_tokens = 0
                     stats["observation_masks"] = stats.get("observation_masks", 0) + masked.compacted_count
-                    re_msgs = self._primary_request_messages([{"role": "system", "content": self.system_prompt}, *msgs])
+                    re_msgs = self._primary_request_messages([{"role": "system", "content": system_prompt or self.system_prompt}, *msgs])
                     if exact is not None:
                         re_exact = measure_exact_local_context(
                             self.settings.base_url,
@@ -929,9 +932,9 @@ class DarkwingAgent:
         api_kwargs: dict[str, Any] = {
             "model": self.settings.model,
             "messages": full_messages,
-            "tools": canonicalize_tools(tools),
-            "tool_choice": "auto",
         }
+        if tools:
+            api_kwargs.update(tools=canonicalize_tools(tools), tool_choice="auto")
         if effective_max_tokens is not None:
             api_kwargs["max_tokens"] = effective_max_tokens
         if is_local_llama and not is_qwen4:
@@ -1031,11 +1034,19 @@ class DarkwingAgent:
         if endpoint is not None:
             if native_batches is None:
                 api_kwargs["messages"] = self._primary_request_messages(full_messages)
-            if (is_local_llama and is_qwen4 and (self.settings.model, endpoint[1]) == QWEN4_PREFIX_TARGET
-                    and len(full_messages) > 1 and full_messages[0].get("role") == "system"
-                    and env_flag("DARKWING_STRATA_PREFIX", default=True)):
-                # Strata resolves the boundary after applying the chat template and tool schemas.
-                api_kwargs["extra_body"].setdefault("strata_prefix", {"messages": 1})
+            if is_local_llama and is_qwen4 and (self.settings.model, endpoint[1]) == QWEN4_PREFIX_TARGET:
+                if (len(full_messages) > 1 and full_messages[0].get("role") == "system"
+                        and "strata_prefix" not in api_kwargs["extra_body"]):
+                    document = os.environ.get("DARKWING_STRATA_PREFIX", "").strip().lower() == "document"
+                    if document or env_flag("DARKWING_STRATA_PREFIX", default=True):
+                        count = strata_prefix_length(api_kwargs["messages"]) if document else 1
+                        api_kwargs["extra_body"]["strata_prefix"] = {"messages": count}
+                # Strata already reserves answer room at >=1024 tokens. Intervene
+                # only below that floor or on a temporary recovery attempt.
+                cap = effective_max_tokens
+                if (thinking_decision.enable_thinking and cap and cap > 1 and (cap < 1024 or recovery_effort_override)
+                        and not any(k in api_kwargs["extra_body"] for k in ("thinking_token_budget", "thinking_budget", "thinking_budget_tokens"))):
+                    api_kwargs["extra_body"]["reasoning_budget_tokens"] = min(4096, cap // 2)
             if is_loopback_listening(active_base_url, timeout=0.25) is False:
                 raise RuntimeError(
                     f"Local LLM endpoint {active_base_url} is not listening (connection refused). "
@@ -1108,7 +1119,7 @@ class DarkwingAgent:
             # Don't stream an unsupported completion before the evidence gate
             # has reviewed it. Tool activity and reasoning still stream live.
             tracker = self._last_turn_tracker
-            hold_reply = bool(tracker and (tracker.verification_gap() or (
+            hold_reply = bool(tracker and (tracker.reply_constraint or tracker.verification_gap() or (
                 tracker.browser_observations and tracker.browser_observations[-1].get("issue_count")
             )))
             try:
@@ -1136,7 +1147,7 @@ class DarkwingAgent:
                             loop_guard_on
                             and not content_parts
                             and not tc_acc
-                            and reas_chars >= 1500
+                            and (reas_chars >= 1500 or (reas_chars >= 384 and "=" in rtok))
                             and (reas_chars - last_loop_check >= 256)
                         ):
                             last_loop_check = reas_chars
@@ -1246,18 +1257,28 @@ class DarkwingAgent:
             )
             and is_greenfield_build(self.cwd, user_message)
         )
+        tracker = TurnEvidenceTracker(cwd=self.cwd, user_prompt=user_message)
+        adaptive_tools = (
+            env_flag("DARKWING_INLINE_ANSWERS", False) and is_loopback_primary
+            and is_qwen4_model(self.settings.model) and not hybrid_router_enabled()
+        )
+        scope = None
+        if adaptive_tools and not turn_msgs and not image_paths and not spec_first_active:
+            from darkwing.core.capabilities import AnswerScope
+            scope = AnswerScope.select(tracker)
+        inline_prompt = self._build_system_prompt(include_tools=False) if scope else None
         effective_user_msg = (user_message + SPEC_FIRST_PROTOCOL_BLOCK) if spec_first_active else user_message
-        if len(turn_msgs) == 0 and env_flag("DARKWING_AMBIENT_REPO_MAP", True):
+        if inline_prompt is None and len(turn_msgs) == 0 and env_flag("DARKWING_AMBIENT_REPO_MAP", True):
             repo_map = build_ambient_repo_map(self.cwd)
             if repo_map:
                 effective_user_msg += repo_map
         content = build_user_content(effective_user_msg, image_paths=image_paths)
         turn_msgs.append({"role": "user", "content": content})
 
-        tools = self.registry.active_schemas()
+        tools = scope.schemas(self.registry) if scope else self.registry.active_schemas()
+        verifying = False
         raw_limit = max_iterations if max_iterations is not None else self.settings.max_iterations
         limit_iters = int(raw_limit) if raw_limit is not None else 0  # 0 = unlimited
-        tracker = TurnEvidenceTracker(cwd=self.cwd, user_prompt=user_message)
         tracker.previous_cancelled = previous_cancelled
         self._last_turn_tracker = tracker
         self.registry.repair_tracker = tracker
@@ -1346,9 +1367,12 @@ class DarkwingAgent:
                 if ready_bg:
                     turn_msgs.append({"role": "user", "content": _format_bg_notifications(ready_bg)})
 
-                self._apply_context_hygiene(tools, stats, messages=turn_msgs)
+                if inline_prompt is not None:
+                    self._apply_context_hygiene(tools, stats, messages=turn_msgs, system_prompt=inline_prompt)
+                else:
+                    self._apply_context_hygiene(tools, stats, messages=turn_msgs)
                 _sanitize_history_tool_calls(turn_msgs)
-                full_messages = [{"role": "system", "content": self.system_prompt}, *turn_msgs]
+                full_messages = [{"role": "system", "content": inline_prompt or self.system_prompt}, *turn_msgs]
                 if self._resume_pending and self._session_epoch == turn_epoch:
                     self._resume_pending = False
                     try:
@@ -1374,10 +1398,10 @@ class DarkwingAgent:
                             full_messages=full_messages,
                             tools=tools,
                             iteration=iteration,
-                            user_text=user_message,
+                            user_text=tracker.user_prompt,
                             force_local_only=turn_local_only,
                             max_tokens_override=clamped_max_tokens,
-                            allow_reasoning_loop_guard=not reasoning_loop_retried,
+                            allow_reasoning_loop_guard=True,
                             pinned_effort=turn_pinned_effort,
                             effort_sink=effort_sink,
                             recovery_effort_override=call_recovery_effort,
@@ -1388,6 +1412,7 @@ class DarkwingAgent:
                     except Exception as exc:
                         if isinstance(exc, _ReasoningLoopAbort):
                             stats["reasoning_loop_aborts"] += 1
+                            stats["api_calls"] += 1
                         exc_str = str(exc)
                         cur_cap = int(clamped_max_tokens or self.settings.max_output_tokens or 4096)
                         decision = decide_turn_recovery(
@@ -1423,7 +1448,7 @@ class DarkwingAgent:
                                     "or concise final answer immediately.]"
                                 ),
                             })
-                            full_messages = [{"role": "system", "content": self.system_prompt}, *turn_msgs]
+                            full_messages = [{"role": "system", "content": inline_prompt or self.system_prompt}, *turn_msgs]
                             continue
                         if decision.action == "clamp_max_tokens" and decision.clamped_max_tokens is not None:
                             parse_retry += 1
@@ -1454,7 +1479,7 @@ class DarkwingAgent:
                                 self._last_actual_prompt_tokens = 0
                                 clamped_max_tokens = None
                                 stats["compactions"] += 1
-                                full_messages = [{"role": "system", "content": self.system_prompt}, *turn_msgs]
+                                full_messages = [{"role": "system", "content": inline_prompt or self.system_prompt}, *turn_msgs]
                                 continue
                             raise
                         if decision.action == "strip_vision_and_retry":
@@ -1462,10 +1487,10 @@ class DarkwingAgent:
                                 parse_retry += 1
                                 self.settings.supports_vision = False
                                 self.registry.supports_vision = False
-                                full_messages = [{"role": "system", "content": self.system_prompt}, *turn_msgs]
+                                full_messages = [{"role": "system", "content": inline_prompt or self.system_prompt}, *turn_msgs]
                                 continue
                             raise
-                        if decision.action == "retry_tool_json":
+                        if decision.action == "retry_tool_json" and inline_prompt is None:
                             parse_retry += 1
                             recovery_note = (
                                 "[System recovery: your previous tool call JSON was malformed or truncated due to repetition. "
@@ -1473,7 +1498,7 @@ class DarkwingAgent:
                                 "write a `.py` file with `write_file` and execute `python script.py` instead of inline `python -c`.]"
                             )
                             turn_msgs.append({"role": "user", "content": recovery_note})
-                            full_messages = [{"role": "system", "content": self.system_prompt}, *turn_msgs]
+                            full_messages = [{"role": "system", "content": inline_prompt or self.system_prompt}, *turn_msgs]
                             continue
                         if decision.action == "retry_transient":
                             base_wait = decision.wait_s
@@ -1540,6 +1565,8 @@ class DarkwingAgent:
                             assistant_msg["tool_calls"] = rescued_calls
 
                 _sanitize_tool_calls_in_message(assistant_msg)
+                if scope:
+                    scope.validate(assistant_msg, tools, self.cwd)
                 turn_msgs.append(assistant_msg)
                 if text := str(assistant_msg.get("content") or "").strip():
                     last_turn_text = text
@@ -1614,6 +1641,11 @@ class DarkwingAgent:
                         gate_nudge = check_pre_finish_gate(tracker)
                         if gate_nudge:
                             stats["prefinish_gate_triggered"] = True
+                            if adaptive_tools and not scope and tracker.ready_for_verification():
+                                # One request focused on gathering evidence. A failure can require more edits.
+                                tools = [ALL_TOOL_SCHEMAS[name] for name in
+                                         ("read_file", "search_files", "terminal", "web_inspect")]
+                                verifying = True
                             turn_msgs.append({"role": "user", "content": gate_nudge})
                             continue
                     # Epistemic Auto-Trigger (Exp I): fire 1 contract audit ONLY if unresolved host-provenance warnings remain
@@ -1691,7 +1723,7 @@ class DarkwingAgent:
                             model=self.settings.model,
                             base_url=self.settings.base_url,
                             cwd=self.cwd,
-                            user_prompt=user_message,
+                            user_prompt=tracker.user_prompt,
                             assistant_reply=candidate_reply,
                             tracker=tracker,
                             undo_mgr=self.undo_mgr,
@@ -1731,11 +1763,23 @@ class DarkwingAgent:
                             )
                             final_response = (candidate_reply + escalation).strip()
                             break
-                    final_response = tracker.checked_reply(str(assistant_msg.get("content") or "").strip())
+                    final_response = tracker.checked_reply(
+                        str(assistant_msg.get("content") or "").strip(), complete=finish_reason in ("", "stop"),
+                    )
+                    if scope and scope.mode != "answer" and not scope.observed and tracker.reply_status in {"valid", "normalized"}:
+                        turn_msgs.pop()
+                        need = f"a complete read of {scope.source}" if scope.source else "the requested check"
+                        raise RuntimeError(f"Cannot confirm the answer without {need}.")
+                    if tracker.reply_status:
+                        stats["reply_check"] = tracker.reply_status
                     assistant_msg["content"] = final_response
                     if usage.get("held_reply") and self.on_token is not None:
                         self.on_token(final_response)
                     break
+
+                if verifying:
+                    tools = self.registry.active_schemas()
+                    verifying = False
 
                 # Execute requested tool calls (parallelize pure read-only batches; pair call/result cleanly when sequential)
                 prepared: list[tuple[dict[str, Any], str, Any, dict[str, Any]]] = []
@@ -1793,7 +1837,7 @@ class DarkwingAgent:
                         if self._recover_tool_intent and self.session_store is not None and pending_turn_id is None and (
                             checklist_write or inner_tool in ("terminal", "code_mode", "patch", "write_file")
                         ):
-                            intent = user_message
+                            intent = tracker.user_prompt
                             if turn_local_only:
                                 intent = "[local-only] " + intent
                             if image_paths:
@@ -1855,6 +1899,8 @@ class DarkwingAgent:
                         inner_args = parsed_args
                     if not isinstance(inner_args, dict):
                         inner_args = {}
+                    if scope:
+                        scope.observe(result_str, self.cwd)
                     loop_note = tracker.record_tool_result(inner_name, inner_args, result_str)
                     if inner_name in ("write_file", "patch") and '"verification"' in result_str:
                         v_rec = decode_tool_receipt(result_str).get("verification")
@@ -2064,10 +2110,27 @@ class DarkwingAgent:
                             "content": build_user_content(steer_text, image_paths=q_imgs or None),
                         })
                         stats["steered_messages"] = int(stats.get("steered_messages") or 0) + 1
-                        tracker.user_prompt += "\n" + steer_text
+                        tracker.steer(steer_text)
+                        if scope:
+                            scope = inline_prompt = None
+                            tools = self.registry.active_schemas()
+                        self._last_user_prompt = self.registry.active_user_prompt = tracker.user_prompt
+                        if not turn_local_only and self._requires_local([], steer_text):
+                            turn_local_only = self.registry.force_local_only = True
+                            if policy_error := self._primary_policy_error(True):
+                                raise ValueError(policy_error)
+                            self.registry.allow_local_only_memory = True
                         consecutive_loop_guards = 0
                         if on_steer_injected is not None:
                             on_steer_injected(steer_text, len(q_imgs))
+                # A request for just the exit code is completely answered by the real receipt.
+                if scope and scope.exit_code is not None and not stopped():
+                    final_response = str(scope.exit_code)
+                    stats["reply_check"] = "verified"
+                    turn_msgs.append({"role": "assistant", "content": final_response})
+                    if self.on_token is not None:
+                        self.on_token(final_response)
+                    break
             else:
                 stats["max_iterations_reached"] = True
                 note = f"[Stopped after reaching max_iterations={limit_iters}. Send another message to continue or adjust strategy.]"

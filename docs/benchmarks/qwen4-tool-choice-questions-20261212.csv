@@ -1,0 +1,9 @@
+case,prompt,expected_json
+bottles,"A bottling line has four stations in series taking 4, 6, 2 and 5 seconds per bottle. Each can handle one bottle at a time. There is no blocking between stations. Starting empty with all bottles waiting, at what second does bottle 8 leave? Return just an integer.","""59"""
+sets,"Of 80 attendees, 47 use Linux, 36 use Windows, and 13 use neither. How many use both? Return only an integer.","""16"""
+query,"A SQL table contains one column x with rows 2, NULL, 2, 7, NULL, 9. What does SELECT COUNT(DISTINCT x) FROM t return for this table t? Return just an integer.","""3"""
+urn,A bowl holds five green and four black beads. Two are chosen uniformly without replacement. What is the probability both are the same color? Return only a reduced fraction.,"""4/9"""
+fifo,"An initially empty FIFO cache holds three keys. Hits do not change order. Access keys 1, 2, 3, 1, 4, 2, 5, 1 in that order. Give the final keys oldest first. Return only a JSON array of integers.","[4, 5, 1]"
+aisle,There are 7 chairs in a row. In how many ways can you choose 3 if no two chosen chairs are adjacent? Return just an integer.,"""10"""
+graph,"For a directed graph with edges A to B of cost 4, B to C of cost 3, A to C of cost 9, B to D of cost 7 and C to D of cost 2, what is the shortest distance from A to D? Return only an integer.","""9"""
+units,A sensor emits 125 samples per second. Each sample uses 16 bits. How many bytes are needed for exactly 3 minutes of samples with no headers? Return only an integer.,"""45000"""

@@ -22,6 +22,8 @@ from typing import Any, Optional
 import uuid
 import zlib
 
+from darkwing.core.answer import stalled_calculation
+
 _CTX_MAX_REPLY_RE = re.compile(r"request at most (\d+) reply tokens", re.IGNORECASE)
 _CTX_MAX_LEN_RE = re.compile(r"maximum context length is (\d+) tokens", re.IGNORECASE)
 _CTX_MSG_TOK_RE = re.compile(
@@ -67,6 +69,8 @@ def detect_reasoning_loop(reas_tail: str) -> bool:
     if not reas_tail or len(reas_tail) < 384:
         return False
     win = reas_tail[-3000:]
+    if stalled_calculation(win):
+        return True
     if len(win) >= 1500:
         tail_bytes = win[-1500:].encode("utf-8", "ignore")
         if len(tail_bytes) >= 1500:
@@ -186,6 +190,20 @@ def canonicalize_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not tools:
         return tools
     return [_canon_obj(make_literal_types_explicit(t)) for t in tools]
+
+
+def strata_prefix_length(messages: list[dict[str, Any]]) -> int:
+    """Save a large pasted document for alternate questions about the same input."""
+    if len(messages) < 4 or messages[-1].get("role") != "user" or not isinstance(messages[-1].get("content"), str):
+        return 1
+    user, reply = messages[-3], messages[-2]
+    text, answer = user.get("content"), reply.get("content")
+    if (user.get("role") != "user" or not isinstance(text, str) or len(text) < 16_384 or "\n" not in text
+            or reply.get("role") != "assistant" or reply.get("tool_calls")
+            or not isinstance(answer, str) or not answer or answer.endswith("[Cancelled by user]")):
+        return 1
+    # Stop before the model's response. The next ordinary turn returns to the system prefix.
+    return len(messages) - 2
 
 
 def canonicalize_messages_for_kv(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
