@@ -1669,6 +1669,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         except KeyError as exc:
             print(str(exc), file=sys.stderr)
             return 2
+    # A managed launch knows its actual port, model and media capabilities.
+    # Provider catalog defaults are only useful without that launch.
+    managed = ENGINE_SPECS.get(requested_engine) if not args.base_url else None
+    if managed and not args.provider:
+        args.provider = managed["provider"]
     if args.provider:
         spec = get_provider_spec(args.provider, base_url=args.base_url or "", model=args.model or "")
         cfg = dict(cfg)
@@ -1681,10 +1686,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         if spec.env_vars:
             m_cfg["api_key_env"] = spec.env_vars[0]
         cfg["model"] = m_cfg
-        if not args.base_url and spec.default_base_url:
-            args.base_url = spec.default_base_url
-        if not args.model and spec.suggested_models:
-            args.model = spec.suggested_models[0]
+        if managed and spec.id == managed["provider"]:
+            if not args.profile:
+                # Do not carry credentials from an unrelated active cloud profile.
+                cfg.pop("active_profile", None)
+                m_cfg.update(api_key="local-only", api_key_env="", profile="")
+        else:
+            if not args.base_url and spec.default_base_url:
+                args.base_url = spec.default_base_url
+            if not args.model and spec.suggested_models:
+                args.model = spec.suggested_models[0]
 
     # Headless / Harbor metering-proxy env fallbacks (when explicit flags/engine/profile were not passed)
     if not args.base_url and not requested_engine and not args.profile:
@@ -1756,6 +1767,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         m_cfg = dict(cfg.get("model") or {})
         engine_ctx = int(launch.get("n_ctx") or spec["context_length"])
         m_cfg["context_length"] = min(engine_ctx, args.context_window or engine_ctx)
+        if args.supports_vision is None and args.base_url == launch.get("base_url") and "vision_enabled" in launch:
+            m_cfg["supports_vision"] = launch["vision_enabled"]
         if args.reasoning_effort is None and launch.get("thinking_effort") and args.model == launch["model"]:
             m_cfg["thinking_effort"] = launch["thinking_effort"]
             m_cfg["enable_thinking"] = True

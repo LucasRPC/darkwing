@@ -1485,13 +1485,7 @@ def run_web_server(
     try:
         app = create_app(cwd=cwd, qwen4=qwen4, qwen=qwen, strata=strata)
         if launch and getattr(app.state, "agent", None) is not None:
-            app.state.agent.switch_backend(
-                base_url=str(launch["base_url"]),
-                model=str(launch["model"]),
-                context_length=int(launch["n_ctx"]),
-                max_output_tokens=int(launch["max_output_tokens"]),
-                thinking_effort=launch.get("thinking_effort"),
-            )
+            hub.bind_agent(app.state.agent, launch)
         elif profile and getattr(app.state, "agent", None) is not None:
             prof = get_profile(profile)
             if prof is None:

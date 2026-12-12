@@ -166,6 +166,58 @@ def test_load_qwen4_restores_xs_defaults_after_auto(tmp_path: Path, monkeypatch)
     ]
 
 
+def test_custom_managed_launch_keeps_routing_and_media_caps_in_sync(tmp_path, monkeypatch):
+    from darkwing.config import AgentSettings
+
+    monkeypatch.setenv("DARKWING_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(cli_main, "save_default_config_if_missing", lambda: None)
+    monkeypatch.setattr(cli_main, "load_config", lambda: {
+        "active_profile": "other",
+        "model": {"provider": "anthropic", "protocol": "anthropic", "api_key_env": "OTHER_KEY",
+                  "api_key": "fixture", "profile": "other", "supports_vision": True},
+    })
+    engine = _FakeCtrl("qwen4", model="local-experiment", port=18348, n_ctx=16384, max_out=6144)
+    ensure = engine.ensure_running
+    monkeypatch.setattr(engine, "ensure_running", lambda **kw: dict(ensure(**kw), vision_enabled=False))
+    monkeypatch.setattr(cli_main, "Qwen4Control", lambda: engine)
+    monkeypatch.setattr(LocalEngineHub, "stop_others", lambda *a: None)
+    seen = []
+
+    def session(args, cfg, *a, **kw):
+        seen.append(AgentSettings.from_config(cfg, model=args.model, base_url=args.base_url,
+                                              provider=args.provider, api_key=args.api_key))
+        return 0
+
+    monkeypatch.setattr(cli_main, "_run_cli_session", session)
+    for extra in ([], ["--provider", "strata"]):
+        assert cli_main.main(["--engine", "qwen4", "-q", "test", *extra]) == 0
+        settings = seen[-1]
+        assert settings.base_url == "http://127.0.0.1:18348/v1"
+        assert (settings.provider, settings.protocol, settings.model) == ("strata", "openai", engine.model)
+        assert not settings.supports_vision
+        assert not settings.api_key_env and not settings.profile and settings.api_key == "local-only"
+        assert (settings.context_length, settings.max_output_tokens) == (16384, 6144)
+    assert cli_main.main(["--engine", "qwen4", "--provider", "strata", "-q", "test", "--api-key", "explicit",
+                          "--supports-vision", "true", "--context-window", "8192", "--max-output-tokens", "4096",
+                          "--reasoning-effort", "xhigh"]) == 0
+    assert (seen[-1].context_length, seen[-1].max_output_tokens) == (8192, 4096)
+    assert seen[-1].supports_vision and seen[-1].api_key == "explicit" and seen[-1].thinking_effort == "xhigh"
+    explicit_url = "http://127.0.0.1:17927/v1"
+    assert cli_main.main(["--engine", "qwen4", "--provider", "strata", "--model", "manual",
+                          "--base-url", explicit_url, "-q", "test"]) == 0
+    assert (seen[-1].base_url, seen[-1].model) == (explicit_url, "manual")
+
+    agent = DarkwingAgent(home=tmp_path / "home", cwd=str(tmp_path), enable_memory=False, enable_sessions=False)
+    try:
+        hub = LocalEngineHub(qwen4=engine)
+        hub.switch_to("qwen4", agent=agent)
+        assert agent.settings.base_url == settings.base_url
+        assert agent.settings.provider == settings.provider
+        assert not agent.settings.supports_vision
+    finally:
+        agent.close()
+
+
 def test_local_engine_hub_enforces_3way_vram_mutual_exclusion(tmp_path: Path) -> None:
     q4 = _FakeCtrl("qwen4", state="off", port=8084, model="qwen4-35b-a3b-ud-iq4_xs", n_ctx=262144, max_out=16384)
     q27 = _FakeCtrl("qwen", state="ready", port=8082, model="huihui", n_ctx=131072, max_out=12288)

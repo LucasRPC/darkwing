@@ -831,6 +831,7 @@ class Qwen35Control(_BaseLocalControl):
 ENGINE_SPECS: dict[str, dict[str, object]] = {
     "qwen4": {
         "key": "qwen4",
+        "provider": "strata",
         "label": "Qwen4 35B-A3B · IQ4_XS" if _TUNED_XS else "Qwen4 35B-A3B",
         "short": "Qwen4 35B",
         "model": QWEN4_MODEL,
@@ -844,6 +845,7 @@ ENGINE_SPECS: dict[str, dict[str, object]] = {
     },
     "qwen35": {
         "key": "qwen35",
+        "provider": "llamacpp",
         "label": "Qwen3.5 9B",
         "short": "Qwen3.5 9B",
         "model": QWEN35_ALIAS,
@@ -856,6 +858,7 @@ ENGINE_SPECS: dict[str, dict[str, object]] = {
     },
     "qwen": {
         "key": "qwen",
+        "provider": "llamacpp",
         "label": "Qwen3.8 27B",
         "short": "Qwen 27B",
         "model": QWEN_ALIAS,
@@ -868,6 +871,7 @@ ENGINE_SPECS: dict[str, dict[str, object]] = {
     },
     "strata": {
         "key": "strata",
+        "provider": "strata",
         "label": "Flash-Next 125B",
         "short": "Flash 125B",
         "model": STRATA_MODEL,
@@ -1050,13 +1054,6 @@ class LocalEngineHub:
                 if (_TUNED_XS and resolved != "qwen4" and getattr(previous, "model", None) == QWEN4_MODEL
                         and getattr(previous, "thinking_effort", None) == "xhigh"):
                     effort = "auto"
-                agent.switch_backend(
-                    base_url=base_url,
-                    model=model,
-                    context_length=n_ctx,
-                    max_output_tokens=max_out,
-                    **({"thinking_effort": effort} if effort else {}),
-                )
             out = dict(st)
             if effort:
                 out["thinking_effort"] = effort
@@ -1066,7 +1063,20 @@ class LocalEngineHub:
             out["model"] = model
             out["n_ctx"] = n_ctx
             out["max_output_tokens"] = max_out
+            if agent is not None:
+                self.bind_agent(agent, out)
             return out
+
+    @staticmethod
+    def bind_agent(agent, launch: dict) -> None:
+        """Use the running engine's capabilities on interactive and web switches."""
+        agent.switch_backend(
+            provider=ENGINE_SPECS[launch["engine_key"]]["provider"],
+            base_url=launch["base_url"], model=launch["model"],
+            context_length=launch["n_ctx"], max_output_tokens=launch["max_output_tokens"],
+            thinking_effort=launch.get("thinking_effort"),
+            supports_vision=launch.get("vision_enabled"),
+        )
 
     def stop_all(self) -> dict[str, dict]:
         with _GPU_SWITCH_LOCK, _start_lock(self._lock_root):
