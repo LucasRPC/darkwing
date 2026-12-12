@@ -230,7 +230,9 @@ def test_strata_and_qwen_web_switcher(tmp_path):
 
     fq = _FakeCtrl("qwen", 8082, "huihui", 131072)
     fs = _FakeCtrl("strata", 8080, "qwen3.8-flash-next-iq3_xxs", 65536)
-    app = create_app(cwd=str(tmp_path), home=tmp_path / ".dw", qwen=fq, strata=fs)
+    q4 = _FakeCtrl("qwen4", 8084, "qwen4", 262144)
+    q4.running = True
+    app = create_app(cwd=str(tmp_path), home=tmp_path / ".dw", qwen=fq, strata=fs, qwen4=q4)
     cli = TestClient(app)
 
     # 1) HTML includes dynamic engine switcher (no hardcoded engine buttons)
@@ -242,6 +244,7 @@ def test_strata_and_qwen_web_switcher(tmp_path):
     # 2) Load Strata Flash switches agent to port 8080 / 65536
     r1 = cli.post("/api/strata/load")
     assert r1.status_code == 200 and fs.running is True
+    assert q4.stops == 1 and not q4.running
     st1 = cli.get("/api/status").json()
     assert st1["model"] == "qwen3.8-flash-next-iq3_xxs"
     assert st1["base_url"] == "http://127.0.0.1:8080/v1"
