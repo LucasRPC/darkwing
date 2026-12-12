@@ -620,6 +620,16 @@ _QWEN4_SERVER_CANDIDATES = (
 )
 QWEN4_SERVER = next((p for p in _QWEN4_SERVER_CANDIDATES if p.is_file()), _QWEN4_SERVER_CANDIDATES[0])
 
+# Only the managed Strata DFlash2 profile has been tested with a pinned system prefix.
+QWEN4_PREFIX_TARGET = (
+    (QWEN4_MODEL, QWEN4_PORT)
+    if QWEN4_CONFIG == _QWEN4_V0229_DF2_CFG
+    and QWEN4_MODEL == _QWEN4_CFG_MODEL
+    and not os.environ.get("DARKWING_QWEN4_SERVER")
+    and not os.environ.get("DARKWING_QWEN4_CONFIG")
+    else None
+)
+
 
 def _qwen4_state_root() -> Path:
     return get_darkwing_home() / "qwen4-service"

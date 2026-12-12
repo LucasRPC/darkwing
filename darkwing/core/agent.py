@@ -76,7 +76,7 @@ from darkwing.runtime.adaptive_thinking import (
     is_qwen4_model,
     step_down_effort,
 )
-from darkwing.runtime.local_qwen import QWEN_ALIAS
+from darkwing.runtime.local_qwen import QWEN_ALIAS, QWEN4_PREFIX_TARGET
 from darkwing.runtime.hybrid_router import (
     HybridRouteDecision,
     decide_hybrid_route,
@@ -1027,9 +1027,15 @@ class DarkwingAgent:
                     history[0] = {**history[0], "content": luna_handoff_prompt(self.system_prompt)}
                 api_kwargs["messages"] = history
 
-        if active_client is self._client and parse_loopback_base(active_base_url) is not None:
+        endpoint = parse_loopback_base(active_base_url) if active_client is self._client else None
+        if endpoint is not None:
             if native_batches is None:
                 api_kwargs["messages"] = self._primary_request_messages(full_messages)
+            if (is_local_llama and is_qwen4 and (self.settings.model, endpoint[1]) == QWEN4_PREFIX_TARGET
+                    and len(full_messages) > 1 and full_messages[0].get("role") == "system"
+                    and env_flag("DARKWING_STRATA_PREFIX", default=True)):
+                # Strata resolves the boundary after applying the chat template and tool schemas.
+                api_kwargs["extra_body"].setdefault("strata_prefix", {"messages": 1})
             if is_loopback_listening(active_base_url, timeout=0.25) is False:
                 raise RuntimeError(
                     f"Local LLM endpoint {active_base_url} is not listening (connection refused). "

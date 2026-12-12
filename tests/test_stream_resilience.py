@@ -17,6 +17,52 @@ from darkwing.runtime.stream_resilience import (
 )
 
 
+def test_strata_prefix_is_local_and_preserves_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from darkwing.core import agent as core
+
+    model = "qwen4-35b-a3b-abliterated-ud-q4_k_xl"
+    monkeypatch.setattr(core, "QWEN4_PREFIX_TARGET", (model, 8084))
+    monkeypatch.setattr(core, "is_loopback_listening", lambda *a, **kw: True)
+    monkeypatch.setattr(core, "wait_for_slot_idle", lambda *a, **kw: True)
+    monkeypatch.delenv("DARKWING_STRATA_PREFIX", raising=False)
+    agent = DarkwingAgent(home=tmp_path / "home", cwd=str(tmp_path), base_url="http://127.0.0.1:8084/v1",
+                          model=model, enable_memory=False, enable_sessions=False, force_local_only=True)
+    sent = []
+
+    def capture(**kwargs):
+        sent.append(kwargs)
+        msg = SimpleNamespace(content="ok")
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg, finish_reason="stop")], usage=None)
+
+    monkeypatch.setattr(agent._client.chat.completions, "create", capture)
+    messages = [{"role": "system", "content": "Stable"}, {"role": "user", "content": "Hello"}]
+
+    def send():
+        agent._call_model(full_messages=messages, tools=[], iteration=1, user_text="Hello")
+        assert sent[-1]["messages"] == messages
+        return sent[-1].get("extra_body", {}).get("strata_prefix")
+
+    try:
+        agent.settings.extra_body = {"seed": 17}
+        assert send() == {"messages": 1}
+        assert agent.settings.extra_body == {"seed": 17}
+        agent.settings.extra_body = {"strata_prefix": {"tokens": 7}}
+        assert send() == {"tokens": 7}
+        agent.settings.extra_body = {}
+        monkeypatch.setenv("DARKWING_STRATA_PREFIX", "0")
+        assert send() is None
+        monkeypatch.delenv("DARKWING_STRATA_PREFIX")
+        agent.settings.base_url = "http://localhost:8085/v1"
+        assert send() is None
+        agent.settings.base_url = "https://api.example.test/v1"
+        assert send() is None
+        agent.settings.base_url = "http://localhost:8084/v1"
+        agent.settings.model = "qwen4-other"
+        assert send() is None
+    finally:
+        agent.close()
+
+
 def test_detect_reasoning_loop_catches_rumination_without_false_positives() -> None:
     # 1. Extreme short-period repetition (zlib ratio < 0.14)
     assert detect_reasoning_loop("Wait let me recheck that step. " * 90) is True
