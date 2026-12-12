@@ -75,6 +75,45 @@ def test_revision_and_messages_read_from_one_snapshot(tmp_path, monkeypatch):
     assert other.load_messages_with_revision(sid) == (new, revision + 1)
 
 
+def test_resume_uses_the_workspace_from_the_same_revision(tmp_path, monkeypatch):
+    folders = [tmp_path / name for name in ("first", "second")]
+    for folder in folders:
+        folder.mkdir()
+    agent = DarkwingAgent(home=tmp_path / "home", cwd=str(tmp_path), enable_memory=False, client=object())
+    store = agent.session_store
+    old = [{"role": "user", "content": "first"}]
+    new = [{"role": "user", "content": "second"}]
+    store.save_messages_with_revision("s", old, cwd=str(folders[0]), open_pages={"first.html"})
+    other = SessionStore(store.db_path)
+    count = []
+
+    class InterleavedRead(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if sql.lstrip().startswith("SELECT payload") and len(count) == 1:
+                other.create_session(session_id="s", cwd=str(folders[1]))
+                other.save_messages_with_revision("s", new, cwd=str(folders[1]), expected_revision=1,
+                                                  open_pages={"second.html"})
+            return super().execute(sql, *args, **kwargs)
+
+    def connect():
+        count.append(1)
+        conn = sqlite3.connect(store.db_path, factory=InterleavedRead)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    monkeypatch.setattr(store, "_connect", connect)
+    try:
+        for i, messages in enumerate((old, new)):
+            assert agent.load_session("s")
+            assert agent.messages == messages
+            assert agent._session_revision == i + 1
+            assert agent._open_pages == {folders[i].name + ".html"}
+            assert agent.cwd == agent.registry.cwd == str(folders[i].resolve())
+            assert len(count) == i + 1
+    finally:
+        agent.close()
+
+
 def test_append_writes_only_new_rows_and_compaction_replaces_history(tmp_path):
     store = SessionStore(tmp_path / "sessions.sqlite")
     sid = store.create_session()

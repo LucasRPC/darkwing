@@ -690,11 +690,10 @@ class DarkwingAgent:
             archive_path = default_archive_path(self.home, session_id) if self.archive_store is not None else None
             self.session_store.recover_interrupted(session_id, archive_path=archive_path)
         open_pages: set[str] = set()
-        msgs, rev = self.session_store.load_messages_with_revision(session_id, open_pages=open_pages)
+        msgs, rev, saved_cwd = self.session_store.load_snapshot(session_id, open_pages=open_pages)
         if not msgs:
             return False
-        meta = self.session_store.get_session(session_id)
-        saved_cwd = str((meta or {}).get("cwd") or "").strip()
+        saved_cwd = saved_cwd.strip()
         if saved_cwd:
             if not Path(saved_cwd).is_dir():
                 return False
@@ -707,7 +706,7 @@ class DarkwingAgent:
         self._session_epoch += 1
         self.settings.session_id = session_id
         self._luna_batches.clear()
-        self.messages = list(msgs)
+        self.messages = msgs
         self._session_revision = rev
         self._session_base_len = len(self.messages)
         self._reset_turn_context()

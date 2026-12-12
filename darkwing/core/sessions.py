@@ -571,25 +571,25 @@ class SessionStore:
         finally:
             conn.close()
 
-    def load_messages_with_revision(
+    def load_snapshot(
         self, session_id: str, *, open_pages: set[str] | None = None,
-    ) -> tuple[list[dict[str, Any]], int]:
+    ) -> tuple[list[dict[str, Any]], int, str]:
+        """Keep workspace, page evidence and messages on the same SQLite snapshot."""
         with closing(self._connect()) as conn:
             conn.execute("BEGIN")
             srow = conn.execute("SELECT revision, open_pages, cwd FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
             rev = int(srow["revision"]) if srow is not None else 0
-            rows = conn.execute(
+            out: list[dict[str, Any]] = []
+            for r in conn.execute(
                 "SELECT payload FROM messages WHERE session_id = ? ORDER BY seq ASC",
                 (session_id,),
-            ).fetchall()
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            try:
-                val = json.loads(r["payload"])
-                if isinstance(val, dict):
-                    out.append(val)
-            except Exception:
-                continue
+            ):
+                try:
+                    val = json.loads(r["payload"])
+                    if isinstance(val, dict):
+                        out.append(val)
+                except Exception:
+                    continue
         if open_pages is not None and srow:
             if srow["open_pages"] is None:
                 # Legacy sessions have receipts but no independent snapshot.
@@ -598,7 +598,13 @@ class SessionStore:
                 open_pages.update(evidence.pages.open_keys())
             else:
                 open_pages.update(json.loads(srow["open_pages"]))
-        return out, rev
+        return out, rev, str(srow["cwd"] or "") if srow else ""
+
+    def load_messages_with_revision(
+        self, session_id: str, *, open_pages: set[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        messages, revision, _ = self.load_snapshot(session_id, open_pages=open_pages)
+        return messages, revision
 
     def load_messages(self, session_id: str) -> list[dict[str, Any]]:
         msgs, _ = self.load_messages_with_revision(session_id)
