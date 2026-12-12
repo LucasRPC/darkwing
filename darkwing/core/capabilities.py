@@ -88,6 +88,9 @@ class AnswerScope:
             return None
         if task and not tracker.reply_constraint and _inline_word(task):
             return cls("answer")
+        if tracker.reply_constraint and tracker.reply_constraint.kind == "identifier":
+            # Formatting alone says nothing about where a symbol must be looked up.
+            return None
         inline = ReplyConstraint.for_inline_input(prompt, tracker.reply_constraint)
         if inline:
             tracker.reply_constraint = inline

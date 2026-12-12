@@ -21,12 +21,13 @@ from typing import Any, Optional
 
 from darkwing.config import env_flag
 from darkwing.core.answer import ReplyConstraint
+from darkwing.core.evidence import PageChecks, page_key, page_labels
 from darkwing.core.reliability import format_reliability_checks_block, select_reliability_checks
 from darkwing.runtime.adaptive_thinking import build_auxiliary_thinking_kwargs, is_llamacpp_model, is_qwen4_model
 from darkwing.tools.file_safety import resolve_safe_path, walk_workspace_files
 from darkwing.tools.impact_tool import find_tests_for_modified_files
 from darkwing.tools.turn_undo import TurnUndoManager
-from darkwing.core.receipts import browser_failure, check_key, command_cutoff, decode_tool_receipt, edited_paths
+from darkwing.core.receipts import check_key, command_cutoff, decode_tool_receipt, edited_paths
 
 _CODE_EXTS = frozenset({
     ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
@@ -561,8 +562,7 @@ class TurnEvidenceTracker:
     _outcomes: dict[str, _Outcome] = field(default_factory=dict)
     _revision: int = 0
     _progress_note: str = ""
-    _pending_pages: set[str] = field(default_factory=set)
-    _browser_failures: dict[str, str] = field(default_factory=dict)
+    pages: PageChecks = field(default_factory=PageChecks)
     _failed_checks: set[str] = field(default_factory=set)
     rejected_trials: dict[str, str] = field(default_factory=dict)
     stop_reason: str = ""
@@ -643,18 +643,18 @@ class TurnEvidenceTracker:
     def ready_for_verification(self) -> bool:
         """Only a pending runtime check can narrow the next pre-finish request."""
         return bool(
-            (self._pending_pages or self.edited_code_files and not self.verified_after_last_edit)
-            and not (self.unresolved_diagnostics or self._failed_checks or self._browser_failures
+            (self.pages.pending or self.edited_code_files and not self.verified_after_last_edit)
+            and not (self.unresolved_diagnostics or self._failed_checks or self.pages.failures
                      or self.modified_test_files or self.prompt_boundary_principals
                      or self.prompt_boundary_ports or self.prompt_boundary_protocols
                      or missing_prompt_deliverables(self))
         )
 
     def verification_gap(self) -> str:
-        if self._pending_pages:
-            return "No browser check covers the latest edit to " + ", ".join(sorted(self._pending_pages)[:3]) + "."
-        if self._browser_failures:
-            return "Browser check failed. " + next(iter(self._browser_failures.values()))[:240]
+        if self.pages.pending:
+            return "No browser check covers the latest edit to " + ", ".join(sorted(self.pages.pending)[:3]) + "."
+        if self.pages.failures:
+            return "Browser check failed. " + next(iter(self.pages.failures.values()))[:240]
         if self._failed_checks:
             return "Verification failed for " + sorted(self._failed_checks)[0][:100] + "."
         if self.unresolved_diagnostics:
@@ -667,57 +667,84 @@ class TurnEvidenceTracker:
             return "The previous turn was cancelled. Its result has not been verified."
         return ""
 
+    def reply_gap(self) -> str:
+        """Prior checks qualify follow-ups without scheduling another tool call."""
+        gap = self.verification_gap()
+        if gap or not self.pages.prior:
+            return gap
+        prompt = self.user_prompt.replace("\\", "/")
+        named = [key for key in self.pages.prior if key.casefold() in prompt.casefold()]
+        if named or re.fullmatch(
+            r"(?:continue|resume|go on|keep going|thanks|(?:is|did|does|was|are|can|have)\b[^.!?\n]{0,100}"
+            r"\b(?:it|that|this|the page|the layout|the site|everything|the controls)\b[^.!?\n]{0,60})[.?! ]*",
+            self.user_prompt.strip(), re.I,
+        ):
+            return "Outstanding browser checks for " + page_labels(named or self.pages.prior) + "."
+        return ""
+
     def checked_reply(self, reply: str, *, complete: bool = True) -> str:
         """Keep useful handoff details, but never endorse a missing or failed check."""
-        gap = self.verification_gap()
-        if not gap and self.browser_observations and self.browser_observations[-1]["issue_count"]:
-            if re.search(r"\b(?:no (?:clipping|overflow|issues)|perfect|fully (?:visible|responsive)|all (?:fixed|clear))\b", reply, re.I):
-                gap = "The latest browser inspection still reported issues."
+        gap = self.reply_gap()
         if not gap:
             if self.reply_constraint and complete:
                 reply, self.reply_status = self.reply_constraint.check(reply)
-            return reply
+            if not self.pages.findings or self.reply_status in ("valid", "normalized"):
+                return reply
         claim = re.compile(
             r"\b(?:verified|successfully|(?:tests?|checks?) (?:all )?pass(?:ed)?|(?:all|everything) (?:works|fixed|passed)|"
             r"(?:now |is |are |should (?:now )?be )(?:working|running|fixed|perfect|fully visible)|"
             r"no (?:clipping|overflow|issues)|all clear|fully responsive)\b|^(?:fixed|done|perfect)[.! ]*$", re.I)
-        negative = re.compile(r"\b(?:not|never|isn't|couldn't|can't|cannot|unverified|failed|pending|unable)\b", re.I)
+        negative = re.compile(r"\b(?:not|never|\w+n['’]t|cannot|unverified|failed|pending|unable)\b", re.I)
+        layout = re.compile(
+            r"\b(?:no (?:clipping|overflow|issues)|perfect|fully (?:visible|responsive)|"
+            r"(?:layout|controls?|page) (?:is|are) fixed|all (?:fixed|clear)|everything works)\b", re.I)
+        pattern = claim if gap else layout
         kept = []
         removed = False
         code = False
         for line in reply.splitlines():
             if line.lstrip().startswith(("```", "~~~")):
                 code = not code
-            elif not code and claim.search(line.strip()) and not negative.search(line):
-                removed = True
-                continue
+            elif not code and pattern.search(line.strip()):
+                parts = []
+                segments = re.split(r"(?<=[.!?;])\s+|,\s+|(?<=\S)\s+(?=but\s+)", line, flags=re.I)
+                for part in segments:
+                    if negative.search(part) or not pattern.search(part.strip()):
+                        parts.append(part)
+                    elif not gap and any(
+                        obs["target"] and obs["target"] in part and obs["clean"] and not obs["issue_count"]
+                        for obs in self.browser_observations
+                    ) and not any(key in part for key in self.pages.findings):
+                        parts.append(part)
+                    else:
+                        removed = True
+                if not parts:
+                    continue
+                line = " ".join(parts) if len(parts) < len(segments) else line
             kept.append(line)
         if not removed:
             return reply
+        gap = gap or self.pages.summary()
         return ("\n".join(kept).strip() + "\n\nVerification pending. " + gap).strip()
 
     def _browser_result(self, args: dict[str, Any], data: dict[str, Any]) -> Optional[str]:
         target = str(args.get("target") or data.get("target") or data.get("url") or "")
-        remote = target.startswith(("http://", "https://"))
-        key = target if remote else _rel_display(target, self.cwd)
+        key = page_key(target, self.cwd) if target else ""
         errors = data.get("console_errors") or []
         failed = data.get("failed_requests") or []
-        issues = data.get("issues") or []
-        count = int(data.get("issue_count") or len(issues))
-        failure = browser_failure(data)
+        issues = data["issues"] if isinstance(data.get("issues"), list) else []
+        count, failure = self.pages.inspect(key, data)
         clean = not failure
-        first = failure or str(next(iter(issues), ""))
+        first = failure or (str(issues[0]) if issues else "")
         mobile = data.get("mobile") or {}
         edges = mobile.get("edge_cramped") or []
         overflow = max((max(0, -x["left"], -x["rightGap"]) for x in edges
                         if isinstance(x, dict) and all(isinstance(x.get(k), (float, int)) for k in ("left", "rightGap"))), default=0)
-        self._pending_pages.discard(key)
-        if clean:
-            self._browser_failures.pop(key, None)
-        else:
-            self._browser_failures[key] = first
-        self.browser_verified_after_last_edit = clean and count == 0 and not self._pending_pages and not self._browser_failures
-        self.verified_after_last_edit = clean and not self._pending_pages and not self._browser_failures and not self._failed_checks
+        frontend = all(Path(p).suffix.lower() in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
+                       for p in self.edited_code_files)
+        covered = (frontend or self.behavioral_verified_after_last_edit) and not (self.pages.pending or self.pages.failures)
+        self.browser_verified_after_last_edit = covered and not self.pages.findings
+        self.verified_after_last_edit = covered and not self._failed_checks
         self.browser_observations.append({
             "kind": "browser_inspection", "target": target, "console_errors": len(errors),
             "failed_requests": len(failed), "clean": clean, "issue_count": count,
@@ -771,7 +798,7 @@ class TurnEvidenceTracker:
                 self._failed_checks.discard(check)
             fc = extract_failed_test_count(tail) if rc else 0
             self._observe("command " + check, (fc or int(bool(rc)),), f"{fc} failing tests" if fc else f"exit code {rc}")
-            self.verified_after_last_edit = rc == 0 and not (self._pending_pages or self._browser_failures or self._failed_checks)
+            self.verified_after_last_edit = rc == 0 and not (self.pages.pending or self.pages.failures or self._failed_checks)
             if _TEST_SUITE_CMD_RE.search(cmd):
                 self.test_suite_verified_after_last_edit = rc == 0
                 if rc == 0:
@@ -846,7 +873,7 @@ class TurnEvidenceTracker:
                     self.behavioral_verified_after_last_edit = False
                     self.test_suite_verified_after_last_edit = False
                     if Path(rel).suffix.lower() in (".html", ".htm"):
-                        self._pending_pages.add(rel)
+                        self.pages.edit(page_key(raw, self.cwd))
                 if _is_scratch_probe_path(rel):
                     touched_scratch.append(rel)
                 elif _is_code_path(rel):
@@ -1124,7 +1151,7 @@ def check_pre_finish_gate(tracker: TurnEvidenceTracker) -> Optional[str]:
 
     reasons: list[str] = []
 
-    if tracker._pending_pages or tracker._browser_failures:
+    if tracker.pages.pending or tracker.pages.failures:
         reasons.append(tracker.verification_gap() + " Verify the requested behavior with web_inspect on that file, or report what remains unverified. Leave optional polish alone.")
     elif tracker._failed_checks:
         reasons.append(tracker.verification_gap() + " Recheck the failing command or report the failure.")

@@ -6,7 +6,6 @@ The goal is to finish real work with fewer wrong answers, wasted calls and unver
 
 | State | Question | Evidence needed for a decision |
 | --- | --- | --- |
-| Next | Can an agent recover from a stale browser result after a patch or cancellation? | Replay the last verified state, invalidate it with an edit, then test cancellation and resume. Require a fresh check before claiming success. |
 | Explore | Can the same evidence that verifies a result tell us which capabilities a turn needs? | Replay saved turns offline. Count unnecessary calls avoided and required calls lost. Test ambiguous requests and task changes before a live trial. |
 
 ## How to run a cycle
@@ -21,6 +20,7 @@ The goal is to finish real work with fewer wrong answers, wasted calls and unver
 
 | Date | Decision | Basis and revisit condition |
 | --- | --- | --- |
+| 2026-12-12 | Keep page-specific verification and explicit identifier formatting. | [Receipt replay and Qwen3.5 comparison](docs/benchmarks/verification-20261212.md). Checking another page no longer clears an unverified edit after cancellation and resume. All 20 paired requests matched byte for byte. Revisit if an unrelated task inherits a warning or optional polish forces another call. |
 | 2026-12-12 | Extend inline extraction and keep document pinning opt-in. | [Selective routing and prefix tests](docs/benchmarks/qwen4-selective-20261212.md). Extraction improved from 16/32 to 32/32. Repeated questions took 54% less time, but the installed control showed an 8.6% follow-up penalty. Require consistent results under 5% before enabling automatically. |
 | 2026-12-12 | Keep system prefix pinning on for Qwen4 XS. | [Two run orders and a history experiment](docs/benchmarks/qwen4-prefix-20261212.md). Both settings passed 30/30 Gym tasks. Removing the hint cost 27% on long prompts. Pinning shared history saved 56% on alternate questions but cost 16% on appended turns. Test it only where repeated use of one prior state is known in advance. |
 | 2026-12-12 | Extend the opt-in to automatic tool selection. | [Automatic tool selection](docs/benchmarks/qwen4-capabilities-20261212.md). Repeats preserved 20/20 workspace results and improved numerical tasks from 10/13 to 13/13 and mixed tasks from 37/44 to 41/44. Monitor ambiguous requests and prefix reuse. |

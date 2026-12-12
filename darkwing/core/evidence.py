@@ -2,15 +2,84 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import Any
 
 from darkwing.core.receipts import browser_failure, check_key, command_cutoff, edited_paths, failed, failure_detail
-from darkwing.tools.file_safety import redact_secrets
+from darkwing.tools.file_safety import redact_secrets, resolve_safe_path
+
+
+def page_key(target: str, cwd: str) -> str:
+    """Reuse the file tool's URL decoding. Never equate HTTP previews with disk files."""
+    if target.startswith(("http://", "https://")):
+        return target
+    if target[:5].lower() == "file:":
+        try:
+            target = str(resolve_safe_path(target, cwd))
+        except (OSError, ValueError):
+            return target
+    if cwd and os.path.isabs(target):
+        try:
+            target = os.path.relpath(target, cwd)
+        except ValueError:
+            pass  # Different drive.
+    return os.path.normcase(os.path.normpath(target)).replace("\\", "/")
+
+
+def page_labels(keys) -> str:
+    # URLs may contain signed query strings. Keep exact keys internal.
+    labels = (key.split("?", 1)[0].split("#", 1)[0] for key in sorted(keys)[:3])
+    return redact_secrets(", ".join(labels))[0][:160]
+
+
+@dataclass
+class PageChecks:
+    """A check can prove a page loaded while still reporting layout issues."""
+    pending: set[str] = field(default_factory=set)
+    findings: set[str] = field(default_factory=set)
+    failures: dict[str, str] = field(default_factory=dict)
+    prior: set[str] = field(default_factory=set)
+
+    def open_keys(self) -> set[str]:
+        """Carry only outstanding identities across turns, never previous successes."""
+        return self.prior | self.pending | self.findings | self.failures.keys()
+
+    def edit(self, key: str) -> None:
+        self.prior.discard(key)
+        self.pending.add(key)
+        self.failures.pop(key, None)
+        self.findings.discard(key)
+
+    def inspect(self, key: str, data: dict) -> tuple[int, str]:
+        self.prior.discard(key)
+        self.pending.discard(key)
+        failure = browser_failure(data) if key else "Browser check missing target"
+        if failure:
+            self.failures[key] = failure
+        else:
+            self.failures.pop(key, None)
+        issues = data.get("issues")
+        reported = data.get("issue_count")
+        count = max(len(issues) if isinstance(issues, list) else 0, reported if type(reported) is int else 0)
+        if count:
+            self.findings.add(key)
+        else:
+            self.findings.discard(key)
+        return count, failure
+
+    def summary(self) -> str:
+        if self.pending:
+            return "Browser check pending for " + page_labels(self.pending)
+        if self.findings:
+            return "Browser findings remain on " + page_labels(self.findings)
+        return ""
 
 
 @dataclass
 class SessionEvidence:
+    cwd: str = ""
+    pages: PageChecks = field(default_factory=PageChecks)
     files: dict[str, None] = field(default_factory=dict)
     commands: list[str] = field(default_factory=list)
     last_edit: int | None = None
@@ -19,6 +88,9 @@ class SessionEvidence:
     _changes: list[str] = field(default_factory=list)
     _failures: dict[str, tuple[int, str, str]] = field(default_factory=dict)
     _last_classification: tuple[str, dict] | None = None
+
+    def summary(self) -> str:
+        return self.pages.summary() or self.status
 
     def unresolved(self, *, digest: bool = False) -> list[str]:
         """The last observation per open check, bounded independently of log volume."""
@@ -35,9 +107,11 @@ class SessionEvidence:
 
     def observe(self, tool: str, args: dict[str, Any], data: dict[str, Any]) -> None:
         if tool == "web_inspect":
-            target = args.get("target") or data.get("target")
+            target = args.get("target") or data.get("target") or data.get("url")
             if target and data:
-                self._outcome(f"browser {target}", browser_failure(data))
+                key = page_key(str(target), self.cwd)
+                _, failure = self.pages.inspect(key, data)
+                self._outcome(f"browser {key}", failure)
             return
         paths = edited_paths(tool, args, data)
         runs = data.get("commands_run") if tool == "code_mode" else None
@@ -50,6 +124,10 @@ class SessionEvidence:
             runs = [data if tool == "terminal" else data.get("verification")]
 
         if paths or data.get("savepoint_rollbacks"):
+            restores = data.get("savepoint_rollbacks")
+            for path in paths + (restores if isinstance(restores, list) else []):
+                if isinstance(path, str) and path.lower().endswith((".html", ".htm")):
+                    self.pages.edit(page_key(path, self.cwd))
             self.last_edit = len(self.commands)
             self.files.update(dict.fromkeys(paths))
             self._changes.extend(paths)

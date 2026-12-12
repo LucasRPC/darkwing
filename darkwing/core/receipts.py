@@ -73,7 +73,8 @@ def browser_failure(data: dict[str, Any]) -> str:
         items = data.get(key)
         if items:
             return str(items[0] if isinstance(items, list) else items) or "Browser error"
-    measured = "issue_count" in data or ("console_errors" in data and "failed_requests" in data)
+    measured = (type(data["issue_count"]) is int and data["issue_count"] >= 0 if "issue_count" in data
+                else all(isinstance(data.get(k), list) for k in ("console_errors", "failed_requests")))
     if data.get("ok") is not True or not measured:
         return str(data.get("error") or "Browser check incomplete")
     return ""

@@ -400,8 +400,8 @@ def build_working_state_brief(
     unresolved = evidence.unresolved()
     if unresolved:
         lines.extend("- " + failure for failure in unresolved)
-    elif evidence.status:
-        lines.append("- Last recorded check: " + evidence.status)
+    elif status := evidence.summary():
+        lines.append("- Last recorded check: " + status)
     if evidence.recovery:
         lines.append("- " + evidence.recovery)
     if term_runs:

@@ -65,11 +65,12 @@ def extract_session_digest(
     title: str = "",
     cwd: str = "",
     max_chars: int = 1200,
+    evidence: SessionEvidence | None = None,
 ) -> tuple[str, str]:
     """Deterministically distill a session transcript into a compact, secret-redacted retrieval digest (<1ms, 0 LLM calls)."""
     goals: list[str] = []
     outcomes: list[str] = []
-    evidence = SessionEvidence()
+    evidence = evidence or SessionEvidence(cwd=cwd)
     calls: dict = {}
 
     for m in messages:
@@ -104,8 +105,8 @@ def extract_session_digest(
         parts.append(f"Title: {title.strip()[:140]}")
     if unresolved := evidence.unresolved(digest=True):
         parts.extend(unresolved)
-    elif evidence.status:
-        parts.append("Last recorded check: " + evidence.status)
+    elif status := evidence.summary():
+        parts.append("Last recorded check: " + status)
     if evidence.recovery:
         parts.append(evidence.recovery)
     edited_files = list(evidence.files)
@@ -248,6 +249,8 @@ class SessionStore:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
             if "revision" not in cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+            if "open_pages" not in cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN open_pages TEXT")
             dcols = {r[1] for r in conn.execute("PRAGMA table_info(session_digests)").fetchall()}
             if "local_only" not in dcols:
                 conn.execute("ALTER TABLE session_digests ADD COLUMN local_only INTEGER NOT NULL DEFAULT 0")
@@ -426,6 +429,7 @@ class SessionStore:
         base_message_count: Optional[int] = None,
         pending_turn_id: Optional[str] = None,
         local_only: bool = False,
+        open_pages: set[str] | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         """Return the transcript and revision from the same committed transaction."""
         now = time.time()
@@ -436,7 +440,7 @@ class SessionStore:
             if pending_turn_id is not None:
                 conn.execute("DELETE FROM pending_turns WHERE session_id=? AND turn_id=?", (session_id, pending_turn_id))
             row = conn.execute(
-                "SELECT session_id, title, revision FROM sessions WHERE session_id = ?",
+                "SELECT session_id, title, revision, open_pages FROM sessions WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
             resolved_title = title if title is not None else (row["title"] if row else "")
@@ -467,6 +471,9 @@ class SessionStore:
                     except Exception:
                         continue
             stale = expected_revision is not None and expected_revision < db_rev
+            if stale and row and row["open_pages"] and open_pages is not None:
+                # A stale client cannot certify a page edited after the shared prefix.
+                open_pages.update(json.loads(row["open_pages"]))
             if db_msgs and (stale or (expected_revision is None and to_save)):
                 if stale and _is_compacted_transcript(db_msgs) and _is_compacted_transcript(to_save):
                     # Two incompatible compactions (even if sharing a leading system message) must conflict
@@ -510,17 +517,18 @@ class SessionStore:
                         # Unmergeable stale revision -> fail safely without overwriting newer stored history!
                         raise SessionConflictError(session_id, expected_revision, db_rev)
 
+            snapshot = json.dumps(sorted(open_pages)) if open_pages is not None else None
             if row is None:
                 conn.execute(
-                    "INSERT INTO sessions (session_id, title, model, cwd, revision, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (session_id, resolved_title[:160], model, cwd, new_rev, now, now),
+                    "INSERT INTO sessions (session_id, title, model, cwd, revision, created_at, updated_at, open_pages) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (session_id, resolved_title[:160], model, cwd, new_rev, now, now, snapshot),
                 )
             else:
                 conn.execute(
                     "UPDATE sessions SET title = ?, model = COALESCE(NULLIF(?, ''), model), "
-                    "revision = ?, updated_at = ? WHERE session_id = ?",
-                    (resolved_title[:160], model, new_rev, now, session_id),
+                    "revision = ?, updated_at = ?, open_pages = ? WHERE session_id = ?",
+                    (resolved_title[:160], model, new_rev, now, snapshot, session_id),
                 )
 
             if append_from is None:
@@ -563,10 +571,12 @@ class SessionStore:
         finally:
             conn.close()
 
-    def load_messages_with_revision(self, session_id: str) -> tuple[list[dict[str, Any]], int]:
+    def load_messages_with_revision(
+        self, session_id: str, *, open_pages: set[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
         with closing(self._connect()) as conn:
             conn.execute("BEGIN")
-            srow = conn.execute("SELECT revision FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+            srow = conn.execute("SELECT revision, open_pages, cwd FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
             rev = int(srow["revision"]) if srow is not None else 0
             rows = conn.execute(
                 "SELECT payload FROM messages WHERE session_id = ? ORDER BY seq ASC",
@@ -580,6 +590,14 @@ class SessionStore:
                     out.append(val)
             except Exception:
                 continue
+        if open_pages is not None and srow:
+            if srow["open_pages"] is None:
+                # Legacy sessions have receipts but no independent snapshot.
+                evidence = SessionEvidence(cwd=srow["cwd"] or "")
+                extract_session_digest(out, evidence=evidence)
+                open_pages.update(evidence.pages.open_keys())
+            else:
+                open_pages.update(json.loads(srow["open_pages"]))
         return out, rev
 
     def load_messages(self, session_id: str) -> list[dict[str, Any]]:

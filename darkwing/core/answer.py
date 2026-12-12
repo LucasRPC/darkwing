@@ -6,9 +6,9 @@ import re
 from dataclasses import dataclass
 
 _DIRECTIVE = re.compile(
-    r"(?:^|(?<=[.!?\n]))[ \t]*(?:please\s+)?(?:(?:return|output|give|print|respond with|answer with)\s+"
+    r"(?:^|(?<=[.!?\n]))[ \t]*(?:please\s+)?(?:(?:return|output|give|print|respond with|answer(?: with)?)\s+"
     r"(?:(?:only|just)\s+)?(?:the |an? )?)?(?:raw |valid )?"
-    r"(?P<kind>json(?: object| array(?: of integers)?)?|integer|(?:reduced )?fraction(?: a/b)?)"
+    r"(?P<kind>json(?: object| array(?: of integers)?)?|identifier|integer|(?:reduced )?fraction(?: a/b)?)"
     r"(?: only)?(?:, no (?:markdown|units|explanation|prose))?(?:[.!](?=\s|$)|(?=[ \t]*(?:\n|$)))", re.I)
 _INTEGER = re.compile(r"-?(?:0|[1-9][0-9]*)")
 _FRACTION = re.compile(r"(-?[0-9]+)/([1-9][0-9]*)")
@@ -127,7 +127,7 @@ class ReplyConstraint:
             return None
         m = matches[0]
         kind = m["kind"].lower()
-        if kind.startswith("json"):
+        if kind.startswith("json") or kind == "identifier":
             return cls(kind)
         kind = "integer" if kind == "integer" else "fraction"
         task = (prompt[:m.start()] + prompt[m.end():]).strip()
@@ -214,6 +214,11 @@ class ReplyConstraint:
         if not text or len(text) > 131072:
             return text, "invalid"
         candidate = text
+        if self.kind == "identifier":
+            match = re.fullmatch(r"(\x60?)([a-zA-Z_$][a-zA-Z0-9_$]*)\1", text)
+            if not match:
+                return text, "invalid"
+            return match[2], "normalized" if match[1] else "valid"
         if self.kind == "calculation":
             # Without a format request, never strip prose or change a rounded decimal.
             if not (_INTEGER.fullmatch(text) or _FRACTION.fullmatch(text)):

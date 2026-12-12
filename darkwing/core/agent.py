@@ -452,6 +452,7 @@ class DarkwingAgent:
         self._session_base_len: int = 0
         self._turn_counter = 0
         self._last_turn_tracker: Optional[TurnEvidenceTracker] = None
+        self._open_pages: set[str] = set()
         self._last_user_prompt: str = ""
         self._last_reply: str = ""
 
@@ -643,6 +644,7 @@ class DarkwingAgent:
 
     def _reset_turn_context(self) -> None:
         self._resume_pending = False
+        self._open_pages = set()
         self._last_turn_tracker = None
         self.registry.repair_tracker = None
         self._last_user_prompt = ""
@@ -687,7 +689,8 @@ class DarkwingAgent:
         if self._recover_tool_intent:
             archive_path = default_archive_path(self.home, session_id) if self.archive_store is not None else None
             self.session_store.recover_interrupted(session_id, archive_path=archive_path)
-        msgs, rev = self.session_store.load_messages_with_revision(session_id)
+        open_pages: set[str] = set()
+        msgs, rev = self.session_store.load_messages_with_revision(session_id, open_pages=open_pages)
         if not msgs:
             return False
         meta = self.session_store.get_session(session_id)
@@ -708,6 +711,7 @@ class DarkwingAgent:
         self._session_revision = rev
         self._session_base_len = len(self.messages)
         self._reset_turn_context()
+        self._open_pages = open_pages
         if saved_cwd:
             self._bind_workspace_cwd(saved_cwd)
         self._switch_archive_store(session_id)
@@ -1119,9 +1123,7 @@ class DarkwingAgent:
             # Don't stream an unsupported completion before the evidence gate
             # has reviewed it. Tool activity and reasoning still stream live.
             tracker = self._last_turn_tracker
-            hold_reply = bool(tracker and (tracker.reply_constraint or tracker.verification_gap() or (
-                tracker.browser_observations and tracker.browser_observations[-1].get("issue_count")
-            )))
+            hold_reply = bool(tracker and (tracker.reply_constraint or tracker.reply_gap() or tracker.pages.findings))
             try:
                 for chunk in stream:
                     if cancel_event.is_set():
@@ -1258,6 +1260,7 @@ class DarkwingAgent:
             and is_greenfield_build(self.cwd, user_message)
         )
         tracker = TurnEvidenceTracker(cwd=self.cwd, user_prompt=user_message)
+        tracker.pages.prior = self._open_pages.copy()
         adaptive_tools = (
             env_flag("DARKWING_INLINE_ANSWERS", False) and is_loopback_primary
             and is_qwen4_model(self.settings.model) and not hybrid_router_enabled()
@@ -1536,14 +1539,14 @@ class DarkwingAgent:
                     # User switched to a new/different session mid-reply: keep this reply ONLY in its original session!
                     stats["cancelled"] = True
                     stats["session_switched"] = True
-                    partial = str(assistant_msg.get("content") or "").strip()
+                    partial = tracker.checked_reply(str(assistant_msg.get("content") or "").strip(), complete=False)
                     final_response = partial or "[Cancelled by session switch]"
                     turn_msgs.append({"role": "assistant", "content": final_response})
                     break
 
                 if self._cancel_event.is_set():
                     stats["cancelled"] = True
-                    partial = str(assistant_msg.get("content") or "").strip()
+                    partial = tracker.checked_reply(str(assistant_msg.get("content") or "").strip(), complete=False)
                     final_response = (partial + "\n[Cancelled by user]").strip()
                     turn_msgs.append({"role": "assistant", "content": final_response})
                     break
@@ -1761,7 +1764,8 @@ class DarkwingAgent:
                                 f"Fresh-Context Bug Audit still flagged issues after {audit_strikes} rounds:\n\n"
                                 f"{vres.get('report', '')}"
                             )
-                            final_response = (candidate_reply + escalation).strip()
+                            final_response = (tracker.checked_reply(candidate_reply, complete=False) + escalation).strip()
+                            assistant_msg["content"] = final_response
                             break
                     final_response = tracker.checked_reply(
                         str(assistant_msg.get("content") or "").strip(), complete=finish_reason in ("", "stop"),
@@ -2134,6 +2138,7 @@ class DarkwingAgent:
             else:
                 stats["max_iterations_reached"] = True
                 note = f"[Stopped after reaching max_iterations={limit_iters}. Send another message to continue or adjust strategy.]"
+                last_turn_text = tracker.checked_reply(last_turn_text, complete=False)
                 final_response = f"{last_turn_text}\n\n{note}" if last_turn_text else note
         except Exception as exc:
             error_msg = str(exc)
@@ -2143,7 +2148,7 @@ class DarkwingAgent:
         if stats["cancelled"] and still_same_session:
             if not turn_msgs or turn_msgs[-1].get("role") != "assistant" or not str(turn_msgs[-1].get("content")).endswith("[Cancelled by user]"):
                 turn_msgs.append({"role": "assistant", "content": "[Cancelled by user]"})
-        if gap := tracker.verification_gap():
+        if gap := tracker.reply_gap():
             stats["verification_gap"] = gap
         if still_same_session:
             self._last_reply = final_response
@@ -2165,6 +2170,9 @@ class DarkwingAgent:
             ):
                 stats["verification"] = self.verify_last_turn()
 
+        open_pages = tracker.pages.open_keys()
+        if still_same_session:
+            self._open_pages = open_pages
         if self.session_store is not None:
             try:
                 title = user_message.strip().splitlines()[0][:120] if user_message.strip() else "Session"
@@ -2180,6 +2188,7 @@ class DarkwingAgent:
                     base_message_count=turn_base_len,
                     pending_turn_id=pending_turn_id,
                     local_only=turn_local_only,
+                    open_pages=open_pages,
                 )
                 if self._session_epoch == turn_epoch:
                     turn_msgs[:] = merged_msgs
