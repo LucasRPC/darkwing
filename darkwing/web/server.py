@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+from collections import deque
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 import json
 import os
 from pathlib import Path
-import queue
 import subprocess
 import threading
 import time
-from typing import Any, Iterator, Optional
+from typing import Any, AsyncIterator, Iterator, Optional
 from uuid import UUID
 import webbrowser
 
@@ -165,12 +166,100 @@ def _save_data_url_images(data_urls: list[str], home: Path) -> list[Path]:
     return out
 
 
+class _EventStream:
+    """One ordered SSE feed. Only adjacent pieces of the same text can share a frame."""
+
+    def __init__(self, *, peer: bool = False) -> None:
+        self._peer = peer
+        self._pending: deque[dict[str, Any]] = deque()
+        self._lock = threading.Lock()
+        self._waiting: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
+        self._chars = 0
+        self._closed = False
+
+    def _notify_locked(self) -> None:
+        if self._waiting:
+            loop, event = self._waiting
+            self._waiting = None
+            loop.call_soon_threadsafe(event.set)
+
+    def put(self, event: dict[str, Any] | None) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            if event is None:
+                self._closed = True
+                self._notify_locked()
+                return
+            if event["type"] in ("token", "reasoning"):
+                # Never mutate the payload shared with the POST and other tabs.
+                text = event["text"]
+                tail = self._pending[-1] if self._pending else None
+                if (tail and tail["type"] == event["type"] and tail["turn_id"] == event["turn_id"]
+                        and self._chars + len(text) <= 8192):
+                    tail["text"].append(text)
+                    self._chars += len(text)
+                    return
+                event = {**event, "text": [text]}
+                self._chars = len(text)
+            if self._peer and len(self._pending) >= 2048:
+                # A stalled observer must not block inference or silently show a partial success.
+                event = {"type": "error", "message": "Live feed fell behind. Reopen the session for the full reply."}
+                self._closed = True
+            self._pending.append(event)
+            self._notify_locked()
+
+    async def frames(self) -> AsyncIterator[str]:
+        # A connected browser should not occupy a worker thread between tokens.
+        loop = asyncio.get_running_loop()
+        next_frame = 0.0
+        previous = None
+        while True:
+            with self._lock:
+                if not self._pending and self._closed:
+                    return
+                idle = not self._pending
+                delay = 0.0
+                if idle:
+                    delay = 15.0 if self._peer else None
+                elif (len(self._pending) == 1 and not self._closed and next_frame
+                        and self._pending[0]["type"] == previous):
+                    # The first piece is immediate. A tool, usage, error or end
+                    # wakes the consumer early. Never hold a lock across yield.
+                    delay = next_frame - loop.time()
+                if delay is None or delay > 0:
+                    ready = asyncio.Event()
+                    self._waiting = loop, ready
+                    item = None
+                else:
+                    item = self._pending.popleft()
+            if item is None:
+                try:
+                    async with asyncio.timeout(delay):
+                        await ready.wait()
+                except TimeoutError:
+                    if idle:
+                        yield ": keepalive\n\n"
+                finally:
+                    with self._lock:
+                        self._waiting = None
+                continue
+            previous = item["type"]
+            if previous in ("token", "reasoning"):
+                item["text"] = "".join(item["text"])
+                next_frame = loop.time() + 1 / 60
+            else:
+                next_frame = 0.0
+            yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+
+
 _INDEX_HTML = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>Darkwing Local UI</title>
+<link rel="icon" href="data:,">
 <style>
   :root { --bg:#0d1117; --panel:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --green:#3fb950; --red:#f85149; --purple:#bc8cff; }
   * { box-sizing:border-box; }
@@ -210,6 +299,8 @@ _INDEX_HTML = r"""<!doctype html>
   .row { display:flex; gap:8px; align-items:flex-end; }
   textarea { flex:1; min-height:48px; max-height:180px; resize:vertical; background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:10px; font:inherit; }
   textarea:focus { outline:none; border-color:var(--accent); }
+  textarea::placeholder { color:#a6b6c9; }
+  #engineSelect { border:1px solid var(--border); color:var(--text); background:var(--bg); padding:5px; border-radius:6px; }
   .sess { font-size:12px; padding:7px 8px; border-radius:6px; cursor:pointer; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .sess:hover { background:#21262d; color:var(--text); }
   #sessions { flex:1; overflow-y:auto; display:flex; flex-direction:column; gap:4px; }
@@ -340,7 +431,7 @@ _INDEX_HTML = r"""<!doctype html>
   <div id="composer">
     <div id="thumbs"></div>
     <div class="row">
-      <textarea id="inp" placeholder="Ask Darkwing... (Ctrl+V to paste screenshots, drag-and-drop images, Enter to send, Shift+Enter for newline)"></textarea>
+      <textarea id="inp" aria-label="Message Darkwing" placeholder="Message Darkwing" title="Enter to send, Shift+Enter for a new line. Paste or drop images."></textarea>
       <input type="file" id="filePicker" accept="image/*" multiple style="display:none"/>
       <button onclick="document.getElementById('filePicker').click()">+ Image</button>
       <button class="danger" id="stopBtn" onclick="cancelTurn()" style="display:none">Stop</button>
@@ -444,7 +535,7 @@ function ensureBubble(turn) {
   reasonBox.style.display = 'none';
   reasonBox.open = true;
   const reasonSummary = document.createElement('summary');
-  reasonSummary.textContent = '💭 Thinking...';
+  reasonSummary.textContent = 'Thinking...';
   const reasonBody = document.createElement('div');
   reasonBody.className = 'reason-body';
   reasonBox.appendChild(reasonSummary);
@@ -485,19 +576,19 @@ function updateBubbleSummary(b, finished=false) {
   const parts = [];
   if (b.thoughtsCount) parts.push(`${b.thoughtsCount} thought${b.thoughtsCount === 1 ? '' : 's'}`);
   if (s.total) {
-    let t = `${s.total} tool${s.total === 1 ? '' : 's'} (${s.ok}✓`;
-    if (s.err) t += ` ${s.err}✗`;
+    let t = `${s.total} tool${s.total === 1 ? '' : 's'} (${s.ok} passed`;
+    if (s.err) t += ` ${s.err} failed`;
     t += ')';
     parts.push(t);
   }
   const detail = parts.length ? ` · ${parts.join(' · ')}` : '';
   b.reasonSummary.textContent = finished
-    ? `💭 Qwen Reasoning${detail}  (click to expand)`
-    : `💭 Thinking${detail}...`;
+    ? `Reasoning${detail}  (click to expand)`
+    : `Thinking${detail}...`;
   if (s.total) {
-    const tp = [`⚡ ${s.total} tool${s.total === 1 ? '' : 's'}`];
-    if (s.ok) tp.push(`${s.ok} ✓`);
-    if (s.err) tp.push(`${s.err} ✗`);
+    const tp = [`${s.total} tool${s.total === 1 ? '' : 's'}`];
+    if (s.ok) tp.push(`${s.ok} passed`);
+    if (s.err) tp.push(`${s.err} failed`);
     b.toolSummary.textContent = tp.join(' · ') + '  (click to expand)';
   }
 }
@@ -535,7 +626,7 @@ function applyStreamEvent(turn, ev) {
       b.curReasonSpan = document.createElement('span');
       b.reasonBody.appendChild(b.curReasonSpan);
     }
-    b.curReasonSpan.textContent += ev.text;
+    b.curReasonSpan.append(ev.text);
     updateBubbleSummary(b, false);
     if (pinReason) b.reasonBody.scrollTop = b.reasonBody.scrollHeight;
   } else if (ev.type === 'token') {
@@ -545,7 +636,7 @@ function applyStreamEvent(turn, ev) {
       b.reasonBox.open = false;
     }
     b.hasVisibleMsg = true;
-    b.bodyEl.textContent += ev.text;
+    b.bodyEl.append(ev.text);
   } else if (ev.type === 'tool') {
     if (turn.activeBubble && turn.activeBubble.hasVisibleMsg) {
       updateBubbleSummary(turn.activeBubble, true);
@@ -579,7 +670,7 @@ function applyStreamEvent(turn, ev) {
       if (b.toolState.lastRow) {
         b.toolState.lastRow.className = 'tool-row ' + (ok ? 'ok' : 'err');
         const span = b.toolState.lastRow.querySelector('.st');
-        if (span) span.textContent = ok ? '✓' : '✗';
+        if (span) span.textContent = ok ? 'OK' : 'ERR';
         if (ev.meta) b.toolState.lastRow.appendChild(document.createTextNode(`  (${ev.meta})`));
       }
       updateBubbleSummary(b, false);
@@ -785,7 +876,11 @@ async function resumeSession(sid) {
     appendMsg('assistant', `Resume failed: ${err && err.message ? err.message : String(err)}`);
   }
 }
+let checkingStatus = false, pendingStatus = false;
 async function refreshStatus() {
+  if (document.hidden) return;
+  if (checkingStatus) { pendingStatus = true; return; }
+  checkingStatus = true;
   try {
     const s = await (await fetch('/api/status')).json();
     document.getElementById('ver').textContent = 'v' + s.version;
@@ -849,7 +944,11 @@ async function refreshStatus() {
       d.onclick = () => resumeSession(row.session_id);
       sl.appendChild(d);
     }
-  } catch (e) {}
+  } catch (e) {
+  } finally {
+    checkingStatus = false;
+    if (pendingStatus) { pendingStatus = false; refreshStatus(); }
+  }
 }
 let providerCatalog = [];
 let providerAuth = {};
@@ -885,7 +984,7 @@ async function loadProvidersData() {
       const info = document.createElement('div');
       const title = document.createElement('div');
       title.style.fontWeight = '600';
-      title.textContent = (p.name === data.active_profile ? '★ ' : '') + p.name + ' — ' + p.provider + ':' + p.model;
+      title.textContent = (p.name === data.active_profile ? 'Active / ' : '') + p.name + ' — ' + p.provider + ':' + p.model;
       const sub = document.createElement('div'); sub.className = 'meta'; sub.style.margin = '2px 0 0 0';
       sub.textContent = `${p.base_url} · ${Math.round((p.context_length||0)/1024)}k ctx`;
       info.appendChild(title); info.appendChild(sub);
@@ -1010,6 +1109,7 @@ async function saveProviderForm() {
   closeProviderModal(); refreshStatus();
 }
 refreshStatus();
+document.addEventListener('visibilitychange', refreshStatus);
 setInterval(refreshStatus, 8000);
 </script>
 </body>
@@ -1034,7 +1134,7 @@ def create_app(
     dw_agent = agent or DarkwingAgent(config=cfg, home=dw_home, cwd=work_cwd, auto_init_project_md=True)
     run_lock = threading.Lock()
     sub_lock = threading.Lock()
-    subscribers: dict[queue.Queue[dict[str, Any]], Optional[UUID]] = {}
+    subscribers: dict[_EventStream, Optional[UUID]] = {}
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
@@ -1061,10 +1161,7 @@ def create_app(
             for sq, client_id in subscribers.items():
                 if origin is not None and client_id == origin:
                     continue  # This tab already receives every event on its POST response.
-                try:
-                    sq.put_nowait(ev)
-                except Exception:
-                    pass
+                sq.put(ev)
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
@@ -1072,18 +1169,14 @@ def create_app(
 
     @app.get("/api/events")
     def api_events(client_id: Optional[UUID] = None) -> StreamingResponse:
-        sq: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=2048)
+        sq = _EventStream(peer=True)
         with sub_lock:
             subscribers[sq] = client_id
 
-        def _gen():
+        async def _gen():
             try:
-                while True:
-                    try:
-                        ev = sq.get(timeout=15.0)
-                        yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
-                    except queue.Empty:
-                        yield ": keepalive\n\n"
+                async for frame in sq.frames():
+                    yield frame
             finally:
                 with sub_lock:
                     subscribers.pop(sq, None)
@@ -1093,14 +1186,16 @@ def create_app(
     @app.get("/api/status")
     def api_status() -> dict[str, Any]:
         sessions = dw_agent.session_store.list_sessions(15) if dw_agent.session_store else []
-        sts = hub.statuses()
+        sts, ports = hub.status_snapshot()
         q4_status = sts["qwen4"]
         q35_status = sts["qwen35"]
         q_status = sts["qwen"]
         s_status = sts["strata"]
         if all(st.get("state") == "off" for st in sts.values()):
-            from darkwing.runtime.llamacpp_guard import is_loopback_listening
-            if is_loopback_listening(dw_agent.settings.base_url):
+            from darkwing.runtime.llamacpp_guard import is_loopback_listening, parse_loopback_base
+            endpoint = parse_loopback_base(dw_agent.settings.base_url)
+            if (endpoint and (ports is None or endpoint[1] in ports)
+                    and is_loopback_listening(dw_agent.settings.base_url)):
                 q_status = {"state": "ready", "owned": False}
         from darkwing.runtime.local_qwen import has_managed_local_engines
 
@@ -1359,7 +1454,7 @@ def create_app(
             prompt = build_learn_prompt(raw_msg[6:].strip())
         else:
             prompt = sharpen_prompt(req.message, cwd=dw_agent.cwd, force=False) if req.sharpen else req.message
-        ev_q: queue.Queue[Optional[dict[str, Any]]] = queue.Queue()
+        ev_q = _EventStream()
         turn_id = f"t_{datetime.now().strftime('%H%M%S_%f')}"
         start_session_id = dw_agent.settings.session_id
 
@@ -1446,14 +1541,7 @@ def create_app(
 
         threading.Thread(target=_worker, daemon=True).start()
 
-        def _stream():
-            while True:
-                item = ev_q.get()
-                if item is None:
-                    break
-                yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
-
-        return StreamingResponse(_stream(), media_type="text/event-stream")
+        return StreamingResponse(ev_q.frames(), media_type="text/event-stream")
 
     return app
 

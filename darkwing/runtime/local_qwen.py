@@ -974,6 +974,10 @@ class LocalEngineHub:
             return False
 
     def statuses(self) -> dict[str, dict]:
+        return self.status_snapshot()[0]
+
+    def status_snapshot(self) -> tuple[dict[str, dict], set[int] | None]:
+        """Return managed states and the listening ports observed for this refresh only."""
         from concurrent.futures import ThreadPoolExecutor
 
         ctrls = {k: self.controller(k) for k in ENGINE_ORDER}
@@ -986,7 +990,7 @@ class LocalEngineHub:
                 else ex.submit(c.status)
                 for k, c in ctrls.items()
             }
-            return {k: fut.result() for k, fut in futs.items()}
+            return {k: fut.result() for k, fut in futs.items()}, ports
 
     def catalog(self, statuses: dict[str, dict] | None = None) -> list[dict[str, object]]:
         """Return only locally installed or currently active managed engines (clean, zero phantom entries)."""
