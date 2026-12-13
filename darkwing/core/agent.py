@@ -924,6 +924,7 @@ class DarkwingAgent:
         pinned_effort: Optional[str] = None,
         effort_sink: Optional[list[str]] = None,
         recovery_effort_override: Optional[str] = None,
+        anti_rut: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         _non_llama_providers = frozenset({
             "custom", "custom-openai", "custom-anthropic",
@@ -987,8 +988,14 @@ class DarkwingAgent:
             eb.setdefault("top_k", 20)
             api_kwargs["extra_body"] = eb
             if thinking_decision.enable_thinking:
-                api_kwargs["temperature"] = 0.3
-                api_kwargs["top_p"] = 0.90
+                if anti_rut:
+                    # Break out of deterministic repetition ruts after a loop abort or stuck-tool warning.
+                    api_kwargs["temperature"] = 0.6
+                    api_kwargs["top_p"] = 0.95
+                    api_kwargs["presence_penalty"] = 0.5
+                else:
+                    api_kwargs["temperature"] = 0.3
+                    api_kwargs["top_p"] = 0.90
             else:
                 api_kwargs["temperature"] = 0.7
                 api_kwargs["top_p"] = 0.80
@@ -1162,7 +1169,7 @@ class DarkwingAgent:
                             and (reas_chars - last_loop_check >= 256)
                         ):
                             last_loop_check = reas_chars
-                            if detect_reasoning_loop(tail_from_parts(reasoning_parts, 3000)):
+                            if detect_reasoning_loop(tail_from_parts(reasoning_parts, 9000)):
                                 loop_aborted = True
                                 break
                     tok = getattr(delta, "content", None)
@@ -1406,18 +1413,21 @@ class DarkwingAgent:
                 parse_retry = 0
                 while parse_retry < 3:
                     try:
-                        assistant_msg, usage = self._call_model(
-                            full_messages=full_messages,
-                            tools=tools,
-                            iteration=iteration,
-                            user_text=tracker.user_prompt,
-                            force_local_only=turn_local_only,
-                            max_tokens_override=clamped_max_tokens,
-                            allow_reasoning_loop_guard=True,
-                            pinned_effort=turn_pinned_effort,
-                            effort_sink=effort_sink,
-                            recovery_effort_override=call_recovery_effort,
-                        )
+                        call_kw: dict[str, Any] = {
+                            "full_messages": full_messages,
+                            "tools": tools,
+                            "iteration": iteration,
+                            "user_text": tracker.user_prompt,
+                            "force_local_only": turn_local_only,
+                            "max_tokens_override": clamped_max_tokens,
+                            "allow_reasoning_loop_guard": True,
+                            "pinned_effort": turn_pinned_effort,
+                            "effort_sink": effort_sink,
+                            "recovery_effort_override": call_recovery_effort,
+                        }
+                        if reasoning_loop_retried or consecutive_loop_guards > 0:
+                            call_kw["anti_rut"] = True
+                        assistant_msg, usage = self._call_model(**call_kw)
                         if effort_sink:
                             turn_pinned_effort = effort_sink[-1]
                         break

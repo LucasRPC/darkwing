@@ -438,3 +438,91 @@ def test_agent_rescues_leaked_xml_tool_call_in_streaming_mode(
     assert res["final_response"] == "Found SECRET_TOKEN_42."
     assert "read_file" in res["tools_used"]
     assert turn_n == 2
+
+
+def test_detect_reasoning_loop_catches_paragraph_level_rumination_without_false_positives() -> None:
+    # A ~650-char repeating reasoning paragraph (missed by old 3K window / 6x rule) must be caught cleanly.
+    paragraph = (
+        "Let me reconsider what the service is actually checking during startup.\n"
+        "1. First it validates the configuration manifest and verifies the active IPC socket.\n"
+        "2. Second it inspects the runtime flags, environment variables, and loaded shared modules.\n"
+        "3. Third it queries the registry keys and checks the process parent chain against expected values.\n"
+        "The issue is that launching the binary directly skips the parent handshake, so we need to inspect "
+        "the initialization routine carefully and trace every branch from the entry point before patching.\n\n"
+    )
+    assert len(paragraph) > 500
+    assert detect_reasoning_loop(paragraph * 5) is True
+
+    # Genuine deep 15K-char reasoning exploring distinct steps must NEVER false-positive.
+    deep_healthy = "\n".join(
+        f"Step {i:03d}: Inspecting module_{i}.py function handle_request_{i}() with edge case "
+        f"timeout={i * 17}ms and buffer_cap={1024 + i * 31} bytes; verifying invariant #{i * 3 + 7}."
+        for i in range(110)
+    )
+    assert len(deep_healthy) > 12000
+    assert detect_reasoning_loop(deep_healthy) is False
+
+
+def test_qwen4_anti_rut_sampling_bumps_temperature_and_presence_penalty_on_loop_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DARKWING_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("DARKWING_EXACT_LOCAL_ADMISSION", "0")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    seen_calls: list[dict] = []
+    paragraph = (
+        "Let me reconsider what the service is actually checking during startup.\n"
+        "1. First it validates the configuration manifest and verifies the active IPC socket.\n"
+        "2. Second it inspects the runtime flags, environment variables, and loaded shared modules.\n"
+        "3. Third it queries the registry keys and checks the process parent chain against expected values.\n"
+        "The issue is that launching the binary directly skips the parent handshake, so we need to inspect "
+        "the initialization routine carefully and trace every branch from the entry point before patching.\n\n"
+    )
+
+    def fake_create(**kwargs):
+        seen_calls.append(dict(kwargs))
+        if len(seen_calls) == 1:
+            chunks = [paragraph[i : i + 80] for i in range(0, len(paragraph), 80)] * 8
+            return iter([
+                SimpleNamespace(
+                    usage=None,
+                    choices=[SimpleNamespace(finish_reason=None, delta=SimpleNamespace(reasoning_content=c, content=None, tool_calls=None))],
+                )
+                for c in chunks
+            ])
+        return iter([
+            SimpleNamespace(
+                usage=SimpleNamespace(prompt_tokens=80, completion_tokens=10),
+                choices=[SimpleNamespace(finish_reason="stop", delta=SimpleNamespace(reasoning_content="Fresh angle.", content="Solved cleanly.", tool_calls=None))],
+            )
+        ])
+
+    agent = DarkwingAgent(
+        cwd=str(ws),
+        base_url="http://127.0.0.1:8084/v1",
+        api_key="local-only",
+        model="swift-qwen4-35b-a3b-miniplus-abliterated",
+        on_token=lambda _t: None,
+    )
+    agent.settings.thinking_effort = "xhigh"
+    agent.settings.enable_thinking = True
+    monkeypatch.setattr(agent._client.chat.completions, "create", fake_create)
+    try:
+        res = agent.run("Analyze the root cause deeply.")
+    finally:
+        agent.close()
+
+    assert res["final_response"] == "Solved cleanly."
+    assert res["reasoning_loop_aborts"] == 1
+    assert len(seen_calls) == 2
+    # Clean first call keeps proven temp=0.3 and no presence_penalty
+    assert seen_calls[0]["temperature"] == 0.3
+    assert "presence_penalty" not in seen_calls[0]
+    # Loop-recovery retry switches to anti-rut sampling so it breaks out of deterministic loops
+    assert seen_calls[1]["temperature"] == 0.6
+    assert seen_calls[1]["top_p"] == 0.95
+    assert seen_calls[1]["presence_penalty"] == 0.5
+

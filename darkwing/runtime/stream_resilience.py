@@ -60,11 +60,12 @@ def tail_from_parts(parts: list[str], max_chars: int = 3000) -> str:
 def detect_reasoning_loop(reas_tail: str) -> bool:
     """Detect pathological repetition loops in a sliding window of reasoning text.
 
-    Triggers when either:
-    - The last 1,500 chars compress with zlib (level 1) to ratio < 0.14
-      (extreme short-period repetition), OR
-    - Any 64-char slice with >= 32 non-whitespace chars repeats >= 6 times
-      inside the last 3,000 chars (longer sentence/paragraph rumination).
+    Triggers when any of the following hold:
+    - Repeated stalled arithmetic equations (`stalled_calculation`), OR
+    - Short-period collapse: last 1,500 chars compress with zlib (level 1) to ratio < 0.14, OR
+    - Medium-period rumination: any 64-char slice (>= 32 non-ws) repeats >= 6 times in the last 3,000 chars, OR
+    - Paragraph-level loop (period 150-2,000 chars): any 128-char slice (>= 80 non-ws) repeats >= 4 times
+      in the last 9,000 chars.
     """
     if not reas_tail or len(reas_tail) < 384:
         return False
@@ -88,6 +89,21 @@ def detect_reasoning_loop(reas_tail: str) -> bool:
             if len("".join(sub.split())) < 32:
                 continue
             if win.count(sub) >= 6:
+                return True
+    # Paragraph-level rumination detector (catches 150-2,000 char repeating blocks missed by 3K window
+    # without false-positiving on legitimate structured/enumerated reasoning tables).
+    wide = reas_tail[-9000:]
+    if len(wide) >= 128 * 4:
+        seen_wide: set[str] = set()
+        w_limit = len(wide) - 127
+        for idx in range(0, w_limit, 64):
+            sub = wide[idx : idx + 128]
+            if sub in seen_wide:
+                continue
+            seen_wide.add(sub)
+            if len("".join(sub.split())) < 80:
+                continue
+            if wide.count(sub) >= 4:
                 return True
     return False
 
