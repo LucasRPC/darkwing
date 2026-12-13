@@ -21,6 +21,7 @@ from typing import Any, Optional
 
 from darkwing.core.receipts import LESSON_FOOTER, edited_paths, failed
 from darkwing.core.receipts import decode_tool_receipt as decode_tool_receipt
+from darkwing.tools.file_safety import redact_secrets
 
 _ERROR_LINE_RE = re.compile(
     r"(ERROR|CRITICAL|FATAL|WARN|Traceback|Exception|Error:|FAIL|AssertionError|Segmentation fault|SEH:)",
@@ -191,6 +192,9 @@ class SQLiteMMUStore:
         self._last_thermostat_event_id: int = 0
         self._read_files: set[str] = set()
         self._provenance_warnings: dict[str, list[dict[str, str]]] = {}
+        self._session_generation: int = 0
+        self._local_only: bool = False
+        self._workspace_cwd: str = ""
         self.stats: dict[str, Any] = {
             "blobs_paged": 0,
             "chars_saved_by_paging": 0,
@@ -227,6 +231,8 @@ class SQLiteMMUStore:
         scols = {r[1] for r in self._scar_conn.execute("PRAGMA table_info(scar_tissue)").fetchall()}
         if "source" not in scols:
             self._scar_conn.execute("ALTER TABLE scar_tissue ADD COLUMN source TEXT NOT NULL DEFAULT 'seed'")
+        if "cwd" not in scols:
+            self._scar_conn.execute("ALTER TABLE scar_tissue ADD COLUMN cwd TEXT NOT NULL DEFAULT ''")
         now = time.time()
         for sid, rx, lesson in DEFAULT_SCARS:
             self._scar_conn.execute(
@@ -306,6 +312,25 @@ class SQLiteMMUStore:
                 self._read_files.add(norm)
         return conn
 
+    @property
+    def session_generation(self) -> int:
+        with self._lock:
+            return self._session_generation
+
+    def set_local_only(self, local_only: bool) -> None:
+        with self._lock:
+            self._local_only = bool(local_only)
+
+    def set_workspace_cwd(self, cwd: str) -> None:
+        norm = ""
+        if cwd:
+            try:
+                norm = str(Path(cwd).resolve()).replace("\\", "/").rstrip("/").lower()
+            except OSError:
+                norm = str(cwd).replace("\\", "/").rstrip("/").lower()
+        with self._lock:
+            self._workspace_cwd = norm
+
     def switch_session_db(self, session_db_path: Optional[Path]) -> None:
         """Reconnect this MMU to a different per-session SQLite store without wiping the previous one."""
         with self._lock:
@@ -314,6 +339,7 @@ class SQLiteMMUStore:
             except Exception:
                 pass
             self._session_db_path = Path(session_db_path) if session_db_path is not None else None
+            self._session_generation += 1
             self._scar_session_hits.clear()
             self._fail_sig_counts.clear()
             self._pending_failure = None
@@ -322,14 +348,27 @@ class SQLiteMMUStore:
             self._conn = self._open_session_conn_locked(self._session_db_path)
 
     def hydrate_blobs_into(self, code_mode_ns: Optional[dict[str, Any]]) -> int:
-        """Load all persisted RAM blobs for the active session into code_mode's namespace."""
+        """Register persisted RAM blobs lazily (zero eager RAM spike on resume) when supported."""
         if code_mode_ns is None:
             return 0
         with self._lock:
-            rows = self._conn.execute("SELECT handle, content FROM ram_blobs").fetchall()
+            handles = [str(r[0]) for r in self._conn.execute("SELECT handle FROM ram_blobs ORDER BY rowid ASC").fetchall()]
+        attach = getattr(code_mode_ns, "attach_blob_loader", None)
+        if callable(attach):
+            attach(self.get_blob, handles)
+            return len(handles)
+        # Fallback for plain dicts: load within an 8 MiB budget (newest first)
+        with self._lock:
+            rows = self._conn.execute("SELECT handle, content FROM ram_blobs ORDER BY rowid DESC").fetchall()
+        budget = 8 * 1024 * 1024
+        used = 0
         count = 0
         for handle, content in rows:
-            code_mode_ns[str(handle)] = str(content)
+            text = str(content)
+            if used + len(text) > budget and count > 0:
+                break
+            code_mode_ns[str(handle)] = text
+            used += len(text)
             count += 1
         return count
 
@@ -348,6 +387,7 @@ class SQLiteMMUStore:
             self._conn.execute("DELETE FROM edited_files")
             self._conn.execute("DELETE FROM read_files")
             self._conn.commit()
+            self._session_generation += 1
             self._blob_seq = 0
             self._scar_session_hits.clear()
             self._fail_sig_counts.clear()
@@ -449,6 +489,11 @@ class SQLiteMMUStore:
             }
             return
 
+        # Never persist auto-mined lessons from local-only sessions into shared scar_tissue.sqlite3
+        if self._local_only:
+            self._pending_failure = None
+            return
+
         # Recovery check: same tool+target succeeded shortly after a recurring (>=2x) failure
         pf = self._pending_failure
         if pf is None:
@@ -497,15 +542,17 @@ class SQLiteMMUStore:
                 fix_hint = str(args.get("command") or "").strip()[:110]
             elif tool in ("patch", "write_file"):
                 fix_hint = f"updated {args.get('path') or target_key}"
-        scar_id = "auto_" + hashlib.sha1(pf["sig_key"].encode("utf-8", "ignore")).hexdigest()[:12]
+        safe_err, _ = redact_secrets(pf["first_err"][:95])
+        safe_hint, _ = redact_secrets(fix_hint or target_key)
+        scar_id = "auto_" + hashlib.sha1(f"{self._workspace_cwd}|{pf['sig_key']}".encode("utf-8", "ignore")).hexdigest()[:12]
         lesson = (
-            f"Auto-mined ({tool}): recurring `{pf['first_err'][:95]}` — "
-            f"avoid repeating the failed pattern; working recovery used: `{fix_hint or target_key}`."
+            f"Auto-mined ({tool}): recurring `{safe_err}` — "
+            f"avoid repeating the failed pattern; working recovery used: `{safe_hint}`."
         )
         self._scar_conn.execute(
-            "INSERT OR REPLACE INTO scar_tissue (id, trigger_regex, lesson, source, created_at) "
-            "VALUES (?, ?, ?, 'auto', ?)",
-            (scar_id, trigger_rx, lesson, time.time()),
+            "INSERT OR REPLACE INTO scar_tissue (id, trigger_regex, lesson, source, cwd, created_at) "
+            "VALUES (?, ?, ?, 'auto', ?, ?)",
+            (scar_id, trigger_rx, lesson, self._workspace_cwd, time.time()),
         )
         # Enforce bounded auto-scar cap via LRU eviction
         auto_rows = self._scar_conn.execute(
@@ -586,9 +633,12 @@ class SQLiteMMUStore:
         result_str: str,
         *,
         code_mode_ns: Optional[dict[str, Any]] = None,
+        expected_generation: Optional[int] = None,
     ) -> str:
         """Record tool telemetry, auto-page huge outputs to code_mode RAM, and stream matching scars."""
         with self._lock:
+            if expected_generation is not None and expected_generation != self._session_generation:
+                return result_str
             return self._intercept_locked(tool, raw_args, result_str, code_mode_ns=code_mode_ns)
 
     def _intercept_locked(
@@ -648,7 +698,11 @@ class SQLiteMMUStore:
             # Include both structured error text AND raw head so scars match JSON-encoded exceptions cleanly
             err_hay = "\n".join(err_lines)
             haystack = file_path if source_read else f"{file_path}\n{first_err}\n{err_hay}\n{result_str[:16000]}"
-            rows = self._scar_conn.execute("SELECT id, trigger_regex, lesson FROM scar_tissue").fetchall()
+            rows = self._scar_conn.execute(
+                "SELECT id, trigger_regex, lesson FROM scar_tissue "
+                "WHERE source = 'seed' OR cwd = '' OR cwd = ?",
+                (self._workspace_cwd,),
+            ).fetchall()
             for sid, rx, lesson in rows:
                 if self._scar_session_hits.get(sid, 0) >= self.max_hits_per_scar:
                     continue
@@ -703,7 +757,14 @@ class SQLiteMMUStore:
                     (paged_handle, tool, file_path or None, result_str, len(result_str)),
                 )
                 if code_mode_ns is not None:
-                    code_mode_ns[paged_handle] = result_str
+                    attach = getattr(code_mode_ns, "attach_blob_loader", None)
+                    register = getattr(code_mode_ns, "register_paged_blob", None)
+                    if callable(attach) and getattr(code_mode_ns, "_blob_loader", None) is None:
+                        attach(self.get_blob)
+                    if callable(register):
+                        register(paged_handle, result_str)
+                    else:
+                        code_mode_ns[paged_handle] = result_str
                 execution_output = tool in ("code_mode", "terminal") and isinstance(parsed.get("output"), str)
                 preview_text = result_str
                 if native_read:
@@ -828,7 +889,7 @@ class SQLiteMMUStore:
         )
         return out_str
 
-    def compile_world_state(self, goal_text: str = "") -> str:
+    def compile_world_state(self, goal_text: str = "", *, max_chars: int = 2_400) -> str:
         """Deterministically compile factual world state, dead-end ledger, and active RAM handles."""
         with self._lock:
             edited: list[str] = []
@@ -858,7 +919,11 @@ class SQLiteMMUStore:
             parts = ["[Deterministic SQLite World-State]"]
             if goal_text.strip():
                 parts.append(f"Goal: {goal_text.strip()[:700]}")
-            parts.append(f"Modified files: {', '.join(edited) if edited else '(none yet)'}")
+            if len(edited) > 24:
+                omitted = len(edited) - 24
+                parts.append(f"Modified files ({len(edited)} total; {omitted} earlier omitted): {', '.join(edited[-24:])}")
+            else:
+                parts.append(f"Modified files: {', '.join(edited) if edited else '(none yet)'}")
             if dead_ends:
                 parts.append("Dead-End Ledger (historical failures; check later outcomes):")
                 for eid, tool, ap, el in reversed(dead_ends):
@@ -881,4 +946,8 @@ class SQLiteMMUStore:
                         parts.append(f"  - {ls}")
 
             self.stats["world_state_compiles"] += 1
-            return "\n".join(parts)
+            text = "\n".join(parts)
+            cap = max(400, int(max_chars))
+            if len(text) > cap:
+                text = text[: cap - 3] + "..."
+            return text

@@ -128,24 +128,38 @@ def _same_process(pid: int, created: float) -> bool:
         return False
 
 
-def _terminate_tree(pid: int) -> None:
+def _terminate_tree(pid: int) -> bool:
+    """Terminate a process tree and return True only once the root process is confirmed gone."""
     try:
         parent = psutil.Process(pid)
+    except psutil.NoSuchProcess:
+        return True
+    except psutil.Error:
+        return not psutil.pid_exists(pid)
+    try:
         children = parent.children(recursive=True)
-        for ch in reversed(children):
-            try:
-                ch.terminate()
-            except psutil.Error:
-                pass
+    except psutil.Error:
+        children = []
+    for ch in reversed(children):
+        try:
+            ch.terminate()
+        except psutil.Error:
+            pass
+    try:
         parent.terminate()
-        gone, alive = psutil.wait_procs([*children, parent], timeout=5)
-        for p in alive:
-            try:
-                p.kill()
-            except psutil.Error:
-                pass
+    except psutil.NoSuchProcess:
+        return True
     except psutil.Error:
         pass
+    _, alive = psutil.wait_procs([*children, parent], timeout=5)
+    for p in alive:
+        try:
+            p.kill()
+        except psutil.Error:
+            pass
+    if alive:
+        _, alive = psutil.wait_procs(alive, timeout=3)
+    return not any(p.pid == pid for p in alive) and not psutil.pid_exists(pid)
 
 
 @contextmanager
@@ -458,14 +472,19 @@ class _BaseLocalControl:
                 return self.status()
             if rec is not None:
                 _terminate_tree(rec["pid"])
-            active_path = self.state_root / "active.json"
-            try:
-                active_path.unlink(missing_ok=True)
-            except OSError:
-                pass
             deadline = time.monotonic() + float(timeout)
-            while time.monotonic() < deadline and _port_busy(self.port):
+            while time.monotonic() < deadline:
+                proc_alive = rec is not None and _same_process(rec["pid"], rec["created"])
+                if not proc_alive and not _port_busy(self.port):
+                    break
                 time.sleep(0.2)
+            proc_still_alive = rec is not None and _same_process(rec["pid"], rec["created"])
+            if not proc_still_alive:
+                active_path = self.state_root / "active.json"
+                try:
+                    active_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             return self.status()
 
 
@@ -1038,8 +1057,20 @@ class LocalEngineHub:
             if key == keep:
                 continue
             ctrl = self.controller(key)
-            if ctrl.status().get("state") in ("ready", "loading"):
-                ctrl.stop()
+            cur = ctrl.status()
+            if cur.get("state") in ("ready", "loading", "occupied"):
+                after = ctrl.stop()
+                if not isinstance(after, dict):
+                    after = ctrl.status()
+                state_after = after.get("state")
+                if state_after in ("ready", "loading", "occupied"):
+                    port = getattr(ctrl, "port", ENGINE_SPECS[key]["port"])
+                    owned = bool(after.get("owned", False))
+                    owner_hint = "managed server failed to exit" if owned else "externally owned server is still running"
+                    raise RuntimeError(
+                        f"Cannot switch to {keep}: {key} is still {state_after} on port {port} ({owner_hint}). "
+                        "Stop it first to avoid loading two local models into VRAM simultaneously."
+                    )
 
     def switch_to(self, key: str, *, agent=None, timeout: float = 240.0) -> dict:
         resolved = resolve_engine_key(key)

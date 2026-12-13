@@ -490,6 +490,22 @@ class SessionStore:
                 while lcp < limit and db_msgs[lcp] == to_save[lcp]:
                     lcp += 1
                 if 0 < lcp < len(db_msgs) and lcp < len(to_save):
+                    # Only merge verified append-only deltas; historical edits/masking before base_message_count
+                    # or a suffix that splits an assistant tool_calls -> tool exchange must conflict.
+                    prev_msg = db_msgs[lcp - 1]
+                    splits_tool_batch = to_save[lcp].get("role") == "tool" and (
+                        (prev_msg.get("role") == "assistant" and bool(prev_msg.get("tool_calls")))
+                        or prev_msg.get("role") == "tool"
+                    )
+                    if (
+                        (stale and base_message_count is not None and lcp < base_message_count)
+                        or splits_tool_batch
+                    ):
+                        raise SessionConflictError(
+                            session_id,
+                            expected_revision=int(expected_revision if expected_revision is not None else -1),
+                            actual_revision=db_rev,
+                        )
                     # Both clients started from the same prefix (works identically before AND after compaction!)
                     to_save = [*db_msgs, *to_save[lcp:]]
                 elif lcp == len(to_save) and lcp < len(db_msgs):

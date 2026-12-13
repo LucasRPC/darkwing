@@ -465,6 +465,7 @@ class DarkwingAgent:
         self._open_pages: set[str] = set()
         self._last_user_prompt: str = ""
         self._last_reply: str = ""
+        self._tainted_local_only: bool = False
 
     def switch_backend(
         self,
@@ -659,6 +660,7 @@ class DarkwingAgent:
         self.registry.repair_tracker = None
         self._last_user_prompt = ""
         self._last_reply = ""
+        self._tainted_local_only = self._history_contains_local_only_memory(self.messages)
         self.registry.active_user_prompt = ""
         self.registry.force_local_only = self._requires_local(self.messages)
         self.undo_mgr.reset()
@@ -686,6 +688,7 @@ class DarkwingAgent:
                 self.mmu.switch_session_db(self.home / "archives" / f"mmu_{self.settings.session_id}.sqlite3")
             else:
                 self.mmu.reset_session()
+            self.mmu.hydrate_blobs_into(self.registry.code_kernel._ns)
         self._last_actual_prompt_tokens = 0
         if self.memory_store is not None:
             self.memory_store.load_from_disk()
@@ -753,9 +756,38 @@ class DarkwingAgent:
         self.system_prompt = self._build_system_prompt()
         return self.skills
 
+    @staticmethod
+    def _receipt_has_local_only_memory(result_str: str) -> bool:
+        if not result_str or "local_only" not in result_str:
+            return False
+        data = decode_tool_receipt(result_str)
+        if not isinstance(data, dict):
+            return False
+        if data.get("local_only") is True:
+            return True
+        results = data.get("results")
+        if isinstance(results, list):
+            return any(isinstance(item, dict) and item.get("local_only") is True for item in results)
+        return False
+
+    @classmethod
+    def _history_contains_local_only_memory(cls, messages: list[dict[str, Any]]) -> bool:
+        for msg in messages:
+            if not isinstance(msg, dict) or msg.get("role") != "tool":
+                continue
+            content = msg.get("content")
+            if isinstance(content, str) and cls._receipt_has_local_only_memory(content):
+                return True
+        return False
+
     def _requires_local(self, messages: list[dict[str, Any]], user_message: str = "") -> bool:
-        return self._force_local_only or local_only_enforced(
-            user_message, *(m.get("content") for m in messages if isinstance(m, dict) and m.get("role") == "user")
+        return (
+            self._force_local_only
+            or self._tainted_local_only
+            or self._history_contains_local_only_memory(messages)
+            or local_only_enforced(
+                user_message, *(m.get("content") for m in messages if isinstance(m, dict) and m.get("role") == "user")
+            )
         )
 
     def _primary_policy_error(self, requires_local: bool) -> str:
@@ -1263,11 +1295,15 @@ class DarkwingAgent:
         turn_local_only = self._requires_local(turn_msgs, user_message)
         self.registry.active_user_prompt = user_message
         self.registry.force_local_only = turn_local_only
-        # Privacy boundary: local-only digests may ONLY be retrieved when this turn cannot send data to a cloud endpoint.
+        # Privacy boundary: local-only digests may ONLY be retrieved on a verified local primary (never Luna bridge or cloud).
         is_loopback_primary = parse_loopback_base(self.settings.base_url) is not None
+        is_real_local_primary = local_primary_available(self.settings.model, self.settings.base_url)
         self.registry.allow_local_only_memory = bool(
-            turn_local_only or (is_loopback_primary and not hybrid_router_enabled())
+            turn_local_only or (is_real_local_primary and not hybrid_router_enabled())
         )
+        if self.mmu is not None:
+            self.mmu.set_local_only(turn_local_only)
+            self.mmu.set_workspace_cwd(turn_cwd)
         self.registry.supports_vision = bool(self.settings.supports_vision)
         self._turn_counter += 1
         self.undo_mgr.begin_turn(f"turn-{self._turn_counter}", label=user_message[:100])
@@ -1851,8 +1887,17 @@ class DarkwingAgent:
                 def stopped() -> bool:
                     return self._cancel_event.is_set() or self._session_epoch != turn_epoch
 
+                def _safe_dispatch(tool_name: str, tool_raw_args: Any) -> str:
+                    try:
+                        return self.registry.dispatch(tool_name, tool_raw_args)
+                    except Exception as exc:
+                        return json.dumps(
+                            {"error": f"Tool `{tool_name}` failed ({type(exc).__name__}): {exc}"},
+                            ensure_ascii=False,
+                        )
+
                 def read_if_active(item):
-                    return None if stopped() else self.registry.dispatch(item[1], item[2])
+                    return None if stopped() else _safe_dispatch(item[1], item[2])
 
                 results_list = []
                 if all_read_only and not stopped():
@@ -1937,12 +1982,12 @@ class DarkwingAgent:
                             token = patch_receipt_sink.set(functools.partial(self.session_store.record_patch_receipt, pending_turn_id))
                             prepared_token = prepared_write_journal.set(functools.partial(self.session_store.journal_prepared_write, pending_turn_id))
                             try:
-                                result_str = self.registry.dispatch(tname, raw_args)
+                                result_str = _safe_dispatch(tname, raw_args)
                             finally:
                                 prepared_write_journal.reset(prepared_token)
                                 patch_receipt_sink.reset(token)
                         else:
-                            result_str = self.registry.dispatch(tname, raw_args)
+                            result_str = _safe_dispatch(tname, raw_args)
                     stats["tools_used"].append(tname)
                     # Record real evidence + check for semantic repetition loop
                     if tname == "tool_call":
@@ -1953,6 +1998,13 @@ class DarkwingAgent:
                         inner_args = parsed_args
                     if not isinstance(inner_args, dict):
                         inner_args = {}
+                    if inner_name == "memory" and self._receipt_has_local_only_memory(result_str):
+                        turn_local_only = True
+                        if self._session_epoch == turn_epoch:
+                            self._tainted_local_only = True
+                            self.registry.force_local_only = True
+                            if self.mmu is not None:
+                                self.mmu.set_local_only(True)
                     if scope:
                         scope.observe(result_str, self.cwd)
                     loop_note = tracker.record_tool_result(inner_name, inner_args, result_str)
@@ -2193,6 +2245,36 @@ class DarkwingAgent:
         except Exception as exc:
             error_msg = str(exc)
             final_response = f"Error: {error_msg}"
+            # Never persist an assistant tool_calls batch without matching role="tool" receipts!
+            for idx_m in range(len(turn_msgs) - 1, -1, -1):
+                msg_m = turn_msgs[idx_m]
+                if not isinstance(msg_m, dict):
+                    continue
+                role_m = msg_m.get("role")
+                if role_m == "tool":
+                    continue
+                if role_m == "assistant" and msg_m.get("tool_calls"):
+                    answered = {
+                        str(m.get("tool_call_id") or "")
+                        for m in turn_msgs[idx_m + 1 :]
+                        if isinstance(m, dict) and m.get("role") == "tool"
+                    }
+                    for tc_m in msg_m.get("tool_calls") or []:
+                        if not isinstance(tc_m, dict):
+                            continue
+                        tid_m = str(tc_m.get("id") or "")
+                        if tid_m and tid_m not in answered:
+                            fn_m = tc_m.get("function") or {}
+                            turn_msgs.append({
+                                "role": "tool",
+                                "tool_call_id": tid_m,
+                                "name": str(fn_m.get("name") or "tool"),
+                                "content": json.dumps(
+                                    {"error": f"Turn aborted before tool result could be recorded: {error_msg}"},
+                                    ensure_ascii=False,
+                                ),
+                            })
+                break
 
         still_same_session = self._session_epoch == turn_epoch
         if stats["cancelled"] and still_same_session:

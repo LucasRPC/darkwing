@@ -97,8 +97,8 @@ def micro_compact_superseded_reads(
     if not micro_compact_enabled() or len(messages) <= protect_tail + 1:
         return MicroCompactResult(messages, 0, 0, ())
 
-    calls = _tool_call_index(messages)
     cutoff = max(0, len(messages) - max(0, int(protect_tail)))
+    pending_calls: dict[str, tuple[str, dict[str, Any]]] = {}
 
     # Decode a replacement only when there is an older, foldable observation.
     pending_paths: set[str] = set()
@@ -106,10 +106,16 @@ def micro_compact_superseded_reads(
     read_entries: list[tuple[int, tuple[str, ...], str, int]] = []  # (msg_idx, norm_paths, display_label, len)
 
     for idx, msg in enumerate(messages):
-        if not isinstance(msg, dict) or msg.get("role") != "tool":
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "assistant" and msg.get("tool_calls"):
+            pending_calls.update(_tool_call_index([msg]))
+            continue
+        if role != "tool":
             continue
         tid = str(msg.get("tool_call_id") or "")
-        tname, args = calls.get(tid, (str(msg.get("name") or ""), {}))
+        tname, args = pending_calls.pop(tid, (str(msg.get("name") or ""), {}))
         content = msg.get("content")
         if not isinstance(content, str):
             continue
@@ -193,21 +199,27 @@ def mask_aged_observations(
     if cutoff <= 1:
         return MicroCompactResult(messages, 0, 0, ())
 
-    calls = _tool_call_index(messages)
+    pending_calls: dict[str, tuple[str, dict[str, Any]]] = {}
     updated = list(messages)
     pending: list[tuple[int, str, str, str]] = []
 
     for idx in range(cutoff):
         msg = messages[idx]
-        if not isinstance(msg, dict) or msg.get("role") != "tool":
+        if not isinstance(msg, dict):
             continue
+        role = msg.get("role")
+        if role == "assistant" and msg.get("tool_calls"):
+            pending_calls.update(_tool_call_index([msg]))
+            continue
+        if role != "tool":
+            continue
+        tid = str(msg.get("tool_call_id") or "")
+        tname, args = pending_calls.pop(tid, (str(msg.get("name") or "tool"), {}))
         content = msg.get("content")
         if not isinstance(content, str) or len(content) < min_item_chars:
             continue
         if content.startswith(_STUB_PREFIXES):
             continue
-        tid = str(msg.get("tool_call_id") or "")
-        tname, args = calls.get(tid, (str(msg.get("name") or "tool"), {}))
         # Never mask pinned instruction docs
         if tname == "read_file" and any(k in content[:300] for k in ("SKILL.md", "DARKWING.md", "REVIEW.md")):
             continue
@@ -341,6 +353,7 @@ def build_working_state_brief(
     failed_attempts: list[str] = []
     digests: list[str] = []
     memory_notes: list[str] = []
+    carried_checks: list[str] = []
 
     for msg in messages:
         if not isinstance(msg, dict):
@@ -348,18 +361,38 @@ def build_working_state_brief(
         role = msg.get("role")
         if role == "assistant" and msg.get("tool_calls"):
             calls.update(_tool_call_index([msg]))
-        elif role == "user" and not mmu_snapshot:
+        elif role == "user":
             txt = _extract_text(msg.get("content")).strip()
-            if txt.startswith("[Fresh-Context Bug Audit — FAIL") or txt.startswith("[Pre-Finish Verification Gate]"):
-                first_issue = next(
-                    (ln.strip()[:140] for ln in txt.splitlines()[1:] if ln.strip().startswith("-")),
-                    txt[:140].replace("\n", " "),
-                )
-                entry = f"gate/audit rejected: {first_issue}"
-                if entry not in failed_attempts:
-                    failed_attempts.append(entry)
-            elif txt and not txt.startswith("[Compacted session context]"):
-                user_goals.append(txt[:220].replace("\n", " "))
+            if txt.startswith("[Compacted session context]"):
+                # Carry forward deterministic evidence & archive handles across repeated compactions
+                for m in _ARCHIVE_DIGEST_RE.finditer(txt):
+                    d = m.group(1)[:12]
+                    if d not in digests:
+                        digests.append(d)
+                for line in txt.splitlines():
+                    s_line = line.strip()
+                    if s_line.startswith("- Archived outputs"):
+                        for h in re.findall(r"\b[0-9a-f]{12,64}\b", s_line):
+                            if h[:12] not in digests:
+                                digests.append(h[:12])
+                    elif s_line.startswith(("- Last recorded check:", "- Unresolved", "- Failed / rejected")):
+                        if s_line not in carried_checks:
+                            carried_checks.append(s_line[:180])
+                    elif not mmu_snapshot and s_line.startswith("- Goal:"):
+                        goal_txt = s_line[len("- Goal:"):].strip()
+                        if goal_txt and not user_goals:
+                            user_goals.append(goal_txt[:220])
+            elif not mmu_snapshot:
+                if txt.startswith("[Fresh-Context Bug Audit — FAIL") or txt.startswith("[Pre-Finish Verification Gate]"):
+                    first_issue = next(
+                        (ln.strip()[:140] for ln in txt.splitlines()[1:] if ln.strip().startswith("-")),
+                        txt[:140].replace("\n", " "),
+                    )
+                    entry = f"gate/audit rejected: {first_issue}"
+                    if entry not in failed_attempts:
+                        failed_attempts.append(entry)
+                elif txt:
+                    user_goals.append(txt[:220].replace("\n", " "))
         elif role == "tool":
             tid = str(msg.get("tool_call_id") or "")
             tname, args = calls.pop(tid, (str(msg.get("name") or ""), {}))
@@ -402,8 +435,13 @@ def build_working_state_brief(
         lines.extend("- " + failure for failure in unresolved)
     elif status := evidence.summary():
         lines.append("- Last recorded check: " + status)
+    elif carried_checks:
+        lines.extend(carried_checks[-3:])
     if evidence.recovery:
         lines.append("- " + evidence.recovery)
+    if digests:
+        # Place archive recall handles BEFORE routine command lists so max_chars truncation never drops them.
+        lines.append("- Archived outputs (exact bytes via read_archive): " + ", ".join(digests[-12:]))
     if term_runs:
         # Spend the existing handoff budget on open problems before routine passes.
         start = max(0, len(term_runs) - (3 if unresolved else 5))
@@ -415,8 +453,6 @@ def build_working_state_brief(
             lines.append("- After last edit: " + ("; ".join(term_runs[max(start, last_edit):]) or "no recorded commands"))
     if failed_attempts and not mmu_snapshot:
         lines.append("- Failed / rejected (do not repeat): " + "; ".join(failed_attempts[-6:]))
-    if digests:
-        lines.append("- Archived outputs (exact bytes via read_archive): " + ", ".join(digests[-8:]))
     if memory_notes:
         lines.append("- Saved memories: " + "; ".join(memory_notes[-4:]))
 

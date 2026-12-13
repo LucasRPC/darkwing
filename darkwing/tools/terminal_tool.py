@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import codecs
 import ctypes
 from dataclasses import dataclass, field
@@ -23,13 +24,24 @@ from darkwing.config import env_flag
 from darkwing.core.epoch_archive import EpochArchiveStore
 from darkwing.core.verifier import output_shows_test_failure
 from darkwing.tools.command_guard import ApprovalCallback, authorize_command
-from darkwing.tools.file_safety import resolve_safe_path
+from darkwing.tools.file_safety import redact_secrets, resolve_safe_path
 from darkwing.tools.output_distiller import distill_terminal_output
 from darkwing.tools.windows_fast_exec import build_exec_argv, find_git_bash
 
 
 _POST_EXIT_IDLE_GRACE_S = 0.15
 _POST_EXIT_MAX_DRAIN_S = 0.50
+_MAX_SERVICE_LOG_BYTES = 4 * 1024 * 1024
+_MAX_COMPLETED_JOBS = 32
+_COMPLETED_JOB_TAIL_CHARS = 16_384
+
+
+def _safe_redact(text: str) -> str:
+    """Apply secret redaction safely to any model-facing terminal text."""
+    if not text:
+        return ""
+    clean, _ = redact_secrets(text)
+    return clean
 
 if os.name == "nt":
     import msvcrt
@@ -75,12 +87,21 @@ def _start_nonblocking_pipe_reader(
     """Read raw bytes from `proc.stdout` without blocking on 4 KB buffers or inherited child pipes.
 
     Once `proc.poll() is not None`:
-    - Keeps draining immediately while bytes are present (zero truncation on burst output).
+    - Keeps draining while bytes are present, bounded strictly by `max_drain_s` (500 ms) even if a
+      detached descendant writes continuously.
     - If a detached descendant keeps the pipe open with no new bytes for `idle_grace_s` (150 ms)
       or total post-exit drain exceeds `max_drain_s` (500 ms), stops cleanly and closes `proc.stdout`
       with zero handle/thread leaks.
+    - When output exceeds `max_chars`, preserves bounded head + rolling tail buffers and tracks
+      test-failure markers incrementally so final failure summaries are never silently lost.
     """
-    state = {"detached_pipe": False}
+    state: dict[str, bool] = {
+        "detached_pipe": False,
+        "truncated": False,
+        "reported_test_failure": False,
+    }
+    head_limit = max(1024, int(max_chars) // 2)
+    tail_limit = max(1024, int(max_chars) - head_limit)
 
     def _run() -> None:
         pipe = proc.stdout
@@ -91,9 +112,72 @@ def _start_nonblocking_pipe_reader(
         except Exception:
             return
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        chars = 0
+        head_chars = 0
+        tail_chunks: deque[str] = deque()
+        tail_chars = 0
+        dropped_chars = 0
+        overlap = ""
         exit_seen_at: Optional[float] = None
         last_data_at = time.monotonic()
+
+        def _record_text(text: str) -> None:
+            nonlocal head_chars, tail_chars, dropped_chars, overlap
+            if not text:
+                return
+            if not state["reported_test_failure"]:
+                probe = overlap + text
+                if output_shows_test_failure(probe):
+                    state["reported_test_failure"] = True
+                overlap = probe[-256:]
+            if not state["truncated"]:
+                rem = head_limit - head_chars
+                if len(text) <= rem:
+                    out_buf.append(text)
+                    head_chars += len(text)
+                    return
+                if rem > 0:
+                    out_buf.append(text[:rem])
+                    head_chars += rem
+                    text = text[rem:]
+                state["truncated"] = True
+            if text:
+                if len(text) >= tail_limit:
+                    dropped_chars += tail_chars + (len(text) - tail_limit)
+                    tail_chunks.clear()
+                    kept = text[-tail_limit:]
+                    tail_chunks.append(kept)
+                    tail_chars = len(kept)
+                else:
+                    tail_chunks.append(text)
+                    tail_chars += len(text)
+                    while tail_chars > tail_limit and tail_chunks:
+                        overflow = tail_chars - tail_limit
+                        first = tail_chunks[0]
+                        if len(first) <= overflow:
+                            tail_chunks.popleft()
+                            tail_chars -= len(first)
+                            dropped_chars += len(first)
+                        else:
+                            tail_chunks[0] = first[overflow:]
+                            tail_chars -= overflow
+                            dropped_chars += overflow
+
+        def _post_exit_timed_out(*, got_data: bool) -> bool:
+            nonlocal exit_seen_at, last_data_at
+            if proc.poll() is None:
+                return False
+            now = time.monotonic()
+            if exit_seen_at is None:
+                exit_seen_at = now
+                if last_data_at < exit_seen_at:
+                    last_data_at = exit_seen_at
+            if (now - exit_seen_at) >= max_drain_s:
+                state["detached_pipe"] = True
+                return True
+            if not got_data and (now - last_data_at) >= idle_grace_s:
+                state["detached_pipe"] = True
+                return True
+            return False
 
         try:
             while True:
@@ -105,27 +189,16 @@ def _start_nonblocking_pipe_reader(
                             break
                         last_data_at = time.monotonic()
                         text = decoder.decode(chunk, final=False).replace("\r\n", "\n")
-                        if text and chars < max_chars:
-                            out_buf.append(text)
-                            chars += len(text)
+                        _record_text(text)
+                        if _post_exit_timed_out(got_data=True):
+                            break
                         continue
                     if eof:
                         break
-                    exited = proc.poll() is not None
-                    if exited:
-                        now = time.monotonic()
-                        if exit_seen_at is None:
-                            exit_seen_at = now
-                            if last_data_at < exit_seen_at:
-                                last_data_at = exit_seen_at
-                        if (now - exit_seen_at) >= max_drain_s or (now - last_data_at) >= idle_grace_s:
-                            state["detached_pipe"] = True
-                            break
-                        time.sleep(0.005)
-                    else:
-                        time.sleep(0.001)
+                    if _post_exit_timed_out(got_data=False):
+                        break
+                    time.sleep(0.005 if exit_seen_at is not None else 0.001)
                 else:
-                    exited = proc.poll() is not None
                     ready, _, _ = select.select([fd], [], [], 0.01)
                     if ready:
                         chunk = os.read(fd, 65536)
@@ -133,25 +206,24 @@ def _start_nonblocking_pipe_reader(
                             break
                         last_data_at = time.monotonic()
                         text = decoder.decode(chunk, final=False)
-                        if text and chars < max_chars:
-                            out_buf.append(text)
-                            chars += len(text)
-                        continue
-                    if exited:
-                        now = time.monotonic()
-                        if exit_seen_at is None:
-                            exit_seen_at = now
-                            if last_data_at < exit_seen_at:
-                                last_data_at = exit_seen_at
-                        if (now - exit_seen_at) >= max_drain_s or (now - last_data_at) >= idle_grace_s:
-                            state["detached_pipe"] = True
+                        _record_text(text)
+                        if _post_exit_timed_out(got_data=True):
                             break
+                        continue
+                    if _post_exit_timed_out(got_data=False):
+                        break
         except OSError:
             pass
         finally:
             tail = decoder.decode(b"", final=True).replace("\r\n", "\n")
-            if tail and chars < max_chars:
-                out_buf.append(tail)
+            _record_text(tail)
+            if state["truncated"] and tail_chunks:
+                marker = (
+                    f"\n[... terminal output truncated: {dropped_chars:,} middle chars omitted "
+                    f"(kept first {head_chars:,} + last {tail_chars:,} chars) ...]\n"
+                )
+                out_buf.append(marker)
+                out_buf.extend(tail_chunks)
             try:
                 pipe.close()
             except Exception:
@@ -262,12 +334,74 @@ def _service_tail(log: BinaryIO, limit: int = 16384) -> str:
     return log.read(limit).decode("utf-8", "replace")
 
 
+def _open_persistent_service_log() -> tuple[Any, BinaryIO]:
+    """Open a bounded-rotatable append-only temporary log pair ``(writer, reader_rw)``."""
+    if os.name == "nt" and msvcrt is not None and _k32 is not None:
+        class _SecAttrs(ctypes.Structure):
+            _fields_ = [
+                ("nLength", wintypes.DWORD),
+                ("lpSecurityDescriptor", wintypes.LPVOID),
+                ("bInheritHandle", wintypes.BOOL),
+            ]
+
+        path = os.path.join(tempfile.gettempdir(), f"dw_svc_{uuid.uuid4().hex}.log")
+        sa = _SecAttrs(ctypes.sizeof(_SecAttrs), None, True)
+        # FILE_APPEND_DATA (0x0004) forces kernel-atomic append so ftruncate(0) never creates sparse holes.
+        handle = _k32.CreateFileW(
+            path,
+            0x0004,
+            0x0001 | 0x0002 | 0x0004,
+            ctypes.byref(sa),
+            2,  # CREATE_ALWAYS
+            0x0100 | 0x04000000,  # FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE
+            None,
+        )
+        invalid = ctypes.c_void_p(-1).value
+        if handle and handle != invalid:
+            w_fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+            writer = os.fdopen(w_fd, "wb", buffering=0)
+            try:
+                r_flags = os.O_RDWR | getattr(os, "O_TEMPORARY", 0) | getattr(os, "O_BINARY", 0)
+                service_log = os.fdopen(os.open(path, r_flags), "r+b", buffering=0)
+                return writer, service_log
+            except OSError:
+                writer.close()
+                raise
+    writer = tempfile.NamedTemporaryFile(mode="ab", buffering=0, delete=os.name == "nt")
+    try:
+        flags = os.O_RDWR | getattr(os, "O_TEMPORARY", 0) | getattr(os, "O_BINARY", 0)
+        service_log = os.fdopen(os.open(writer.name, flags), "r+b", buffering=0)
+    finally:
+        if os.name != "nt":
+            try:
+                os.unlink(writer.name)
+            except OSError:
+                pass
+    return writer, service_log
+
+
+def _cap_service_log_if_needed(job: "BackgroundJob") -> None:
+    """Truncate a persistent service's append-only temp log if it exceeds `_MAX_SERVICE_LOG_BYTES`."""
+    log = job.service_log
+    if log is None:
+        return
+    try:
+        size = log.seek(0, os.SEEK_END)
+        if size > _MAX_SERVICE_LOG_BYTES:
+            tail = _service_tail(log, _COMPLETED_JOB_TAIL_CHARS)
+            if tail:
+                job.output_chunks = [tail]
+            os.ftruncate(log.fileno(), 0)
+    except OSError:
+        pass
+
+
 @dataclass
 class BackgroundJob:
     job_id: str
     command: str
     cwd: str
-    proc: subprocess.Popen
+    proc: Optional[subprocess.Popen]
     started_at: float
     session_id: str = ""
     notification: Optional[dict[str, Any]] = None
@@ -279,6 +413,10 @@ class BackgroundJob:
     finished_at: Optional[float] = None
     notified: bool = False
     service_log: Optional[BinaryIO] = None
+    deadline: Optional[float] = None
+    timeout_s: Optional[int] = None
+    timed_out: bool = False
+    archive_digest: Optional[str] = None
 
     def output(self) -> str:
         if self.service_log is not None:
@@ -333,6 +471,18 @@ class TerminalManager:
             env.setdefault("OMP_NUM_THREADS", str(min(jobs, 8)))
         return env
 
+    def _evict_completed_jobs_locked(self) -> None:
+        """Keep completed background job history bounded so long runs never leak RAM."""
+        evictable = [
+            j for j in self._jobs.values()
+            if j.done and (not j.notify or j.notified) and j.notification is None
+        ]
+        if len(evictable) <= _MAX_COMPLETED_JOBS:
+            return
+        evictable.sort(key=lambda j: j.finished_at or 0.0)
+        for old in evictable[: len(evictable) - _MAX_COMPLETED_JOBS]:
+            self._jobs.pop(old.job_id, None)
+
     def _watch_job(
         self,
         job: BackgroundJob,
@@ -340,11 +490,34 @@ class TerminalManager:
         *,
         existing_reader: Optional[threading.Thread] = None,
     ) -> None:
+        proc = job.proc
         try:
             reader = existing_reader
-            if reader is None and job.service_log is None:
-                reader, _ = _start_nonblocking_pipe_reader(job.proc, job.output_chunks)
-            job.proc.wait()
+            if reader is None and job.service_log is None and proc is not None:
+                reader, _ = _start_nonblocking_pipe_reader(proc, job.output_chunks)
+            while proc is not None and proc.poll() is None:
+                if not job.persist_on_exit and job.deadline is not None and time.monotonic() >= job.deadline:
+                    job.timed_out = True
+                    self._kill_proc_tree(proc)
+                    break
+                if job.service_log is not None:
+                    with self._lock:
+                        _cap_service_log_if_needed(job)
+                wait_slice = 0.25
+                if not job.persist_on_exit and job.deadline is not None:
+                    rem = job.deadline - time.monotonic()
+                    if rem <= 0:
+                        continue
+                    wait_slice = min(wait_slice, rem)
+                try:
+                    proc.wait(timeout=wait_slice)
+                except subprocess.TimeoutExpired:
+                    pass
+            if proc is not None:
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
             if reader is not None:
                 reader.join(timeout=_POST_EXIT_MAX_DRAIN_S + 0.5)
             with self._lock:
@@ -352,30 +525,46 @@ class TerminalManager:
                     with job.service_log as log:
                         job.service_log = None
                         job.output_chunks.append(_service_tail(log))
-            job.exit_code = int(job.proc.returncode or 0)
+            if job.timed_out:
+                job.exit_code = 124
+                if job.timeout_s is not None:
+                    job.output_chunks.append(f"\n[Command timed out after {job.timeout_s}s]")
+                else:
+                    job.output_chunks.append("\n[Command timed out]")
+            else:
+                job.exit_code = int((proc.returncode if proc is not None else 0) or 0)
         except Exception as exc:
             job.output_chunks.append(f"\n[job watcher error: {exc}]")
             job.exit_code = -1
         finally:
             job.finished_at = time.time()
+            raw = "".join(job.output_chunks)
             event = None
-            if job.notify:
-                raw = "".join(job.output_chunks)
+            digest: Optional[str] = None
+            if job.notify or (store is not None and len(raw) > _COMPLETED_JOB_TAIL_CHARS):
                 try:
                     text, digest = distill_terminal_output(job.command, raw, job.exit_code or 0, store=store)
                 except (OSError, sqlite3.Error):
-                    text, digest = raw[-4000:], None
-                event = {
-                    "job_id": job.job_id,
-                    "command": job.command,
-                    "exit_code": job.exit_code,
-                    "elapsed_s": round((job.finished_at - job.started_at), 2),
-                    "output": text,
-                    "digest": digest[:12] if digest else None,
-                }
+                    text, digest = _safe_redact(raw[-4000:]), None
+                if job.notify:
+                    event = {
+                        "job_id": job.job_id,
+                        "command": job.command,
+                        "exit_code": job.exit_code,
+                        "elapsed_s": round((job.finished_at - job.started_at), 2),
+                        "output": text,
+                        "digest": digest[:12] if digest else None,
+                    }
+                    if job.timed_out:
+                        event["timed_out"] = True
+            bounded_tail = _safe_redact(raw[-_COMPLETED_JOB_TAIL_CHARS:])
             with self._lock:
+                job.archive_digest = digest[:12] if digest else None
+                job.output_chunks = [bounded_tail] if bounded_tail else []
+                job.proc = None
                 job.notification = event
                 job.done = True
+                self._evict_completed_jobs_locked()
                 self._lock.notify_all()
 
     def drain_notifications(self, session_id: Optional[str] = None) -> list[dict[str, Any]]:
@@ -390,6 +579,8 @@ class TerminalManager:
                 events.append(job.notification)
                 job.notification = None
                 job.notified = True
+            if ready:
+                self._evict_completed_jobs_locked()
             return events
 
     def has_pending_notifying_jobs(self, session_id: Optional[str] = None) -> bool:
@@ -402,12 +593,13 @@ class TerminalManager:
         owner = self.session_id if session_id is None else session_id
         deadline = time.monotonic() + max(0.1, float(timeout))
         with self._lock:
+            cancel_ev = self.cancel_event
             while self.session_id == owner:
                 ready = self.drain_notifications(owner)
                 if ready or not self.has_pending_notifying_jobs(owner):
                     return ready
                 remaining = deadline - time.monotonic()
-                if remaining <= 0 or (self.cancel_event is not None and self.cancel_event.is_set()):
+                if remaining <= 0 or (cancel_ev is not None and cancel_ev.is_set()):
                     return []
                 self._lock.wait(min(remaining, 0.1))
             return []
@@ -421,9 +613,10 @@ class TerminalManager:
         background: bool = False,
         notify: bool = True,
         elastic_detach_s: Optional[float] = None,
+        persist: Optional[bool] = None,
     ) -> str:
         with self._lock:
-            owner, cwd, store = self.session_id, self.cwd, self.archive_store
+            owner, cwd, store, cancel_ev = self.session_id, self.cwd, self.archive_store, self.cancel_event
         cmd = (command or "").strip()
         if not cmd:
             return json.dumps({"error": "command is required"})
@@ -455,32 +648,27 @@ class TerminalManager:
             and float(timeout) > detach_after
             and not _is_sleep_only_command(cmd)
         )
-        persist = (background and not notify) or (
-            (background or can_elastic_detach) and _is_persistent_service_command(cmd)
-        )
+        if persist is None:
+            is_persistent = (background or can_elastic_detach) and _is_persistent_service_command(cmd)
+        else:
+            is_persistent = bool(persist)
         t0 = time.monotonic()
         service_log = None
         writer = None
         try:
             launch = subprocess.Popen
-            if persist:
-                # A pipe loses its reader on harness exit. A temporary file
-                # stays writable until the last inherited handle is closed.
-                writer = tempfile.NamedTemporaryFile(buffering=0, delete=os.name == "nt")
-                try:
-                    flags = os.O_RDONLY | getattr(os, "O_TEMPORARY", 0) | getattr(os, "O_BINARY", 0)
-                    service_log = os.fdopen(os.open(writer.name, flags), "rb", buffering=0)
-                finally:
-                    if os.name != "nt":
-                        os.unlink(writer.name)
+            if is_persistent:
+                # A pipe loses its reader on harness exit. An append-only temporary file
+                # stays writable until the last inherited handle closes and can be truncated safely.
+                writer, service_log = _open_persistent_service_log()
             elif os.name == "nt" and not background:
                 from darkwing.tools.windows_foreground import start_foreground
                 launch = start_foreground
             proc = launch(
                 popen_arg, cwd=run_cwd, env=env, stdin=subprocess.DEVNULL,
-                stdout=writer if persist else subprocess.PIPE,
+                stdout=writer if is_persistent else subprocess.PIPE,
                 stderr=subprocess.STDOUT, bufsize=0,
-                start_new_session=persist and os.name != "nt",
+                start_new_session=is_persistent and os.name != "nt",
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except OSError as exc:
@@ -492,7 +680,7 @@ class TerminalManager:
                 writer.close()
 
         if background:
-            eff_notify = not persist
+            eff_notify = bool(notify) and not is_persistent
             jid = f"bg_{uuid.uuid4().hex[:8]}"
             job = BackgroundJob(
                 job_id=jid,
@@ -502,7 +690,7 @@ class TerminalManager:
                 started_at=time.time(),
                 session_id=owner,
                 notify=eff_notify,
-                persist_on_exit=persist,
+                persist_on_exit=is_persistent,
                 service_log=service_log,
             )
             with self._lock:
@@ -510,7 +698,7 @@ class TerminalManager:
             threading.Thread(target=self._watch_job, args=(job, store), daemon=True).start()
             note = (
                 "Persistent background service started (will stay running after Darkwing exits; stop explicitly via process_manage if needed)."
-                if persist
+                if is_persistent
                 else (
                     "Background job started with automatic reactive completion notification. "
                     "Do independent work or end your turn without polling — you will be woken automatically when it finishes."
@@ -523,13 +711,13 @@ class TerminalManager:
                 "pid": proc.pid,
                 "status": "running",
                 "notify": eff_notify,
-                "persist_on_exit": persist,
+                "persist_on_exit": is_persistent,
                 "note": note,
             })
 
         out_buf: list[str] = []
         reader = None
-        pipe_state = {"detached_pipe": False}
+        pipe_state: dict[str, bool] = {"detached_pipe": False, "truncated": False, "reported_test_failure": False}
         if service_log is None:
             reader, pipe_state = _start_nonblocking_pipe_reader(proc, out_buf)
 
@@ -549,13 +737,14 @@ class TerminalManager:
                 except Exception:
                     pass
 
-        deadline = t0 + max(1, int(timeout))
+        eff_timeout = max(1, int(timeout))
+        deadline = t0 + eff_timeout
         detach_at = (t0 + detach_after) if can_elastic_detach else None
         timed_out = False
         cancelled = False
         elastic_detached = False
         while proc.poll() is None:
-            if self.cancel_event is not None and self.cancel_event.is_set():
+            if cancel_ev is not None and cancel_ev.is_set():
                 cancelled = True
                 _kill_tree(proc.pid)
                 break
@@ -577,7 +766,7 @@ class TerminalManager:
         if elastic_detached and proc.poll() is None:
             jid = f"bg_{uuid.uuid4().hex[:8]}"
             elapsed_now = round(time.monotonic() - t0, 2)
-            eff_notify = not persist
+            eff_notify = not is_persistent
             job = BackgroundJob(
                 job_id=jid,
                 command=cmd,
@@ -586,9 +775,11 @@ class TerminalManager:
                 started_at=time.time() - elapsed_now,
                 session_id=owner,
                 notify=eff_notify,
-                persist_on_exit=persist,
+                persist_on_exit=is_persistent,
                 service_log=service_log,
                 output_chunks=out_buf,
+                deadline=None if is_persistent else deadline,
+                timeout_s=None if is_persistent else eff_timeout,
             )
             with self._lock:
                 self._jobs[jid] = job
@@ -599,14 +790,14 @@ class TerminalManager:
                 daemon=True,
             ).start()
             with self._lock:
-                tail_so_far = job.output()[-2000:]
+                tail_so_far = _safe_redact(job.output()[-2000:])
             note_txt = (
                 f"Service still running after {elapsed_now:.1f}s — auto-detached as persistent service `{jid}` "
                 f"(pid={proc.pid}); it will stay running after Darkwing exits."
-                if persist
+                if is_persistent
                 else (
                     f"Command still running after {elapsed_now:.1f}s — auto-detached to background job `{jid}` "
-                    f"(pid={proc.pid}). To wait cleanly in ONE call (do NOT use `sleep` loops), call "
+                    f"(pid={proc.pid}; timeout={eff_timeout}s). To wait cleanly in ONE call (do NOT use `sleep` loops), call "
                     f"process_manage(action='wait', job_id='{jid}', timeout=120); or check progress via "
                     f"action='status', kill & retune if stuck, or end your turn to wait reactively."
                 )
@@ -614,7 +805,7 @@ class TerminalManager:
             return json.dumps({
                 "status": "running",
                 "elastic_detached": True,
-                "persist_on_exit": persist,
+                "persist_on_exit": is_persistent,
                 "job_id": jid,
                 "pid": proc.pid,
                 "elapsed_s": elapsed_now,
@@ -636,13 +827,13 @@ class TerminalManager:
 
         if cancelled:
             return json.dumps({
-                "output": raw_out[-1000:] + "\n[Command cancelled by user]",
+                "output": _safe_redact(raw_out[-1000:]) + "\n[Command cancelled by user]",
                 "exit_code": 130,
                 "cancelled": True,
             })
         if timed_out:
             return json.dumps({
-                "output": raw_out[-2000:] + f"\n[Command timed out after {timeout}s]",
+                "output": _safe_redact(raw_out[-2000:]) + f"\n[Command timed out after {eff_timeout}s]",
                 "exit_code": 124,
                 "timed_out": True,
             })
@@ -660,8 +851,10 @@ class TerminalManager:
             "exit_code": rc,
             "elapsed_s": round(time.monotonic() - t0, 2),
         }
-        if rc == 0 and output_shows_test_failure(raw_out):
+        if rc == 0 and (pipe_state.get("reported_test_failure") or output_shows_test_failure(raw_out)):
             payload["reported_test_failure"] = True
+        if pipe_state.get("truncated"):
+            payload["output_truncated"] = True
         if used_fast:
             payload["fast_exec"] = True
         if detached_child_pipe:
@@ -678,6 +871,7 @@ class TerminalManager:
     ) -> str:
         act = (action or "list").strip().lower()
         with self._lock:
+            cancel_ev = self.cancel_event
             if act == "list":
                 rows = [
                     {
@@ -698,33 +892,39 @@ class TerminalManager:
                 wait_deadline = time.monotonic() + wait_s
                 cancelled = False
                 while not job.done:
-                    if self.cancel_event is not None and self.cancel_event.is_set():
+                    if cancel_ev is not None and cancel_ev.is_set():
                         cancelled = True
                         break
                     rem = wait_deadline - time.monotonic()
                     if rem <= 0:
                         break
                     self._lock.wait(min(rem, 0.1))
-                raw = job.output()
+                raw = _safe_redact(job.output()[-4000:])
                 elapsed_now = round((job.finished_at or time.time()) - job.started_at, 2)
                 if job.done:
                     # Consume pending notification so the agent does not receive a duplicate event next turn.
                     job.notification = None
                     job.notified = True
-                    return json.dumps({
+                    res_payload: dict[str, Any] = {
                         "job_id": job.job_id,
                         "done": True,
                         "exit_code": job.exit_code,
                         "elapsed_s": elapsed_now,
-                        "output": raw[-4000:],
-                    }, ensure_ascii=False)
+                        "output": raw,
+                    }
+                    if job.timed_out:
+                        res_payload["timed_out"] = True
+                    if job.archive_digest:
+                        res_payload["archive_digest"] = job.archive_digest
+                    self._evict_completed_jobs_locked()
+                    return json.dumps(res_payload, ensure_ascii=False)
                 return json.dumps({
                     "job_id": job.job_id,
                     "done": False,
                     "still_running": True,
                     "cancelled": cancelled,
                     "elapsed_s": elapsed_now,
-                    "output": raw[-4000:],
+                    "output": raw,
                     "note": (
                         "Wait cancelled."
                         if cancelled
@@ -732,21 +932,27 @@ class TerminalManager:
                     ),
                 }, ensure_ascii=False)
             if act in ("output", "poll", "status"):
-                raw = job.output()
-                return json.dumps({
+                raw = _safe_redact(job.output()[-4000:])
+                res_payload = {
                     "job_id": job.job_id,
                     "done": job.done,
                     "exit_code": job.exit_code,
                     "elapsed_s": round((job.finished_at or time.time()) - job.started_at, 2),
-                    "output": raw[-4000:],
-                }, ensure_ascii=False)
+                    "output": raw,
+                }
+                if job.timed_out:
+                    res_payload["timed_out"] = True
+                if job.archive_digest:
+                    res_payload["archive_digest"] = job.archive_digest
+                return json.dumps(res_payload, ensure_ascii=False)
             if act in ("kill", "stop"):
                 target_proc = job.proc
                 job.done = True
                 # Release lock before terminating process tree and waiting
             else:
                 return json.dumps({"error": f"Unknown action: {action}"})
-        self._kill_proc_tree(target_proc)
+        if target_proc is not None:
+            self._kill_proc_tree(target_proc)
         return json.dumps({"job_id": job.job_id, "stopped": True})
 
     @staticmethod
@@ -787,5 +993,6 @@ class TerminalManager:
             if j.persist_on_exit and not kill_persistent:
                 # Preserve intentionally started daemons/web servers after Darkwing exits.
                 continue
-            self._kill_proc_tree(j.proc)
+            if j.proc is not None:
+                self._kill_proc_tree(j.proc)
             j.done = True

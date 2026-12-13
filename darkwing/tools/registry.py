@@ -532,13 +532,19 @@ class ToolRegistry:
                 return json.dumps({"error": f"Invalid deferred tool name: {inner_name}"})
             return self.dispatch(inner_name, inner_args)
 
+        mmu = self.mmu
+        mmu_gen = mmu.session_generation if mmu is not None else None
+        target_ns = self.code_kernel._ns
         out = self._dispatch_inner(name, args)
-        if self.mmu is not None:
-            return self.mmu.intercept_tool_result(
+        if mmu is not None:
+            if mmu_gen is not None and mmu.session_generation != mmu_gen:
+                return out
+            return mmu.intercept_tool_result(
                 name,
                 args,
                 out,
-                code_mode_ns=self.code_kernel._ns,
+                code_mode_ns=target_ns,
+                expected_generation=mmu_gen,
             )
         return out
 
@@ -548,6 +554,15 @@ class ToolRegistry:
             return default
         try:
             return max(minimum, int(value))
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def _safe_float(value: Any, default: Optional[float] = None, *, minimum: float = 0.0) -> Optional[float]:
+        if value is None or isinstance(value, bool):
+            return default
+        try:
+            return max(minimum, float(value))
         except (TypeError, ValueError):
             return default
 
@@ -625,15 +640,15 @@ class ToolRegistry:
                 target=str(args.get("target") or "content"),
                 path=str(args.get("path") or "."),
                 file_glob=args.get("file_glob"),
-                limit=int(args.get("limit") or 50),
-                offset=int(args.get("offset") or 0),
+                limit=self._safe_int(args.get("limit"), 50, minimum=1),
+                offset=self._safe_int(args.get("offset"), 0, minimum=0),
                 case_sensitive=bool(args.get("case_sensitive", False)),
             )
         if name == "terminal":
             return self.terminal_mgr.run_command(
                 str(args.get("command") or ""),
                 workdir=args.get("workdir"),
-                timeout=int(args.get("timeout") or 120),
+                timeout=self._safe_int(args.get("timeout"), 120, minimum=1),
                 background=bool(args.get("background", False)),
                 notify=bool(args.get("notify", True)),
             )
@@ -643,7 +658,7 @@ class ToolRegistry:
             return self.code_kernel.execute(
                 str(args.get("code") or ""),
                 reset=bool(args.get("reset", False)),
-                max_output_chars=int(args.get("max_output_chars") or 24_000),
+                max_output_chars=self._safe_int(args.get("max_output_chars"), 24_000, minimum=200),
             )
         if name == "todo":
             return self.todo_tracker.handle(
@@ -654,7 +669,7 @@ class ToolRegistry:
             return self.terminal_mgr.manage_process(
                 str(args.get("action") or "list"),
                 job_id=args.get("job_id"),
-                timeout=args.get("timeout"),
+                timeout=self._safe_float(args.get("timeout"), None, minimum=1.0),
             )
         if name == "memory":
             act = str(args.get("action") or "read").strip().lower()
@@ -677,8 +692,8 @@ class ToolRegistry:
                 before=args.get("before"),
                 digest=str(args.get("digest") or ""),
                 query=str(args.get("query") or ""),
-                offset=int(args.get("offset") or 0),
-                limit=int(args.get("limit") or 4000),
+                offset=self._safe_int(args.get("offset"), 0, minimum=0),
+                limit=self._safe_int(args.get("limit"), 4000, minimum=1),
                 start_line=self._safe_int(sl, 1, minimum=1) if sl is not None else None,
                 max_lines=self._safe_int(ml, 200, minimum=1) if ml is not None else None,
             )
@@ -733,7 +748,7 @@ class ToolRegistry:
                 archive_store=self.archive_store,
                 user_prompt=self.active_user_prompt,
                 force_local_only=self.force_local_only,
-                max_chars=int(args.get("max_chars") or 12_000),
+                max_chars=self._safe_int(args.get("max_chars"), 12_000, minimum=200),
             )
 
         if name == "web_inspect":

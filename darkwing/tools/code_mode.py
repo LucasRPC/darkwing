@@ -11,6 +11,7 @@ Lets the LLM write one short Python snippet that:
 from __future__ import annotations
 
 import ast
+from collections import OrderedDict
 import contextlib
 import inspect
 import io
@@ -21,7 +22,7 @@ import re
 import threading
 import time
 import traceback
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from darkwing.core.epoch_archive import EpochArchiveStore
 from darkwing.core.verifier import classify_command, invalidates_verification
@@ -367,37 +368,114 @@ def _precheck_code(code: str, sdk: DarkwingSDK) -> Optional[str]:
 
 
 _BLOB_HANDLE_RE = re.compile(r"_blob_\d+")
+_DEFAULT_MMU_RAM_CACHE_BYTES = 8 * 1024 * 1024
+
+
+def _default_blob_cache_limit() -> int:
+    raw = os.environ.get("DARKWING_MMU_RAM_CACHE_BYTES", str(_DEFAULT_MMU_RAM_CACHE_BYTES))
+    try:
+        return max(64 * 1024, int(raw))
+    except (TypeError, ValueError):
+        return _DEFAULT_MMU_RAM_CACHE_BYTES
 
 
 class _TrackedNamespace(dict):
-    """Namespace dict that records genuine runtime reads of untampered `_blob_N` handles during code_mode exec."""
+    """Namespace dict that tracks authentic `_blob_N` reads and bounds RAM with lazy SQLite loading."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, blob_cache_limit: Optional[int] = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._tracking_blobs: bool = False
         self._authentic_blobs: set[str] = set()
         self._blobs_read: set[str] = set()
+        self._lazy_blobs: set[str] = set()
+        self._blob_loader: Optional[Callable[[str], Optional[str]]] = None
+        self._blob_lru: OrderedDict[str, int] = OrderedDict()
+        self._blob_cache_bytes: int = 0
+        self._blob_cache_limit: int = (
+            max(64 * 1024, int(blob_cache_limit)) if blob_cache_limit is not None else _default_blob_cache_limit()
+        )
         for k in self:
             if isinstance(k, str) and _BLOB_HANDLE_RE.fullmatch(k):
                 self._authentic_blobs.add(k)
 
+    def _drop_lru_entry(self, key: str) -> None:
+        sz = self._blob_lru.pop(key, None)
+        if sz is not None:
+            self._blob_cache_bytes = max(0, self._blob_cache_bytes - sz)
+
+    def _evict_blobs_to_limit(self) -> None:
+        while self._blob_cache_bytes > self._blob_cache_limit and self._blob_lru:
+            old_key, old_sz = self._blob_lru.popitem(last=False)
+            self._blob_cache_bytes = max(0, self._blob_cache_bytes - old_sz)
+            if super().__contains__(old_key):
+                super().__delitem__(old_key)
+
+    def attach_blob_loader(
+        self,
+        loader: Optional[Callable[[str], Optional[str]]],
+        handles: Iterable[str] = (),
+    ) -> None:
+        """Attach a SQLite-backed lazy blob loader and register persisted handles without eager RAM loading."""
+        self._blob_loader = loader
+        for raw_h in handles:
+            h = str(raw_h)
+            if _BLOB_HANDLE_RE.fullmatch(h):
+                self._lazy_blobs.add(h)
+                self._authentic_blobs.add(h)
+
+    def register_paged_blob(self, handle: str, content: str) -> None:
+        """Register an SQLite-backed `_blob_N`, caching it in RAM only within the byte budget."""
+        h = str(handle)
+        if not _BLOB_HANDLE_RE.fullmatch(h):
+            super().__setitem__(h, content)
+            return
+        self._lazy_blobs.add(h)
+        self._authentic_blobs.add(h)
+        self._drop_lru_entry(h)
+        size = len(content)
+        if size <= self._blob_cache_limit:
+            super().__setitem__(h, content)
+            self._blob_lru[h] = size
+            self._blob_cache_bytes += size
+            self._evict_blobs_to_limit()
+        elif super().__contains__(h):
+            super().__delitem__(h)
+
+    def __contains__(self, key: Any) -> bool:
+        if super().__contains__(key):
+            return True
+        return isinstance(key, str) and key in self._lazy_blobs and self._blob_loader is not None
+
     def __setitem__(self, key: Any, value: Any) -> None:
-        super().__setitem__(key, value)
         if isinstance(key, str) and _BLOB_HANDLE_RE.fullmatch(key):
+            self._drop_lru_entry(key)
             if self._tracking_blobs:
                 # User code rebound this handle -> invalidate its MMU provenance immediately!
                 self._authentic_blobs.discard(key)
-            else:
-                self._authentic_blobs.add(key)
+                self._lazy_blobs.discard(key)
+                super().__setitem__(key, value)
+                return
+            self._authentic_blobs.add(key)
+            if self._blob_loader is not None and isinstance(value, str):
+                self.register_paged_blob(key, value)
+                return
+        super().__setitem__(key, value)
 
     def __delitem__(self, key: Any) -> None:
-        super().__delitem__(key)
         if isinstance(key, str):
+            self._drop_lru_entry(key)
             self._authentic_blobs.discard(key)
+            self._lazy_blobs.discard(key)
+        if super().__contains__(key):
+            super().__delitem__(key)
+        elif not isinstance(key, str):
+            raise KeyError(key)
 
     def pop(self, key: Any, *args: Any) -> Any:
         if isinstance(key, str):
+            self._drop_lru_entry(key)
             self._authentic_blobs.discard(key)
+            self._lazy_blobs.discard(key)
         return super().pop(key, *args)
 
     def update(self, *args: Any, **kwargs: Any) -> None:
@@ -412,14 +490,32 @@ class _TrackedNamespace(dict):
         return self[key]
 
     def __getitem__(self, key: Any) -> Any:
+        if not super().__contains__(key) and isinstance(key, str) and key in self._lazy_blobs and self._blob_loader is not None:
+            val = self._blob_loader(key)
+            if val is None:
+                self._lazy_blobs.discard(key)
+                raise KeyError(key)
+            if len(val) <= self._blob_cache_limit:
+                super().__setitem__(key, val)
+                self._blob_lru[key] = len(val)
+                self._blob_cache_bytes += len(val)
+                self._evict_blobs_to_limit()
+            if self._tracking_blobs and key in self._authentic_blobs:
+                self._blobs_read.add(key)
+            return val
         val = super().__getitem__(key)
+        if isinstance(key, str) and key in self._blob_lru:
+            self._blob_lru.move_to_end(key)
         if self._tracking_blobs and isinstance(key, str) and key in self._authentic_blobs:
             self._blobs_read.add(key)
         return val
 
     def get(self, key: Any, default: Any = None) -> Any:
         if key in self:
-            return self[key]
+            try:
+                return self[key]
+            except KeyError:
+                return default
         return default
 
 
