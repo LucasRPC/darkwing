@@ -91,11 +91,13 @@ def detect_reasoning_loop(reas_tail: str) -> bool:
             if win.count(sub) >= 6:
                 return True
     # Paragraph-level rumination detector (catches 150-2,000 char repeating blocks missed by 3K window
-    # without false-positiving on legitimate structured/enumerated reasoning tables).
+    # without false-positiving on legitimate structured/enumerated reasoning or shared short prefixes).
     wide = reas_tail[-9000:]
     if len(wide) >= 128 * 4:
         seen_wide: set[str] = set()
         w_limit = len(wide) - 127
+        # Require either a 256-char verbatim repeat (>= 4x) or a single 128-char repeat (>= 5x)
+        # so four distinct analyses sharing a <=200-char boilerplate header never false-positive.
         for idx in range(0, w_limit, 64):
             sub = wide[idx : idx + 128]
             if sub in seen_wide:
@@ -103,8 +105,13 @@ def detect_reasoning_loop(reas_tail: str) -> bool:
             seen_wide.add(sub)
             if len("".join(sub.split())) < 80:
                 continue
-            if wide.count(sub) >= 4:
+            cnt = wide.count(sub)
+            if cnt >= 5:
                 return True
+            if cnt >= 4 and idx + 256 <= len(wide):
+                sub256 = wide[idx : idx + 256]
+                if len("".join(sub256.split())) >= 160 and wide.count(sub256) >= 4:
+                    return True
     return False
 
 

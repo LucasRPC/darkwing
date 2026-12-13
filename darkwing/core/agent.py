@@ -996,7 +996,8 @@ class DarkwingAgent:
                 else:
                     api_kwargs["temperature"] = 0.3
                     api_kwargs["top_p"] = 0.90
-                    if self._last_actual_prompt_tokens >= 32768:
+                    est_prompt_tokens = max(self._last_actual_prompt_tokens, _estimate_tokens(full_messages, tools))
+                    if est_prompt_tokens >= 32768:
                         # Suppress long-context self-doubt rumination loops without hurting short-context Pareto speed.
                         api_kwargs["presence_penalty"] = 0.25
             else:
@@ -1411,9 +1412,17 @@ class DarkwingAgent:
                 usage: dict[str, Any] = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
                 clamped_max_tokens: Optional[int] = None
                 reasoning_loop_retried = False
+                ephemeral_nudge: Optional[dict[str, Any]] = None
                 call_recovery_effort = next_recovery_effort
                 transient_attempt = 0
                 parse_retry = 0
+
+                def _rebuild_full_messages() -> list[dict[str, Any]]:
+                    msgs_out = [{"role": "system", "content": inline_prompt or self.system_prompt}, *turn_msgs]
+                    if ephemeral_nudge is not None:
+                        msgs_out.append(ephemeral_nudge)
+                    return msgs_out
+
                 while parse_retry < 3:
                     try:
                         call_kw: dict[str, Any] = {
@@ -1458,11 +1467,21 @@ class DarkwingAgent:
                         if decision.action == "retry_reasoning_loop":
                             reasoning_loop_retried = True
                             parse_retry += 1
+                            est_prompt_tok = max(self._last_actual_prompt_tokens, _estimate_tokens(full_messages, tools))
+                            cur_eff = (
+                                call_recovery_effort
+                                or (effort_sink[-1] if effort_sink else None)
+                                or turn_pinned_effort
+                                or self.settings.thinking_effort
+                            )
                             # On large local Qwen4 contexts (>=16K tok), changing reasoning_effort alters the
                             # system template header and busts Strata's entire KV prefix cache (10s+ re-prefill).
-                            # Keep effort steady there and rely on anti_rut sampling + tighter reasoning_budget_tokens.
-                            if not (is_qwen4_model(self.settings.model) and self._last_actual_prompt_tokens >= 16384):
-                                cur_eff = call_recovery_effort or turn_pinned_effort or self.settings.thinking_effort
+                            # Pin the aborted call's actual effort explicitly (even in auto mode) and rely on
+                            # anti_rut sampling + tighter reasoning_budget_tokens.
+                            if is_qwen4_model(self.settings.model) and est_prompt_tok >= 16384:
+                                if cur_eff and cur_eff != "auto":
+                                    call_recovery_effort = cur_eff
+                            else:
                                 call_recovery_effort = step_down_effort(
                                     cur_eff,
                                     strike=1,
@@ -1470,7 +1489,7 @@ class DarkwingAgent:
                                 )
                             clamped_max_tokens = min(cur_cap, 4096)
                             # Keep the retry nudge ephemeral so failed loop prompts never pollute persisted session history.
-                            loop_nudge = {
+                            ephemeral_nudge = {
                                 "role": "user",
                                 "content": (
                                     "[system_nudge: Your previous reasoning stream entered a repetition loop and was "
@@ -1478,7 +1497,7 @@ class DarkwingAgent:
                                     "or concise final answer immediately.]"
                                 ),
                             }
-                            full_messages = [{"role": "system", "content": inline_prompt or self.system_prompt}, *turn_msgs, loop_nudge]
+                            full_messages = _rebuild_full_messages()
                             continue
                         if decision.action == "clamp_max_tokens" and decision.clamped_max_tokens is not None:
                             parse_retry += 1
@@ -1509,7 +1528,7 @@ class DarkwingAgent:
                                 self._last_actual_prompt_tokens = 0
                                 clamped_max_tokens = None
                                 stats["compactions"] += 1
-                                full_messages = [{"role": "system", "content": inline_prompt or self.system_prompt}, *turn_msgs]
+                                full_messages = _rebuild_full_messages()
                                 continue
                             raise
                         if decision.action == "strip_vision_and_retry":
@@ -1517,7 +1536,7 @@ class DarkwingAgent:
                                 parse_retry += 1
                                 self.settings.supports_vision = False
                                 self.registry.supports_vision = False
-                                full_messages = [{"role": "system", "content": inline_prompt or self.system_prompt}, *turn_msgs]
+                                full_messages = _rebuild_full_messages()
                                 continue
                             raise
                         if decision.action == "retry_tool_json" and inline_prompt is None:
@@ -1528,7 +1547,7 @@ class DarkwingAgent:
                                 "write a `.py` file with `write_file` and execute `python script.py` instead of inline `python -c`.]"
                             )
                             turn_msgs.append({"role": "user", "content": recovery_note})
-                            full_messages = [{"role": "system", "content": inline_prompt or self.system_prompt}, *turn_msgs]
+                            full_messages = _rebuild_full_messages()
                             continue
                         if decision.action == "retry_transient":
                             base_wait = decision.wait_s

@@ -462,13 +462,29 @@ def test_detect_reasoning_loop_catches_paragraph_level_rumination_without_false_
     assert len(deep_healthy) > 12000
     assert detect_reasoning_loop(deep_healthy) is False
 
+    # Four distinct analyses sharing a ~192-char boilerplate header must NOT false-positive.
+    header = (
+        "Invariant checklist for subsystem audit (checking lock ordering, buffer bounds, "
+        "error propagation, resource cleanup, and deterministic replay across platforms): "
+    )
+    assert 150 <= len(header) <= 210
+    distinct_blocks = "\n\n".join(
+        header + f"Component #{i} (`svc_{i}.py`) passes with distinct finding alpha_{i * 13} and verified metric {i * 97}ms."
+        for i in range(4)
+    )
+    assert detect_reasoning_loop(distinct_blocks) is False
+
 
 def test_qwen4_anti_rut_sampling_bumps_temperature_and_presence_penalty_on_loop_retry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from darkwing.core import agent as core
+
     monkeypatch.setenv("DARKWING_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("DARKWING_EXACT_LOCAL_ADMISSION", "0")
+    monkeypatch.setattr(core, "is_loopback_listening", lambda *a, **kw: True)
+    monkeypatch.setattr(core, "wait_for_slot_idle", lambda *a, **kw: True)
     ws = tmp_path / "ws"
     ws.mkdir()
 
@@ -533,8 +549,12 @@ def test_qwen4_high_context_applies_presence_penalty_and_preserves_kv_effort_on_
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from darkwing.core import agent as core
+
     monkeypatch.setenv("DARKWING_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("DARKWING_EXACT_LOCAL_ADMISSION", "0")
+    monkeypatch.setattr(core, "is_loopback_listening", lambda *a, **kw: True)
+    monkeypatch.setattr(core, "wait_for_slot_idle", lambda *a, **kw: True)
     ws = tmp_path / "ws"
     ws.mkdir()
 
@@ -570,21 +590,26 @@ def test_qwen4_high_context_applies_presence_penalty_and_preserves_kv_effort_on_
         model="swift-qwen4-35b-a3b-miniplus-abliterated",
         on_token=lambda _t: None,
     )
-    agent.settings.thinking_effort = "xhigh"
-    agent.settings.enable_thinking = True
-    agent._last_actual_prompt_tokens = 42000
+    agent.settings.thinking_effort = "auto"
+    agent.settings.enable_thinking = False
+    # Cold-start large prompt (~45K tokens via actual message text, NO manual _last_actual_prompt_tokens seed!)
+    big_prompt = (
+        "Prove mathematically why this deadlock occurs and audit the concurrency invariant.\n"
+        + ("context_block_data " * 9500)
+    )
     monkeypatch.setattr(agent._client.chat.completions, "create", fake_create)
     try:
-        res = agent.run("Continue the investigation.")
+        res = agent.run(big_prompt)
     finally:
         agent.close()
 
     assert res["final_response"] == "Done."
     assert len(seen_calls) == 2
-    # High-context first call gets proactive mild presence_penalty=0.25
+    # Cold-start >32K prompt gets proactive presence_penalty=0.25 and selects xhigh in auto mode
     assert seen_calls[0]["presence_penalty"] == 0.25
     assert seen_calls[0]["extra_body"]["chat_template_kwargs"]["reasoning_effort"] == "xhigh"
-    # High-context retry keeps reasoning_effort='xhigh' (preserves Strata 42K KV prefix cache) + bumps anti-rut penalty
+    # Even in auto mode on iteration 1, high-context retry pins the aborted call's actual effort ('xhigh')
+    # instead of re-classifying the synthetic nudge as 'high' and busting Strata's KV prefix cache!
     assert seen_calls[1]["extra_body"]["chat_template_kwargs"]["reasoning_effort"] == "xhigh"
     assert seen_calls[1]["presence_penalty"] == 0.6
     assert seen_calls[1]["temperature"] == 0.6
