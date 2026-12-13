@@ -531,3 +531,34 @@ def test_seppia_managed_engine_command_and_aliases() -> None:
     ctrl = SeppiaControl(port=8095)
     assert ctrl.backend_name == "seppia"
 
+    # Verify SeppiaControl._is_healthy() checks Seppia's own model + /health (not Qwen27B's QWEN_ALIAS)
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class _SeppiaMock(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/v1/models":
+                body = json.dumps({"data": [{"id": "swift-qwen4-35b-a3b-heretic-ud-iq4_xs"}]}).encode()
+            elif self.path == "/health":
+                body = json.dumps({"status": "ok"}).encode()
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args) -> None:
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _SeppiaMock)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        assert SeppiaControl(port=srv.server_address[1])._is_healthy() is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+

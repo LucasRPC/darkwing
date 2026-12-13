@@ -845,13 +845,17 @@ class SeppiaControl(_BaseLocalControl):
     def _is_healthy(self) -> bool:
         if not _port_busy(self.port):
             return False
-        if not _healthy(self.port):
-            return False
         served = _query_served_models(self.port, timeout=1.0)
         if not served:
             return False
         want = os.environ.get("DARKWING_SEPPIA_MODEL", SEPPIA_ALIAS).strip() or SEPPIA_ALIAS
-        return want in served or any("qwen4" in m.lower() for m in served)
+        if not (want in served or any("qwen4" in m.lower() for m in served)):
+            return False
+        try:
+            with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{self.port}/health", timeout=1.0) as resp:
+                return json.load(resp).get("status") == "ok"
+        except (OSError, ValueError, URLError):
+            return False
 
     def _build_command(self) -> list[str]:
         return build_seppia_command(self.port)
