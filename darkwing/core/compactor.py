@@ -245,6 +245,7 @@ def compact_conversation(
     base_url: str = "",
     protect_tail: int = 6,
     mmu_snapshot: str = "",
+    strategy_context: str = "",
     allow_deterministic_fallback: bool = False,
     archive_store: EpochArchiveStore | None = None,
 ) -> CompactionResult:
@@ -260,7 +261,9 @@ def compact_conversation(
     tail = messages[tail_start:]
 
     # CRITICAL: capture deterministic working state & verbatim user corrections BEFORE pruning!
-    working_state = build_working_state_brief(messages, mmu_snapshot=mmu_snapshot.strip())
+    working_state = build_working_state_brief(
+        messages, mmu_snapshot=mmu_snapshot.strip(), strategy_context=strategy_context.strip(),
+    )
     transcript = _render_for_summary(older)
 
     summary_text = ""

@@ -10,7 +10,7 @@ from darkwing.tools.turn_undo import extract_v4a_paths
 
 LESSON_FOOTER = "\n\n[STREAMED SCAR-TISSUE MEMORY]\n"
 _NOTES = (LESSON_FOOTER, "\n[clock:", "\n[hud:", "\n[loop_guard:", "\n[goal:", "\n[mmu_thermostat:",
-          "\n[exploration_nudge:", "\n[host_provenance:", "\n[budget_checkpoint:")
+          "\n[exploration_nudge:", "\n[host_provenance:", "\n[budget_checkpoint:", "\n[strategy_checkpoint:")
 _DECODER = json.JSONDecoder()
 
 

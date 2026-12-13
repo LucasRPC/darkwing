@@ -340,7 +340,7 @@ def relevant_read(
 
 
 def build_working_state_brief(
-    messages: Sequence[dict[str, Any]], *, max_chars: int = 1800, mmu_snapshot: str = "",
+    messages: Sequence[dict[str, Any]], *, max_chars: int = 1800, mmu_snapshot: str = "", strategy_context: str = "",
 ) -> str:
     """Deterministic working-state brief captured BEFORE compaction pruning.
 
@@ -459,4 +459,5 @@ def build_working_state_brief(
     brief = "\n".join(lines)
     if len(brief) > max_chars:
         brief = brief[: max_chars - 3] + "..."
-    return "\n".join(part for part in (mmu_snapshot, brief) if part)
+    strat = f"- Strategy status: {strategy_context.strip()}" if strategy_context and strategy_context.strip() else ""
+    return "\n".join(part for part in (mmu_snapshot, brief, strat) if part)

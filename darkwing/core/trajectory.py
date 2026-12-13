@@ -28,6 +28,7 @@ def write_trajectory(path: Path, settings: AgentSettings, result: dict, finish_r
         "cached_tokens": result.get("cached_tokens"),
         "wait_iterations_refunded": result.get("wait_iterations_refunded", 0),
         "landing_gear_triggered": bool(result.get("landing_gear_triggered")),
+        "strategy_checkpoints_emitted": result.get("strategy_checkpoints_emitted", 0),
         "tools_used": tools,
         "effort_route": result.get("effort_route"),
         "error": result.get("error"),

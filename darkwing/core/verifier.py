@@ -263,6 +263,163 @@ def extract_failed_test_count(output: str) -> int:
     return go_fails
 
 
+_VAL_TOK = r'(?:"[^"\n]{0,80}"|\'[^\'\n]{0,80}\'|[^\s,;)\]]{1,80})'
+_COMP_EXP_GOT_RE = re.compile(
+    rf"\bexp(?:ected)?(?:[:=][ \t]*|[ \t]+)(?P<exp>{_VAL_TOK})"
+    rf"[^\n]{{0,40}}?\b(?:got|actual|out(?:put)?)(?:[:=][ \t]*|[ \t]+)(?P<got>{_VAL_TOK})",
+    re.IGNORECASE,
+)
+_COMP_FAIL_VERDICT_RE = re.compile(r"\b(?:FAIL(?:ED)?|MISMATCH|WRONG)\b", re.IGNORECASE)
+_COMP_PASS_VERDICT_RE = re.compile(r"\b(?:PASS(?:ED)?|OK)\b", re.IGNORECASE)
+_COMP_CASE_KEY_RE = re.compile(r"^\s*([A-Za-z0-9_.-]+(?:=[A-Za-z0-9_.-]+)?(?:\s+[0-9]+)?)")
+_COMP_GENERIC_PREFIXES = frozenset({
+    "exp", "expected", "got", "actual", "out", "output",
+    "fail", "failed", "mismatch", "wrong", "pass", "passed", "ok", "error", "err",
+})
+_METRIC_PCT_RE = re.compile(
+    r"\b(?P<name>accuracy|similarity|f1|precision|recall|pass[_ -]?rate|match[_ -]?rate)\b"
+    r"(?:[ \t]+is[ \t]+|[ \t]*[:=][ \t]*)(?P<val>\d{1,3}(?:\.\d{1,4})?)[ \t]*%",
+    re.IGNORECASE,
+)
+_METRIC_RATIO_RE = re.compile(
+    r"\b(?P<passed>\d{1,9})[ \t]*/[ \t]*(?P<total>[1-9]\d{0,8})[ \t]+(?:(?:tests?|cases?)[ \t]+)?(?P<word>passed|pass|correct|matched)\b",
+    re.IGNORECASE,
+)
+_QUOTED_OR_COMMENT_RE = re.compile(r"^\s*(?:#|//|/\*|\*|>|[\"'])")
+_SOURCE_GREP_LINE_RE = re.compile(r"^[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]{1,8}:\d+:")
+_INSPECT_CMD_RE = re.compile(
+    r"^\s*(?:(?:rg|grep|egrep|fgrep|findstr|ag|ack|cat|head|tail|sed|awk|ls|dir|wc|type|more|less|"
+    r"Select-String|Get-Content|Get-ChildItem)\b|git[ \t]+(?:diff|log|show|grep|status|blame)\b)",
+    re.IGNORECASE,
+)
+
+
+def _strip_comp_token(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"', "`"):
+        return s[1:-1]
+    return s.rstrip(",;:")
+
+
+def _is_inspection_command(cmd: str) -> bool:
+    s = (cmd or "").strip()
+    if not s:
+        return True
+    # Only skip when the final shell segment is a pure read/search command
+    segs = _split_shell_segments_with_ops(s)
+    if segs:
+        last_toks = segs[-1][0]
+        if last_toks:
+            head = " ".join(last_toks[:2])
+            return bool(_INSPECT_CMD_RE.match(head))
+    return bool(_INSPECT_CMD_RE.match(s))
+
+
+def parse_verification_measurement(output: str) -> Optional[dict[str, Any]]:
+    """Pure parser for structured verification outcomes (expected-vs-actual comparisons or labeled quality metrics).
+
+    Linear-time, bounded numeric parsing; ignores bare FAIL, progress bars, quoted/commented lines, and grep matches.
+    """
+    if not output:
+        return None
+    lines = output.splitlines()
+    comp_fail = 0
+    comp_pass = 0
+    ambiguous = False
+    case_keys: list[str] = []
+    for raw_ln in lines:
+        ln = raw_ln.strip()
+        if not ln or len(ln) > 1024 or _QUOTED_OR_COMMENT_RE.match(ln) or _SOURCE_GREP_LINE_RE.match(ln):
+            continue
+        m = _COMP_EXP_GOT_RE.search(ln)
+        if not m:
+            continue
+        exp_v = _strip_comp_token(m.group("exp"))
+        got_v = _strip_comp_token(m.group("got"))
+        has_fail = bool(_COMP_FAIL_VERDICT_RE.search(ln))
+        has_pass = bool(_COMP_PASS_VERDICT_RE.search(ln))
+        if has_fail and exp_v != got_v:
+            comp_fail += 1
+        elif has_pass and not has_fail and exp_v == got_v:
+            comp_pass += 1
+        elif has_fail and exp_v == got_v:
+            ambiguous = True
+            continue
+        else:
+            continue
+        # Extract case key before exp/got, stripping leading verdict word if verdict-first (e.g. "FAIL case_A exp=...")
+        prefix = ln[:m.start()].strip()
+        prefix = re.sub(r"^(?:FAIL(?:ED)?|PASS(?:ED)?|OK|MISMATCH|WRONG)\b[:\s-]*", "", prefix, flags=re.IGNORECASE).strip()
+        km = _COMP_CASE_KEY_RE.match(prefix)
+        if km:
+            tok = km.group(1)
+            if tok.split("=")[0].lower() not in _COMP_GENERIC_PREFIXES:
+                case_keys.append(tok)
+    comp_total = comp_fail + comp_pass
+    if comp_fail >= 1:
+        uniq_keys = sorted(set(case_keys))
+        reliable = bool(uniq_keys) and len(uniq_keys) >= min(comp_total, 2)
+        pop_src = "\n".join(uniq_keys) if reliable else ""
+        pop = hashlib.sha256(pop_src.encode("utf-8", errors="replace")).hexdigest()[:12] if reliable else ""
+        return {
+            "kind": "comparison",
+            "metric": "comparison",
+            "failed": comp_fail,
+            "passed": comp_pass,
+            "total": comp_total,
+            "population": pop,
+            "reliable_population": reliable,
+        }
+    if comp_pass >= 1 and comp_fail == 0 and not ambiguous:
+        uniq_keys = sorted(set(case_keys))
+        reliable = bool(uniq_keys) and len(uniq_keys) >= min(comp_total, 2)
+        pop_src = "\n".join(uniq_keys) if reliable else ""
+        pop = hashlib.sha256(pop_src.encode("utf-8", errors="replace")).hexdigest()[:12] if reliable else ""
+        return {
+            "kind": "comparison",
+            "metric": "comparison",
+            "failed": 0,
+            "passed": comp_pass,
+            "total": comp_total,
+            "population": pop,
+            "reliable_population": reliable,
+        }
+
+    # Scan tail lines for explicit labeled quality metrics (never progress bars / bare percentages / grep output)
+    tail_lines = [
+        ln.strip() for ln in lines[-30:]
+        if ln.strip() and len(ln) <= 1024 and not _QUOTED_OR_COMMENT_RE.match(ln) and not _SOURCE_GREP_LINE_RE.match(ln)
+    ]
+    for ln in reversed(tail_lines):
+        mr = _METRIC_RATIO_RE.search(ln)
+        if mr:
+            passed = int(mr.group("passed"))
+            total = int(mr.group("total"))
+            if 0 <= passed <= total:
+                return {
+                    "kind": "ratio",
+                    "metric": "pass_ratio",
+                    "passed": passed,
+                    "failed": total - passed,
+                    "total": total,
+                    "population": "",
+                    "reliable_population": False,
+                }
+        mp = _METRIC_PCT_RE.search(ln)
+        if mp:
+            val = float(mp.group("val"))
+            if 0.0 <= val <= 100.0:
+                name = re.sub(r"[\s-]+", "_", mp.group("name").lower())
+                return {
+                    "kind": "metric",
+                    "metric": name,
+                    "value": round(val, 2),
+                    "population": "",
+                    "reliable_population": False,
+                }
+    return None
+
+
 def output_shows_test_failure(output: str) -> bool:
     """True if captured command output explicitly reports failing tests/errors despite rc=0."""
     if not output:
@@ -610,6 +767,17 @@ class _Outcome:
 
 
 @dataclass
+class _StrategyOutcome:
+    """Advisory stagnation tracking for comparable verification measurements, separate from hard-stop _Outcome."""
+    best: tuple[float, ...]
+    revision: int
+    stalled: int = 0
+    advisories: int = 0
+    history: list[str] = field(default_factory=list)
+    summary: str = ""
+
+
+@dataclass
 class TurnEvidenceTracker:
     """Tracks objective ground-truth edits, diagnostics, test runs, browser inspections, and failure loops."""
 
@@ -648,8 +816,12 @@ class TurnEvidenceTracker:
     _code_mode_err_streak: int = 0
     _test_fail_history: dict[str, list[int]] = field(default_factory=dict)
     _outcomes: dict[str, _Outcome] = field(default_factory=dict)
+    _strategy_outcomes: dict[str, _StrategyOutcome] = field(default_factory=dict)
     _revision: int = 0
+    _code_revision: int = 0
     _progress_note: str = ""
+    strategy_note: str = ""
+    _strategy_note_key: str = ""
     pages: PageChecks = field(default_factory=PageChecks)
     _failed_checks: set[str] = field(default_factory=set)
     rejected_trials: dict[str, str] = field(default_factory=dict)
@@ -876,10 +1048,119 @@ class TurnEvidenceTracker:
     def retrying_check(self, cmd: str) -> bool:
         return check_key(cmd) in self._failed_checks
 
+    def strategy_summary_line(self) -> str:
+        """One bounded factual line derived from active stagnation plateaus for compaction snapshots."""
+        active = [o.summary for o in self._strategy_outcomes.values() if o.summary]
+        if not active:
+            return ""
+        return " | ".join(active[:2])[:260]
+
+    def _clear_strategy_key(self, skey: str) -> None:
+        self._strategy_outcomes.pop(skey, None)
+        if self._strategy_note_key == skey:
+            self.strategy_note = ""
+            self._strategy_note_key = ""
+
+    def _observe_strategy(
+        self,
+        check: str,
+        rc: int,
+        fc: int,
+        measurement: Optional[dict[str, Any]],
+    ) -> None:
+        """Track comparable evaluation stagnation across real code revisions without ever triggering hard-stop."""
+        if isinstance(measurement, dict) and measurement.get("kind"):
+            kind = str(measurement.get("kind"))
+            metric = str(measurement.get("metric") or kind)
+            pop = str(measurement.get("population") or "")
+            reliable = bool(measurement.get("reliable_population")) and bool(pop)
+            # Only share cross-script advisory history when reliable case identities match; otherwise scope to check.
+            skey = f"{kind}:{metric}:{pop}" if reliable else f"cmd:{check}:{kind}:{metric}"
+            try:
+                if kind in ("comparison", "ratio"):
+                    failed = int(measurement.get("failed", 0))
+                    passed = int(measurement.get("passed", 0))
+                    total = max(int(measurement.get("total", failed + passed)), failed + passed)
+                    if failed < 0 or passed < 0 or total > 10**9:
+                        return
+                    if failed == 0 and rc == 0:
+                        self._clear_strategy_key(skey)
+                        return
+                    score: tuple[float, ...] = (float(failed), float(-passed))
+                    label = f"{failed}/{total} fail" if total else f"{failed} fail"
+                elif kind == "metric":
+                    val = float(measurement.get("value", 0.0))
+                    if not (0.0 <= val <= 100.0):
+                        return
+                    if val >= 99.99 and rc == 0:
+                        self._clear_strategy_key(skey)
+                        return
+                    score = (-round(val, 2),)
+                    label = f"{metric}={val:.1f}%"
+                else:
+                    return
+            except (TypeError, ValueError, OverflowError):
+                return
+        elif rc == 0 and fc == 0:
+            self._clear_strategy_key(f"cmd:{check}")
+            return
+        elif fc > 0:
+            skey = f"cmd:{check}"
+            score = (float(fc),)
+            label = f"{fc} failing tests"
+        else:
+            return
+
+        cur_rev = self._code_revision
+        prev = self._strategy_outcomes.get(skey)
+        if prev is None or score < prev.best:
+            self._strategy_outcomes[skey] = _StrategyOutcome(
+                best=score,
+                revision=cur_rev,
+                stalled=0,
+                advisories=0,
+                history=[label],
+                summary="",
+            )
+            if self._strategy_note_key == skey:
+                self.strategy_note = ""
+                self._strategy_note_key = ""
+            return
+        if prev.revision == cur_rev:
+            return
+        prev.revision = cur_rev
+        prev.stalled += 1
+        prev.history = (prev.history + [label])[-4:]
+        trend = " -> ".join(prev.history)
+        if prev.stalled == 3 and prev.advisories == 0:
+            prev.advisories = 1
+            self.strategy_note = (
+                f"[strategy_checkpoint: 3 code revisions produced no measurable improvement ({trend}). "
+                "Before another patch, identify which assumption is contradicted by the evidence, test the smallest "
+                "counterexample, and compare or switch to a structurally different approach if that assumption fails. "
+                "Preserve your best verified result.]"
+            )
+            self._strategy_note_key = skey
+            prev.summary = (
+                f"Active evaluation plateau ({trend}): 3 code revisions without improvement; pivot advisory already issued."
+            )
+        elif prev.stalled == 5 and prev.advisories == 1:
+            prev.advisories = 2
+            self.strategy_note = (
+                f"[strategy_checkpoint: 5 code revisions without measurable improvement ({trend}). "
+                "Incremental patching has plateaued — step back to first principles, challenge the core design, "
+                "and verify a structurally different approach on the smallest failing case.]"
+            )
+            self._strategy_note_key = skey
+            prev.summary = (
+                f"Active evaluation plateau ({trend}): 5 code revisions without improvement; escalation advisory already issued."
+            )
+
     def _record_command(
         self, cmd: str, rc: int, tail: str, *, current: bool = True, checks: Optional[dict[str, Any]] = None,
         kind: str = "shell", raw_output: Optional[str] = None,
         cause_override: str = "", label_override: str = "",
+        measurement: Optional[dict[str, Any]] = None,
     ) -> None:
         self.terminal_runs.append({"kind": kind, "command": cmd[:120], "exit_code": rc, "tail": tail})
         self.last_failed_cmd = f"`{cmd[:60]}` (exit={rc})" if rc else ""
@@ -893,16 +1174,29 @@ class TurnEvidenceTracker:
             self.completed_cmd_deliverables.difference_update(matched)
         else:
             self.completed_cmd_deliverables.update(matched)
+        inspect_cmd = _is_inspection_command(cmd)
+        meas: Optional[dict[str, Any]] = None
+        if not inspect_cmd:
+            meas = measurement if isinstance(measurement, dict) else parse_verification_measurement(
+                raw_output if raw_output is not None else tail
+            )
+        meas_failed = (
+            isinstance(meas, dict)
+            and meas.get("kind") in ("comparison", "ratio")
+            and int(meas.get("failed", 0) or 0) > 0
+        )
         if verification:
             check = check_key(cmd)
             if self.rejected_trials:
                 self.rejected_trials.clear()
             self._outcomes.pop("trial " + check, None)
-            if rc:
+            if rc or meas_failed:
                 self._failed_checks.add(check)
             else:
                 self._failed_checks.discard(check)
             fc = extract_failed_test_count(tail) if rc else 0
+            meas_fc = int(meas.get("failed", 0) or 0) if (rc and meas_failed) else 0
+            eff_fc = fc or meas_fc
             if rc:
                 if cause_override:
                     cause, cause_label = cause_override, label_override
@@ -910,25 +1204,33 @@ class TurnEvidenceTracker:
                     cause, cause_label = extract_command_cause(raw_output if raw_output is not None else tail)
             else:
                 cause, cause_label = "", ""
-            if fc:
-                detail = f"{fc} failing tests"
+            if eff_fc:
+                detail = f"{eff_fc} failing tests"
             elif cause_label:
                 detail = f"{cause_label} (exit code {rc})"
             else:
                 detail = f"exit code {rc}"
-            self._observe("command " + check, (fc or int(bool(rc)),), detail, cause, max_causes=8)
-            self.verified_after_last_edit = rc == 0 and not (self.pages.pending or self.pages.failures or self._failed_checks)
-            if rc == 0 and not self._failed_checks:
+            # Hard-stop _observe tracks real non-zero exits (using comparable failure counts when available so
+            # improving runs like 1/10 -> 4/10 never hard-stop); exit-0 inferred comparison failures stay advisory-only.
+            self._observe("command " + check, (eff_fc or int(bool(rc)),), detail, cause, max_causes=8)
+            self._observe_strategy(check, rc, fc, meas)
+            clean_pass = rc == 0 and not meas_failed
+            self.verified_after_last_edit = clean_pass and not (self.pages.pending or self.pages.failures or self._failed_checks)
+            if clean_pass and not self._failed_checks:
                 self._code_verified_after_last_code_edit = True
             if _TEST_SUITE_CMD_RE.search(cmd):
-                self.test_suite_verified_after_last_edit = rc == 0
-                if rc == 0:
+                self.test_suite_verified_after_last_edit = clean_pass
+                if clean_pass:
                     self.behavioral_verified_after_last_edit = True
-            elif rc == 0 and not _is_trivial_smoke_command(cmd):
+            elif clean_pass and not _is_trivial_smoke_command(cmd):
                 self.behavioral_verified_after_last_edit = True
-        elif rc == 0 and not _is_trivial_smoke_command(cmd):
-            # Custom runtime binaries / test harnesses (e.g. `./run_check`, `make test`) in testless repos
-            if any(tok in cmd.lower() for tok in ("assert", "test", "verify", "check", "bench", "pytest", "unittest")):
+        elif not _is_trivial_smoke_command(cmd) and not inspect_cmd:
+            # Custom runtime binaries / test harnesses (e.g. `./run_check`, `make test`) observed on ANY exit status
+            if isinstance(meas, dict):
+                self._observe_strategy(check_key(cmd), rc, 0, meas)
+            if rc == 0 and not meas_failed and any(
+                tok in cmd.lower() for tok in ("assert", "test", "verify", "check", "bench", "pytest", "unittest")
+            ):
                 self.behavioral_verified_after_last_edit = True
         if rc == 0:
             self._record_boundary_evidence(cmd)
@@ -966,6 +1268,8 @@ class TurnEvidenceTracker:
         """Update evidence state and return an optional semantic loop-breaker warning."""
         self.last_write_paths.clear()
         self._progress_note = ""
+        self.strategy_note = ""
+        self._strategy_note_key = ""
         self.goal_note = ""
         data = decode_tool_receipt(result_str)
 
@@ -973,7 +1277,8 @@ class TurnEvidenceTracker:
             # Count attempts without attributing an edit or check to the live workspace.
             self._observe("trial " + str(data.get("check")), (1,), str(data.get("error")), trial=True)
 
-        touched = edited_paths(tool_name, args, data)
+        touched_edits = edited_paths(tool_name, args, data)
+        touched = list(touched_edits)
         # Restoring bytes also invalidates a verification run against the previous state.
         restores = data.get("savepoint_rollbacks")
         if tool_name in ("patch", "write_file", "code_mode") and isinstance(restores, list):
@@ -984,6 +1289,13 @@ class TurnEvidenceTracker:
             self.browser_verified_after_last_edit = False
             touched_scratch: list[str] = []
             touched_real_code = False
+            edited_real_impl = any(
+                not _is_scratch_probe_path(_rel_display(raw, self.cwd))
+                and (_is_code_path(_rel_display(raw, self.cwd)) or Path(_rel_display(raw, self.cwd)).suffix.lower() in _FRONTEND_ASSET_EXTS)
+                for raw in touched_edits
+            )
+            if edited_real_impl:
+                self._code_revision += 1
             for raw in touched:
                 rel = _rel_display(raw, self.cwd)
                 if rel in self.last_write_paths:
@@ -1083,6 +1395,7 @@ class TurnEvidenceTracker:
                     cmd, eff_rc, out_tail, current=idx >= cutoff and complete, checks=checks,
                     cause_override=str(r.get("failure_cause") or ""),
                     label_override=str(r.get("failure_label") or ""),
+                    measurement=r.get("verification_measurement") if isinstance(r.get("verification_measurement"), dict) else None,
                 )
             if data.get("ok") is False or data.get("error"):
                 self._code_mode_err_streak += 1
@@ -1132,6 +1445,7 @@ class TurnEvidenceTracker:
                     cmd, eff_rc, out_tail,
                     kind="speculate_verify" if data.get("isolated") else "shell",
                     raw_output=raw_out[-1600:],
+                    measurement=data.get("verification_measurement") if isinstance(data.get("verification_measurement"), dict) else None,
                 )
                 if _TEST_SUITE_CMD_RE.search(cmd):
                     history = self._test_fail_history.setdefault(cmd, [])

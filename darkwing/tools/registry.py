@@ -576,7 +576,7 @@ class ToolRegistry:
             return edit_json
         if not isinstance(data, dict) or not data.get("success") or data.get("diagnostics") or "verification" in data:
             return edit_json
-        v_raw = self.terminal_mgr.run_command(cmd, timeout=120, background=False)
+        v_raw = self.terminal_mgr.run_command(cmd, timeout=120, background=False, elastic_detach_s=0)
         try:
             v_obj = json.loads(v_raw)
         except json.JSONDecodeError:

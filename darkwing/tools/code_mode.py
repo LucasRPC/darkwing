@@ -25,7 +25,12 @@ import traceback
 from typing import Any, Callable, Iterable, Optional
 
 from darkwing.core.epoch_archive import EpochArchiveStore
-from darkwing.core.verifier import classify_command, extract_command_cause, invalidates_verification
+from darkwing.core.verifier import (
+    classify_command,
+    extract_command_cause,
+    invalidates_verification,
+    parse_verification_measurement,
+)
 from darkwing.tools.file_ops import patch_tool, write_file_tool
 from darkwing.tools.file_safety import get_read_block_error, resolve_safe_path
 from darkwing.tools.search_tool import search_files_tool
@@ -266,6 +271,11 @@ class DarkwingSDK:
                     run["failure_cause"] = sig
                 if label:
                     run["failure_label"] = label
+            meas = parsed.get("verification_measurement")
+            if not isinstance(meas, dict):
+                meas = parse_verification_measurement(raw_out)
+            if meas is not None:
+                run["verification_measurement"] = meas
             if len(cmd) >= 120:
                 run["command_checks"] = classify_command(cmd)
             if parsed.get("reported_test_failure"):

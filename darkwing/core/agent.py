@@ -820,6 +820,7 @@ class DarkwingAgent:
             return {"compacted": False, "removed_count": 0, "summary_chars": 0, "error": policy_error}
         comp_cfg = self.config.get("compression") or {}
         mmu_snap = self.mmu.compile_world_state(self._last_user_prompt) if self.mmu is not None else ""
+        strat_line = self._last_turn_tracker.strategy_summary_line() if self._last_turn_tracker is not None else ""
         res = compact_conversation(
             self.messages,
             client=self._client,
@@ -827,6 +828,7 @@ class DarkwingAgent:
             base_url=self.settings.base_url,
             protect_tail=int(comp_cfg.get("protect_tail_messages") or 6),
             mmu_snapshot=mmu_snap,
+            strategy_context=strat_line,
             archive_store=self.archive_store if self._recover_tool_intent else None,
         )
         if res.compacted:
@@ -922,6 +924,7 @@ class DarkwingAgent:
                         used_tokens = _estimate_tokens(re_msgs, tools)
             if used_tokens >= int(ctx_limit * threshold_pct):
                 mmu_snap = self.mmu.compile_world_state(self._last_user_prompt) if self.mmu is not None else ""
+                strat_line = self._last_turn_tracker.strategy_summary_line() if self._last_turn_tracker is not None else ""
                 res = compact_conversation(
                     msgs,
                     client=self._client,
@@ -929,6 +932,7 @@ class DarkwingAgent:
                     base_url=self.settings.base_url,
                     protect_tail=protect_tail,
                     mmu_snapshot=mmu_snap,
+                    strategy_context=strat_line,
                     archive_store=self.archive_store if self._recover_tool_intent else None,
                 )
                 if res.api_calls:
@@ -1362,6 +1366,7 @@ class DarkwingAgent:
             "transient_retries": 0,
             "context_clamps": 0,
             "exploration_nudges": 0,
+            "strategy_checkpoints_emitted": 0,
             "cancelled": False,
             "max_iterations_reached": False,
             "tools_used": [],
@@ -1543,6 +1548,7 @@ class DarkwingAgent:
                         if decision.action == "compact_and_retry":
                             parse_retry += 1
                             mmu_snap = self.mmu.compile_world_state(self._last_user_prompt) if self.mmu is not None else ""
+                            strat_line = tracker.strategy_summary_line()
                             cres = compact_conversation(
                                 turn_msgs,
                                 client=self._client,
@@ -1550,6 +1556,7 @@ class DarkwingAgent:
                                 base_url=self.settings.base_url,
                                 protect_tail=4,
                                 mmu_snapshot=mmu_snap,
+                                strategy_context=strat_line,
                                 allow_deterministic_fallback=True,
                                 archive_store=self.archive_store if self._recover_tool_intent else None,
                             )
@@ -2025,6 +2032,13 @@ class DarkwingAgent:
                     content_out = result_str
                     if tracker.goal_note:
                         content_out += "\n" + tracker.goal_note
+                    if tracker.strategy_note:
+                        stats["strategy_checkpoints_emitted"] += 1
+                        s_note = tracker.strategy_note
+                        elapsed_strat = time.monotonic() - t0
+                        if eff_wall_budget_s >= 60.0 and elapsed_strat >= (eff_wall_budget_s * 0.5):
+                            s_note = s_note[:-1] + " Over 50% of wall-clock budget is used — prioritize a clean structural pivot now.]"
+                        content_out += "\n" + s_note
                     if inner_name in ("write_file", "patch", "code_mode") and "savepoint_rollbacks" in result_str:
                         stats["savepoint_rollbacks"] += len(decode_tool_receipt(result_str).get("savepoint_rollbacks", []))
                     if tracker.last_write_paths and self._host_provenance_active() and self.mmu is not None:

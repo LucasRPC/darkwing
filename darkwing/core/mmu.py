@@ -810,14 +810,14 @@ class SQLiteMMUStore:
                 # Preserve structured execution metadata so verifier/savepoints never lose exit_code or errors on paged outputs
                 if isinstance(parsed, dict):
                     for meta_k in ("exit_code", "ok", "success", "blocked", "files_modified", "files_read", "blobs_read", "diagnostics",
-                                   "commands_run", "commands_before_last_edit", "reported_test_failure",
+                                   "commands_run", "commands_before_last_edit", "reported_test_failure", "verification_measurement",
                                    "write_receipt", "write_receipts", "savepoint_rollbacks", "savepoint_errors"):
                         if meta_k in parsed:
                             preview[meta_k] = parsed[meta_k]
                     if isinstance(parsed.get("verification"), dict):
                         v_src = parsed["verification"]
                         v_keep: dict[str, Any] = {}
-                        for vk in ("command", "exit_code", "reported_test_failure", "archive_digest"):
+                        for vk in ("command", "exit_code", "reported_test_failure", "verification_measurement", "archive_digest"):
                             if vk in v_src:
                                 v_keep[vk] = v_src[vk]
                         v_out = str(v_src.get("output") or v_src.get("tail") or "")

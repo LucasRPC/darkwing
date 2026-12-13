@@ -252,6 +252,212 @@ def test_command_cause_hardening_all_edge_cases(tmp_path):
         assert not t_diag.stop_reason
 
 
+def test_parse_verification_measurement_and_false_positive_guardrails():
+    from darkwing.core.verifier import parse_verification_measurement
+
+    # Complete expected-vs-actual comparison records (e.g. exit-0 custom verifier)
+    comp = parse_verification_measurement(
+        "N=1 exp=1 got=0 FAIL\nN=3 exp=1 got=0 FAIL\nN=208 exp=377 got=0 FAIL\n"
+    )
+    assert comp is not None and comp["kind"] == "comparison" and comp["failed"] == 3 and comp["total"] == 3
+
+    # Must ignore bare FAIL, build percentages, progress bars, and quoted/commented examples
+    assert parse_verification_measurement("FAIL\n") is None
+    assert parse_verification_measurement("[ 42%] Building CXX object foo.cpp.o\n[100%] Built target app\n") is None
+    assert parse_verification_measurement("# N=1 exp=1 got=0 FAIL\n> expected=5 got=2 FAIL\n") is None
+
+    # Explicit labeled quality metrics & pass ratios
+    m_sim = parse_verification_measurement("Solution similarity is 49.93%\n")
+    assert m_sim is not None and m_sim["kind"] == "metric" and m_sim["value"] == 49.93
+    m_ratio = parse_verification_measurement("Evaluation summary: 4/10 cases passed\n")
+    assert m_ratio is not None and m_ratio["kind"] == "ratio" and m_ratio["passed"] == 4 and m_ratio["failed"] == 6
+
+
+def test_strategy_checkpoint_stagnation_lifecycle_and_healthy_control(tmp_path):
+    # 1. Exit-0 comparison failures across renamed debug scripts emit advisory on stall #3 and #5, NEVER hard-stop
+    t = TurnEvidenceTracker(str(tmp_path), "build circuit")
+    notes = []
+    for i in range(6):
+        edit(t, "gen.py", i)
+        cmd = f"python3 dbg{i}.py"
+        # Distinct debug trace & wrong outputs each revision (evades near-duplicate text guard, still 3/3 failing)
+        fail_out = (
+            f"cycle_trace_rev={i} ring=10{i}01 sel={i % 2}\n"
+            f"N=1 exp=1 got={10 + i} FAIL\n"
+            f"N=4 exp=1 got={20 + i} FAIL\n"
+            f"N=208 exp=377 got={30 + i} FAIL\n"
+        )
+        loop_note = record(t, "terminal", {"command": cmd}, exit_code=0, output=fail_out)
+        assert loop_note is None  # never counts as loop_guard
+        assert not t.stop_reason  # never hard-stops
+        notes.append(t.strategy_note)
+    assert not notes[0] and not notes[1] and not notes[2]
+    assert "[strategy_checkpoint:" in notes[3] and "3 code revisions" in notes[3]
+    assert not notes[4]
+    assert "[strategy_checkpoint:" in notes[5] and "5 code revisions" in notes[5]
+    assert "Active evaluation plateau" in t.strategy_summary_line()
+
+    # Improvement clears stagnation & summary line
+    edit(t, "gen.py", 99)
+    record(t, "terminal", {"command": "python3 dbg_next.py"}, exit_code=0,
+           output="N=1 exp=1 got=1 PASS\nN=4 exp=1 got=1 PASS\nN=208 exp=377 got=0 FAIL\n")
+    assert not t.strategy_note and not t.strategy_summary_line()
+
+    # 2. Falling failure counts (20 -> 12 -> 4 -> 1) never trigger advisory
+    t_imp = TurnEvidenceTracker(str(tmp_path), "fix suite")
+    for i, nfail in enumerate((20, 12, 4, 1)):
+        edit(t_imp, "app.py", i)
+        record(t_imp, "terminal", {"command": "pytest -q"}, exit_code=1, output=f"{nfail} failed\n")
+        assert not t_imp.strategy_note
+
+    # 3. Healthy long compilation (79 calls, progress percentages, no failed evaluations) emits ZERO advisories
+    t_ok = TurnEvidenceTracker(str(tmp_path), "compile project")
+    for i in range(25):
+        edit(t_ok, "src/mod.c", i)
+        record(t_ok, "terminal", {"command": "make -j4"}, exit_code=0,
+               output=f"[{min(100, (i + 1) * 4)}%] Building C object mod.o\n")
+        assert not t_ok.strategy_note and not t_ok.stop_reason
+
+    # 4. Same-revision reruns without edits never trigger strategy checkpoint
+    t_same = TurnEvidenceTracker(str(tmp_path), "check metric")
+    edit(t_same, "model.py", 0)
+    for _ in range(6):
+        record(t_same, "terminal", {"command": "python3 eval.py"}, exit_code=0, output="accuracy: 50.0%\n")
+        assert not t_same.strategy_note
+
+
+def test_agent_delivers_strategy_checkpoint_outside_loop_guard(tmp_path, monkeypatch):
+    steps = []
+    for i in range(4):
+        steps.append([call("write_file", path="gen.py", content=f"x={i}")])
+        steps.append([call("terminal", command=f"python3 check_{i}.py")])
+    steps.append("Pivoting architecture.")
+    agent = scripted(tmp_path, monkeypatch, steps)
+    real = agent.registry.dispatch
+    run_idx = {"n": 0}
+
+    def dispatch(name, args):
+        if name == "terminal":
+            k = run_idx["n"]
+            run_idx["n"] += 1
+            out = f"debug_trace_variant_{k} state=0x{k:02x}\nN=1 exp=1 got={k + 2} FAIL\nN=208 exp=377 got={k + 5} FAIL\n"
+            return json.dumps({"exit_code": 0, "output": out})
+        return real(name, args)
+
+    monkeypatch.setattr(agent.registry, "dispatch", dispatch)
+    try:
+        res = agent.run("Solve circuit", max_iterations=12)
+        assert res["strategy_checkpoints_emitted"] == 1
+        assert res["loop_guards_triggered"] == 0
+        assert not res.get("progress_stop")
+        tool_texts = [str(m.get("content", "")) for m in res["messages"] if m.get("role") == "tool"]
+        assert any("[strategy_checkpoint:" in txt for txt in tool_texts)
+    finally:
+        agent.close()
+
+
+def test_strategy_checkpoint_astra_hardening_all_13_cases(tmp_path):
+    from darkwing.core.micro_compact import build_working_state_brief
+    from darkwing.core.verifier import parse_verification_measurement
+
+    # 1. Exit-0 comparison failure & partial ratio must NOT grant verification credit
+    t1 = TurnEvidenceTracker(str(tmp_path), "fix solver")
+    edit(t1, "solver.py", 0)
+    record(t1, "terminal", {"command": "python3 dbg.py"}, exit_code=0, output="N=1 exp=1 got=0 FAIL\n")
+    assert not t1.verified_after_last_edit and not t1.behavioral_verified_after_last_edit
+    assert check_pre_finish_gate(t1) is not None
+
+    t1b = TurnEvidenceTracker(str(tmp_path), "fix solver2")
+    edit(t1b, "solver.py", 0)
+    record(t1b, "terminal", {"command": "python3 eval.py"}, exit_code=0, output="4/10 cases passed\n")
+    assert not t1b.verified_after_last_edit
+
+    # 2. Improving exit-1 evaluations (1/10 -> 4/10 passed) must NEVER hard-stop
+    t2 = TurnEvidenceTracker(str(tmp_path), "improve eval")
+    for i in range(1, 5):
+        edit(t2, "app.py", i)
+        record(t2, "terminal", {"command": "python3 eval.py"}, exit_code=1, output=f"{i}/10 cases passed\n")
+        assert not t2.stop_reason
+
+    # 4 & 11. Pathological whitespace/huge digits don't stall or crash; .5 vs 5 & quoted multiword stay unequal
+    import time
+    t0 = time.monotonic()
+    assert parse_verification_measurement("expected" + (" " * 4000) + "1\n") is None
+    assert (time.monotonic() - t0) < 0.25
+    assert parse_verification_measurement("1/" + ("9" * 5000) + " cases passed\n") is None
+    m_dec = parse_verification_measurement("case1 exp=.5 got=5 FAIL\ncase2 exp=\"foo bar\" got=\"foo baz\" FAIL\n")
+    assert m_dec is not None and m_dec["failed"] == 2
+    assert parse_verification_measurement("case1 exp=1 got=1 PASS\ncase2 exp=2 got=2 FAIL\n") is None
+
+    # 5. Unrelated datasets reporting 4/10 cases passed do NOT collide; verdict-first keys stay distinct
+    t5 = TurnEvidenceTracker(str(tmp_path), "multi dataset")
+    for i, ds in enumerate(("ds_a", "ds_b", "ds_c", "ds_d")):
+        edit(t5, "model.py", i)
+        record(t5, "terminal", {"command": f"python3 eval.py --data {ds}"}, exit_code=0, output="4/10 cases passed\n")
+        assert not t5.strategy_note
+    m_va = parse_verification_measurement("FAIL case_A exp=1 got=0\nFAIL case_B exp=2 got=0\n")
+    m_vb = parse_verification_measurement("FAIL case_X exp=1 got=0\nFAIL case_Y exp=2 got=0\n")
+    assert m_va and m_vb and m_va["population"] != m_vb["population"]
+
+    # 6. Source search commands (rg) & grep-prefixed lines never trigger strategy checkpoints
+    assert parse_verification_measurement("src/demo.py:12: # accuracy: 91%\n") is None
+    t6 = TurnEvidenceTracker(str(tmp_path), "search code")
+    for i in range(4):
+        edit(t6, "app.py", i)
+        record(t6, "terminal", {"command": "rg -n accuracy src/"}, exit_code=0, output="accuracy: 91%\n")
+        assert not t6.strategy_note
+
+    # 7. Non-code edits (README.md) do NOT advance code revisions for strategy checkpoints
+    t7 = TurnEvidenceTracker(str(tmp_path), "update docs")
+    for i in range(4):
+        edit(t7, "README.md", i)
+        record(t7, "terminal", {"command": "python3 eval.py"}, exit_code=0, output="accuracy: 50.0%\n")
+        assert not t7.strategy_note
+
+    # 8. Unrelated metric does NOT erase active plateau summary
+    t8 = TurnEvidenceTracker(str(tmp_path), "two metrics")
+    for i in range(4):
+        edit(t8, "model.py", i)
+        record(t8, "terminal", {"command": "python3 eval_acc.py"}, exit_code=0,
+               output=f"run={i}\naccuracy: 50.0%\n")
+    assert "accuracy=50.0%" in t8.strategy_summary_line()
+    record(t8, "terminal", {"command": "python3 eval_sim.py"}, exit_code=0, output="similarity: 60.0%\n")
+    assert "accuracy=50.0%" in t8.strategy_summary_line()
+
+    # 9. Compaction brief with mmu_snapshot="" keeps Goal & Edited files alongside strategy_context
+    msgs = [
+        {"role": "user", "content": "Fix the solver"},
+        {"role": "assistant", "content": "", "tool_calls": [call("write_file", path="solver.py", content="x=1")]},
+        {"role": "tool", "tool_call_id": "write_file", "name": "write_file",
+         "content": json.dumps({"success": True, "path": "solver.py"})},
+    ]
+    brief = build_working_state_brief(msgs, mmu_snapshot="", strategy_context="Active evaluation plateau (3/3 fail)")
+    assert "- Goal: Fix the solver" in brief
+    assert "- Edited files: solver.py" in brief
+    assert "- Strategy status: Active evaluation plateau" in brief
+
+    # 10. Resolved code_mode batch clears pending strategy_note from earlier command in the same batch
+    t10 = TurnEvidenceTracker(str(tmp_path), "batch resolve")
+    for i in range(3):
+        edit(t10, "model.py", i)
+        record(t10, "terminal", {"command": "python3 eval.py"}, exit_code=0, output=f"r={i}\naccuracy: 50.0%\n")
+    edit(t10, "model.py", 99)
+    record(t10, "code_mode", {}, ok=True, commands_run=[
+        {"command": "python3 eval.py", "exit_code": 0, "tail": "accuracy: 50.0%",
+         "verification_measurement": {"kind": "metric", "metric": "accuracy", "value": 50.0, "population": "", "reliable_population": False}},
+        {"command": "python3 eval.py", "exit_code": 0, "tail": "accuracy: 100.0%",
+         "verification_measurement": {"kind": "metric", "metric": "accuracy", "value": 100.0, "population": "", "reliable_population": False}},
+    ])
+    assert not t10.strategy_note and not t10.strategy_summary_line()
+
+    # 12. Failed custom evaluator (exit code 1) IS observed by strategy tracker
+    t12 = TurnEvidenceTracker(str(tmp_path), "custom eval")
+    for i in range(4):
+        edit(t12, "app.py", i)
+        record(t12, "terminal", {"command": "./run_check"}, exit_code=1, output=f"iter={i}\n4/10 cases passed\n")
+    assert "[strategy_checkpoint:" in t12.strategy_note
+
+
 def test_stream_cannot_leak_claims_about_cancelled_turn(tmp_path):
     tokens = []
 
