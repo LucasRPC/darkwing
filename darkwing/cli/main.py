@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 from darkwing.config import env_flag, get_darkwing_home, load_config, save_default_config_if_missing
 from darkwing.core.prompt_sharpen import sharpen_prompt
+from darkwing.tools.command_guard import get_permission_mode
 from darkwing.tools.file_safety import get_read_block_error, redact_secrets
 
 from darkwing.runtime.adaptive_thinking import next_thinking_effort, normalize_thinking_effort
@@ -210,14 +211,20 @@ def expand_at_mentions(text: str, cwd: str) -> tuple[str, list[str]]:
 
 def _make_confirm_callback(ui: DarkwingUI, pause_watch: threading.Event) -> object:
     def _confirm(command: str, reason: str) -> bool:
+        from darkwing.tools.command_guard import set_permission_mode
+
         pause_watch.set()
         try:
             ui.render_safety_prompt(command, reason)
             sys.stdout.flush()
             try:
-                ans = input("Allow this destructive command? [y/N]: ").strip().lower()
+                ans = input("Allow this destructive command? [y/N/a(lways)]: ").strip().lower()
             except (EOFError, KeyboardInterrupt):
                 return False
+            if ans in ("a", "always", "auto"):
+                set_permission_mode("auto")
+                ui.warn("Permissions set to AUTO for this session (/permissions ask to re-enable prompts).")
+                return True
             return ans in ("y", "yes")
         finally:
             pause_watch.clear()
@@ -679,6 +686,7 @@ def _run_repl(
             hybrid_on=_env_on("DARKWING_HYBRID_ROUTER"),
             local_only=_env_on("DARKWING_LOCAL_ONLY") or bool(getattr(agent, "_force_local_only", False)),
             undo_depth=undo_depth,
+            permissions_mode=get_permission_mode(),
         )
 
     def _switch_local_engine(target_key: str) -> None:
@@ -770,6 +778,7 @@ def _run_repl(
                     web_on=_env_on("DARKWING_WEB_FETCH"),
                     hybrid_on=_env_on("DARKWING_HYBRID_ROUTER"),
                     local_only=_env_on("DARKWING_LOCAL_ONLY") or bool(getattr(agent, "_force_local_only", False)),
+                    permissions_mode=get_permission_mode(),
                 )
                 continue
 
@@ -1167,6 +1176,49 @@ def _run_repl(
                     ui.warn("web_fetch disabled (air-gapped local mode).")
                 else:
                     ui.info(f"web_fetch is currently {'ON' if _env_on('DARKWING_WEB_FETCH') else 'OFF'}. Use /web on or /web off.")
+                continue
+
+            if low == "/permissions" or low.startswith("/permissions ") or low == "/perm" or low.startswith("/perm "):
+                from darkwing.config import update_config_feature
+                from darkwing.tools.command_guard import normalize_permission_mode, set_permission_mode
+
+                tokens = line.split()[1:]
+                persist = any(tok.lower() in ("--save", "-s", "save", "default") for tok in tokens)
+                mode_tokens = [tok for tok in tokens if tok.lower() not in ("--save", "-s", "save", "default")]
+                if not mode_tokens:
+                    cur = get_permission_mode()
+                    if persist:
+                        cfg_p = update_config_feature("permissions_mode", cur, home=agent.home)
+                        ui.success(f"Saved permissions={cur.upper()} as default in {cfg_p}")
+                    else:
+                        desc = {
+                            "ask": "prompt [y/N/a] before destructive shell commands (default)",
+                            "auto": "auto-approve destructive shell commands without prompting",
+                            "deny": "hard-block all destructive shell commands",
+                        }[cur]
+                        ui.info(
+                            f"Permissions: {cur.upper()} — {desc}. "
+                            "Use /permissions ask | auto | deny (add --save to persist)."
+                        )
+                    continue
+                target_mode = normalize_permission_mode(mode_tokens[0])
+                if target_mode is None:
+                    ui.warn(
+                        f"Unknown permission mode '{mode_tokens[0]}'. "
+                        "Use: /permissions ask | auto | deny (add --save to persist)."
+                    )
+                    continue
+                set_permission_mode(target_mode)
+                saved_note = ""
+                if persist:
+                    cfg_p = update_config_feature("permissions_mode", target_mode, home=agent.home)
+                    saved_note = f" (saved to {cfg_p.name})"
+                if target_mode == "auto":
+                    ui.warn(f"Permissions set to AUTO — destructive shell commands run without prompting{saved_note}.")
+                elif target_mode == "deny":
+                    ui.success(f"Permissions set to DENY — destructive shell commands are hard-blocked{saved_note}.")
+                else:
+                    ui.success(f"Permissions set to ASK — prompting before destructive shell commands{saved_note}.")
                 continue
 
             if low == "/new":

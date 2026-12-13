@@ -81,6 +81,10 @@ _ROUTING_COMMANDS = (
     ("/local off", "Release the session routing restriction."),
     ("/web on", "Enable web fetching."),
     ("/web off", "Disable web fetching."),
+    ("/permissions", "Show destructive command policy (ask | auto | deny)."),
+    ("/permissions ask", "Prompt before destructive shell commands (default)."),
+    ("/permissions auto", "Auto-approve destructive commands (add --save to persist)."),
+    ("/permissions deny", "Block destructive shell commands without prompting."),
 )
 
 _WORKSPACE_COMMANDS = (
@@ -591,6 +595,7 @@ class DarkwingUI:
         hybrid_on: bool = False,
         local_only: bool = False,
         undo_depth: int = 0,
+        permissions_mode: str = "ask",
         width: Optional[int] = None,
     ) -> Any:
         if not _HAS_PTK:
@@ -626,9 +631,14 @@ class DarkwingUI:
             flags.append("HYBRID")
         if web_on:
             flags.append("WEB")
+        perm = (permissions_mode or "ask").lower()
+        if perm == "auto":
+            flags.append("AUTO")
+        elif perm == "deny":
+            flags.append("DENY")
         flash, until = self._flash_notice
         if flags:
-            add(" ".join(flags), "warn" if hybrid_on or web_on else "ok", clip=True)
+            add(" ".join(flags), "warn" if hybrid_on or web_on or perm == "auto" else "ok", clip=True)
         if flash and time.monotonic() < until:
             add(flash, "warn", clip=True)
         if self.pending_images:
@@ -1251,6 +1261,7 @@ class DarkwingUI:
         web_on: bool,
         hybrid_on: bool,
         local_only: bool,
+        permissions_mode: str = "ask",
     ) -> None:
         gpu = _gpu_metrics()
         branch, dirty = _git_info(agent.cwd)
@@ -1296,7 +1307,8 @@ class DarkwingUI:
             f"hybrid={'ON' if hybrid_on else 'off'}  ·  "
             f"local_only={'ON' if local_only else 'off'}  ·  "
             f"web={'ON' if web_on else 'off'}  ·  "
-            f"sharpen={'ON' if sharpen_on else 'off'}"
+            f"sharpen={'ON' if sharpen_on else 'off'}  ·  "
+            f"permissions={(permissions_mode or 'ask').upper()}"
         )
         tbl.add_row("Flags", Text(flags))
         self.console.print(Panel(tbl, title="Darkwing Flight Deck  /  Status", border_style="#334155"))

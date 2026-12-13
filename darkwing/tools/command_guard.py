@@ -3,12 +3,29 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 import re
 from typing import Callable, Optional
 
 from darkwing.config import env_flag
 
 ApprovalCallback = Callable[[str, str], bool]  # (command, reason) -> approved?
+
+PERMISSION_MODES: tuple[str, ...] = ("ask", "auto", "deny")
+_MODE_ALIASES: dict[str, str] = {
+    "ask": "ask",
+    "prompt": "ask",
+    "confirm": "ask",
+    "default": "ask",
+    "auto": "auto",
+    "yolo": "auto",
+    "bypass": "auto",
+    "allow": "auto",
+    "off": "auto",
+    "deny": "deny",
+    "strict": "deny",
+    "block": "deny",
+}
 
 _DESTRUCTIVE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r|\brm\s+--recursive\b", re.IGNORECASE),
@@ -52,6 +69,37 @@ def auto_approve_enabled() -> bool:
     return env_flag("DARKWING_AUTO_APPROVE", default=False)
 
 
+def normalize_permission_mode(raw: str) -> Optional[str]:
+    return _MODE_ALIASES.get((raw or "").strip().lower())
+
+
+def get_permission_mode() -> str:
+    """Return active destructive-command policy: ``ask``, ``auto``, or ``deny``."""
+    if not command_guard_enabled() or auto_approve_enabled():
+        return "auto"
+    raw = os.environ.get("DARKWING_PERMISSIONS", "").strip().lower()
+    if raw:
+        norm = normalize_permission_mode(raw)
+        if norm:
+            return norm
+    return "ask"
+
+
+def set_permission_mode(mode: str) -> str:
+    """Switch active process permission policy (``ask`` | ``auto`` | ``deny``)."""
+    norm = normalize_permission_mode(mode)
+    if norm is None:
+        raise ValueError(f"Unknown permission mode {mode!r}; expected one of: ask, auto, deny")
+    os.environ["DARKWING_PERMISSIONS"] = norm
+    if norm == "auto":
+        os.environ["DARKWING_COMMAND_GUARD"] = "1"
+        os.environ["DARKWING_AUTO_APPROVE"] = "1"
+    else:
+        os.environ["DARKWING_COMMAND_GUARD"] = "1"
+        os.environ["DARKWING_AUTO_APPROVE"] = "0"
+    return norm
+
+
 def inspect_command_risk(command: str) -> CommandRisk:
     """Inspect a shell command and return whether it matches a destructive pattern."""
     cmd = (command or "").strip()
@@ -69,13 +117,18 @@ def authorize_command(
     confirm_fn: Optional[ApprovalCallback] = None,
 ) -> tuple[bool, str]:
     """Check destructive guardrails. Returns ``(allowed, reason_if_blocked)``."""
-    if not command_guard_enabled():
+    mode = get_permission_mode()
+    if mode == "auto":
         return True, ""
     risk = inspect_command_risk(command)
     if not risk.is_destructive:
         return True, ""
-    if auto_approve_enabled():
-        return True, ""
+    if mode == "deny":
+        return (
+            False,
+            f"Blocked destructive command ({risk.reason}) by /permissions deny policy. "
+            "Switch with `/permissions ask` or `/permissions auto` to allow.",
+        )
     if confirm_fn is not None:
         try:
             if bool(confirm_fn(command, risk.reason)):

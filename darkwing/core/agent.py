@@ -309,6 +309,16 @@ class DarkwingAgent:
         self.session_store = SessionStore(self.home / "sessions.sqlite3") if enable_sessions else None
         self._recover_tool_intent = env_flag("DARKWING_EXPERIMENTAL_TOOL_RECOVERY")
         feat_cfg = self.config.get("features") or {}
+        if not any(
+            os.environ.get(k, "").strip()
+            for k in ("DARKWING_PERMISSIONS", "DARKWING_AUTO_APPROVE", "DARKWING_COMMAND_GUARD")
+        ):
+            cfg_perm = str(feat_cfg.get("permissions_mode") or "").strip().lower()
+            if cfg_perm and cfg_perm != "ask":
+                from darkwing.tools.command_guard import normalize_permission_mode, set_permission_mode
+
+                if normalize_permission_mode(cfg_perm):
+                    set_permission_mode(cfg_perm)
         mmu_enabled = env_flag("DARKWING_MMU_PAGING", bool(feat_cfg.get("mmu_paging", True)))
         _default_mmu_log_limit = (
             10000
