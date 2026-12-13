@@ -582,6 +582,7 @@ class StrataControl(_BaseLocalControl):
 
 QWEN4_PORT = int(os.environ.get("DARKWING_QWEN4_PORT", "8084") or 8084)
 _QWEN4_V0229_DIR = LAB_ROOT / "Strata-v0.2.29"
+_QWEN4_SWIFT_MINIPLUS_CFG = _QWEN4_V0229_DIR / "strata-v0229-swift-miniplus-dflash2.json"
 _QWEN4_XS_CFG = _QWEN4_V0229_DIR / "strata-v0229-iq4xs-dflash2.json"
 _QWEN4_V0229_DF2_CFG = _QWEN4_V0229_DIR / "strata-v0229-q4kxl-dflash2.json"
 _QWEN4_V0229_MTP_CFG = _QWEN4_V0229_DIR / "strata-v0229-q4kxl-mtp1207.json"
@@ -589,7 +590,10 @@ _QWEN4_V0228_DIR = LAB_ROOT / "Strata-v0.2.28"
 _QWEN4_V0228_Q4KXL_CFG = _QWEN4_V0228_DIR / "strata-qwen4-35b-a3b-abliterated-q4kxl.json"
 _QWEN4_V0226_DIR = LAB_ROOT / "Strata-v0.2.26"
 _QWEN4_LEGACY_DIR = LAB_ROOT / "Strata-qwen4"
-if _QWEN4_XS_CFG.is_file():
+if _QWEN4_SWIFT_MINIPLUS_CFG.is_file():
+    QWEN4_DIR = _QWEN4_V0229_DIR
+    QWEN4_CONFIG = _QWEN4_SWIFT_MINIPLUS_CFG
+elif _QWEN4_XS_CFG.is_file():
     QWEN4_DIR = _QWEN4_V0229_DIR
     QWEN4_CONFIG = _QWEN4_XS_CFG
 elif _QWEN4_V0229_DF2_CFG.is_file():
@@ -629,7 +633,7 @@ QWEN4_SERVER = next((p for p in _QWEN4_SERVER_CANDIDATES if p.is_file()), _QWEN4
 # Keep custom servers and non-DFlash2 fallbacks on their own defaults.
 QWEN4_PREFIX_TARGET = (
     (QWEN4_MODEL, QWEN4_PORT)
-    if QWEN4_CONFIG in (_QWEN4_XS_CFG, _QWEN4_V0229_DF2_CFG)
+    if QWEN4_CONFIG in (_QWEN4_SWIFT_MINIPLUS_CFG, _QWEN4_XS_CFG, _QWEN4_V0229_DF2_CFG)
     and QWEN4_MODEL == _QWEN4_CFG_MODEL
     and not os.environ.get("DARKWING_QWEN4_SERVER")
     and not os.environ.get("DARKWING_QWEN4_CONFIG")
