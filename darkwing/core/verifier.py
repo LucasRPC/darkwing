@@ -531,44 +531,61 @@ def _is_trivial_smoke_command(cmd: str) -> bool:
 
 
 _PY_EXC_LINE_RE = re.compile(
-    r"^\s*([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning|Exit)\b(?::.*)?)\s*$"
+    r"^\s*((?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning|Exit)|Exception|BaseException|KeyboardInterrupt|SystemExit))\b(?::.*)?\s*$"
 )
 _PYTEST_FAIL_LINE_RE = re.compile(r"^\s*(?:FAILED|ERROR)\s+(\S+::\S+)(?:\s+-\s+(.+))?$")
 _DIAG_ERR_LINE_RE = re.compile(
-    r"(?:^|:\s*)(?:fatal\s+)?error(?:\[[A-Za-z0-9_]+\])?:\s*\S.*|"
+    r"(?:^|:\s*)(?:fatal\s+)?error(?:\[[A-Za-z0-9_]+\]|\s+[A-Z]{1,4}\d{3,6})?:\s*\S.*|"
     r"^\s*---\s*FAIL:\s*\S+.*|"
-    r"\b(?:undefined reference to|panicked at|Segmentation fault|Aborted)\b.*",
+    r"\b(?:undefined reference to|panicked at|Segmentation fault|Aborted)\b.*|"
+    r"^(?:/[^\s:]+/)?(?:ba|da|z|a|k)?sh:\s*(?:line\s+\d+:\s*|\d+:\s*)?.*(?:not found|No such file or directory|Permission denied|syntax error).*$",
     re.IGNORECASE,
 )
 _CARET_LINE_RE = re.compile(r"^\s*[\^~]+\s*$")
-_VOLATILE_CAUSE_RE = re.compile(
-    r"\b0x[0-9a-fA-F]+\b|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b|\bin\s+\d+(?:\.\d+)?s\b"
-)
+_VOLATILE_ADDR_RE = re.compile(r"(?:\bat\s+0x[0-9a-fA-F]+\b|\b0x[0-9a-fA-F]{6,}\b)")
+_VOLATILE_TS_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b|\bin\s+\d+(?:\.\d+)?s\b")
+_VOLATILE_LOOPBACK_RE = re.compile(r"(?:https?://)?(?:127\.0\.0\.1|localhost|\[::1\]):\d+\b", re.IGNORECASE)
+_COMPILER_LOC_RE = re.compile(r"([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]{1,8}):\d+(?::\d+)?(?=:)")
+_MSVC_LOC_RE = re.compile(r"([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]{1,8})\(\d+(?:,\d+)?\)(?=\s*:)")
+_SHELL_LOC_RE = re.compile(r"^((?:/[^\s:]+/)?(?:ba|da|z|a|k)?sh:)\s*(?:line\s+\d+:\s*|\d+:\s*)", re.IGNORECASE)
 
 
 def _normalize_cause(text: str) -> str:
-    s = _VOLATILE_CAUSE_RE.sub("<v>", (text or "").strip())
-    return re.sub(r"\s+", " ", s)[:140]
+    s = (text or "").strip()
+    s = _SHELL_LOC_RE.sub(r"\1 ", s)
+    s = _COMPILER_LOC_RE.sub(r"\1:<loc>", s)
+    s = _MSVC_LOC_RE.sub(r"\1(<loc>)", s)
+    s = _VOLATILE_LOOPBACK_RE.sub("<loopback>", s)
+    s = _VOLATILE_ADDR_RE.sub("<addr>", s)
+    s = _VOLATILE_TS_RE.sub("<v>", s)
+    return re.sub(r"\s+", " ", s)
 
 
-def _extract_command_cause(output: str) -> str:
-    """Extract a stable failure signature from command output so distinct exposed bugs reset stall count."""
+def _hash_cause(prefix: str, payload: str) -> str:
+    digest = hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()[:16]
+    return f"{prefix}:{digest}"
+
+
+def extract_command_cause(output: str) -> tuple[str, str]:
+    """Return ``(internal_signature, safe_label)`` from command output without leaking raw payloads."""
     lines = [ln.strip() for ln in (output or "").splitlines() if ln.strip()]
     if not lines:
-        return ""
+        return "", ""
     pytest_fails: list[str] = []
     for ln in lines:
         m = _PYTEST_FAIL_LINE_RE.match(ln)
         if m:
             item = m.group(1)
             msg = (m.group(2) or "").strip()
-            pytest_fails.append(f"{item}: {msg}" if msg else item)
+            pytest_fails.append(_normalize_cause(f"{item}: {msg}" if msg else item))
     if pytest_fails:
-        return _normalize_cause(" ; ".join(pytest_fails[:3]))
+        canonical = "\n".join(sorted(set(pytest_fails)))
+        return _hash_cause("pytest", canonical), ""
     for idx in range(len(lines) - 1, -1, -1):
         m = _PY_EXC_LINE_RE.match(lines[idx])
         if m:
-            exc = m.group(1).strip()
+            exc_class = m.group(1)
+            exc = lines[idx]
             if ":" not in exc:
                 for back in range(idx - 1, max(-1, idx - 4), -1):
                     cand = lines[back]
@@ -576,11 +593,11 @@ def _extract_command_cause(output: str) -> str:
                         continue
                     exc = f"{exc} | {cand}"
                     break
-            return _normalize_cause(exc)
+            return _hash_cause(f"exc:{exc_class}", _normalize_cause(exc)), exc_class
     for ln in lines:
         if _DIAG_ERR_LINE_RE.search(ln):
-            return _normalize_cause(ln)
-    return ""
+            return _hash_cause("diag", _normalize_cause(ln)), ""
+    return "", ""
 
 
 @dataclass
@@ -680,7 +697,10 @@ class TurnEvidenceTracker:
             return f"{len(self.terminal_runs)} command(s) ran"
         return "no verification command or browser inspection ran"
 
-    def _observe(self, key: str, score: tuple[int, ...], detail: str, cause: str = "", *, trial: bool = False) -> None:
+    def _observe(
+        self, key: str, score: tuple[int, ...], detail: str, cause: str = "", *,
+        trial: bool = False, max_causes: Optional[int] = None,
+    ) -> None:
         if not any(score):
             self._outcomes.pop(key, None)
             return
@@ -688,14 +708,15 @@ class TurnEvidenceTracker:
         if prev is None or score < prev.best:
             self._outcomes[key] = _Outcome(score, self._revision, causes={cause} if cause else set())
             return
+        if not trial and prev.revision == self._revision:
+            return
         # A genuinely different exception can be the next failure exposed by
         # a repair. Alternating between previously seen failures is still a loop.
-        if cause and cause not in prev.causes and len(prev.causes) < 8 and score == prev.best:
+        under_cap = max_causes is None or len(prev.causes) < max_causes
+        if cause and cause not in prev.causes and under_cap and score == prev.best:
             prev.causes.add(cause)
             prev.revision = self._revision
             prev.stalled = 0
-            return
-        if not trial and prev.revision == self._revision:
             return
         prev.revision = self._revision
         prev.stalled += 1
@@ -858,6 +879,7 @@ class TurnEvidenceTracker:
     def _record_command(
         self, cmd: str, rc: int, tail: str, *, current: bool = True, checks: Optional[dict[str, Any]] = None,
         kind: str = "shell", raw_output: Optional[str] = None,
+        cause_override: str = "", label_override: str = "",
     ) -> None:
         self.terminal_runs.append({"kind": kind, "command": cmd[:120], "exit_code": rc, "tail": tail})
         self.last_failed_cmd = f"`{cmd[:60]}` (exit={rc})" if rc else ""
@@ -881,9 +903,20 @@ class TurnEvidenceTracker:
             else:
                 self._failed_checks.discard(check)
             fc = extract_failed_test_count(tail) if rc else 0
-            cause = _extract_command_cause(raw_output if raw_output is not None else tail) if rc else ""
-            detail = f"{fc} failing tests" if fc else (cause[:120] if cause else f"exit code {rc}")
-            self._observe("command " + check, (fc or int(bool(rc)),), detail, cause)
+            if rc:
+                if cause_override:
+                    cause, cause_label = cause_override, label_override
+                else:
+                    cause, cause_label = extract_command_cause(raw_output if raw_output is not None else tail)
+            else:
+                cause, cause_label = "", ""
+            if fc:
+                detail = f"{fc} failing tests"
+            elif cause_label:
+                detail = f"{cause_label} (exit code {rc})"
+            else:
+                detail = f"exit code {rc}"
+            self._observe("command " + check, (fc or int(bool(rc)),), detail, cause, max_causes=8)
             self.verified_after_last_edit = rc == 0 and not (self.pages.pending or self.pages.failures or self._failed_checks)
             if rc == 0 and not self._failed_checks:
                 self._code_verified_after_last_code_edit = True
@@ -1046,7 +1079,11 @@ class TurnEvidenceTracker:
                 if not isinstance(checks, dict):
                     checks = None
                 complete = len(cmd) < 120 or checks is not None
-                self._record_command(cmd, eff_rc, out_tail, current=idx >= cutoff and complete, checks=checks)
+                self._record_command(
+                    cmd, eff_rc, out_tail, current=idx >= cutoff and complete, checks=checks,
+                    cause_override=str(r.get("failure_cause") or ""),
+                    label_override=str(r.get("failure_label") or ""),
+                )
             if data.get("ok") is False or data.get("error"):
                 self._code_mode_err_streak += 1
                 if self._code_mode_err_streak >= 4:

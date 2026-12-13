@@ -147,6 +147,111 @@ def test_alternating_command_errors_still_trigger_progress_stop(tmp_path):
         assert bool(t.stop_reason) == (i == 4)
 
 
+def test_command_cause_hardening_all_edge_cases(tmp_path):
+    # 1. Secret / DSN in exception payload must NEVER leak into stop_reason.
+    t_sec = TurnEvidenceTracker(str(tmp_path), "fix db.py")
+    secret_dsn = "postgres://admin:SuperSecretPass99@db.internal:5432/prod"
+    for i in range(4):
+        edit(t_sec, "db.py", i)
+        record(t_sec, "terminal", {"command": "python3 db.py"}, exit_code=1,
+               output=f"ValueError: cannot connect to {secret_dsn}\n")
+    assert t_sec.stop_reason and "ValueError" in t_sec.stop_reason
+    assert "SuperSecretPass99" not in t_sec.stop_reason and "postgres://" not in t_sec.stop_reason
+
+    # 2. Code Mode propagates pre-truncation failure_cause for compiler errors followed by >6 lines.
+    from darkwing.core.verifier import extract_command_cause
+    t_cm = TurnEvidenceTracker(str(tmp_path), "fix main.c")
+    for i, sym in enumerate(("foo", "bar", "baz", "qux")):
+        edit(t_cm, "main.c", i)
+        full_gcc = f"main.c:12:5: error: '{sym}' undeclared\n" + "\n".join(f"note: context line {k}" for k in range(8))
+        sig, lbl = extract_command_cause(full_gcc)
+        assert sig
+        record(t_cm, "code_mode", {}, ok=True, commands_run=[{
+            "command": "gcc main.c", "exit_code": 1,
+            "tail": "\n".join(full_gcc.splitlines()[-6:]),
+            "failure_cause": sig, "failure_label": lbl,
+        }])
+        assert not t_cm.stop_reason
+
+    # 3. Shifting compiler line numbers & ephemeral localhost ports must STILL stall and stop on revision 4.
+    t_loc = TurnEvidenceTracker(str(tmp_path), "fix app.c")
+    for i in range(4):
+        edit(t_loc, "app.c", i)
+        record(t_loc, "terminal", {"command": "gcc app.c"}, exit_code=1,
+               output=f"app.c:{10 + i}:5: error: expected ';' before 'return'\n")
+        assert bool(t_loc.stop_reason) == (i == 3)
+
+    t_port = TurnEvidenceTracker(str(tmp_path), "fix client.py")
+    for i in range(4):
+        edit(t_port, "client.py", i)
+        record(t_port, "terminal", {"command": "python3 client.py"}, exit_code=1,
+               output=f"ConnectionError: failed to reach http://127.0.0.1:{50000 + i}/health\n")
+        assert bool(t_port.stop_reason) == (i == 3)
+
+    # 4. Pytest order permutations stall, while changing the 4th failing test resets stalls.
+    t_pt = TurnEvidenceTracker(str(tmp_path), "fix tests")
+    perms = [
+        ["FAILED tests/t.py::test_a", "FAILED tests/t.py::test_b", "FAILED tests/t.py::test_c"],
+        ["FAILED tests/t.py::test_c", "FAILED tests/t.py::test_a", "FAILED tests/t.py::test_b"],
+        ["FAILED tests/t.py::test_b", "FAILED tests/t.py::test_c", "FAILED tests/t.py::test_a"],
+        ["FAILED tests/t.py::test_a", "FAILED tests/t.py::test_c", "FAILED tests/t.py::test_b"],
+    ]
+    for i, lines in enumerate(perms):
+        edit(t_pt, "app.py", i)
+        record(t_pt, "terminal", {"command": "pytest -q"}, exit_code=1, output="\n".join(lines) + "\n3 failed\n")
+        assert bool(t_pt.stop_reason) == (i == 3)
+
+    t_pt4 = TurnEvidenceTracker(str(tmp_path), "fix 4 tests")
+    for i in range(4):
+        edit(t_pt4, "app.py", i)
+        out = "\n".join([
+            "FAILED tests/t.py::test_1", "FAILED tests/t.py::test_2",
+            "FAILED tests/t.py::test_3", f"FAILED tests/t.py::test_extra_{i}", "4 failed",
+        ])
+        record(t_pt4, "terminal", {"command": "pytest -q"}, exit_code=1, output=out)
+        assert not t_pt4.stop_reason
+
+    # 5. Browser distinct errors are NOT capped at 8.
+    t_br = TurnEvidenceTracker(str(tmp_path), "fix frontend")
+    for i in range(11):
+        edit(t_br, "index.html", i)
+        inspect(t_br, 1, console_errors=[f"ReferenceError: v{i} is not defined"])
+        assert not t_br.stop_reason
+
+    # 6. Rerunning unchanged command without edit (transient error) must NOT reset accumulated stalls.
+    t_rerun = TurnEvidenceTracker(str(tmp_path), "fix flaky.py")
+    for i in range(3):
+        edit(t_rerun, "flaky.py", i)
+        record(t_rerun, "terminal", {"command": "python3 flaky.py"}, exit_code=1, output="ValueError: same\n")
+    # Now stalled == 2; rerun WITHOUT edit getting a transient TimeoutError must keep stalled == 2.
+    record(t_rerun, "terminal", {"command": "python3 flaky.py"}, exit_code=1, output="TimeoutError: transient\n")
+    edit(t_rerun, "flaky.py", 99)
+    record(t_rerun, "terminal", {"command": "python3 flaky.py"}, exit_code=1, output="ValueError: same\n")
+    assert t_rerun.stop_reason
+
+    # 7. Short hex opcodes stay distinct (not collapsed to <addr>).
+    t_hex = TurnEvidenceTracker(str(tmp_path), "fix vm.py")
+    for i in range(1, 5):
+        edit(t_hex, "vm.py", i)
+        record(t_hex, "terminal", {"command": "python3 vm.py"}, exit_code=1,
+               output=f"ValueError: unsupported opcode 0x0{i}\n")
+        assert not t_hex.stop_reason
+
+    # 8. Bare Exception, TS error, MSVC error, and POSIX shell errors are recognized.
+    t_diag = TurnEvidenceTracker(str(tmp_path), "fix build")
+    diag_outputs = [
+        "Exception: stage one broken\n",
+        "src/app.ts(10,2): error TS1005: ';' expected.\n",
+        "main.cpp(42): error C2065: 'foo': undeclared identifier\n",
+        "/bin/sh: 1: cmake: not found\n",
+        "/bin/sh: 1: ninja: not found\n",
+    ]
+    for i, out in enumerate(diag_outputs):
+        edit(t_diag, "Makefile", i)
+        record(t_diag, "terminal", {"command": "make build"}, exit_code=1, output=out)
+        assert not t_diag.stop_reason
+
+
 def test_stream_cannot_leak_claims_about_cancelled_turn(tmp_path):
     tokens = []
 

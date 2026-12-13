@@ -25,7 +25,7 @@ import traceback
 from typing import Any, Callable, Iterable, Optional
 
 from darkwing.core.epoch_archive import EpochArchiveStore
-from darkwing.core.verifier import classify_command, invalidates_verification
+from darkwing.core.verifier import classify_command, extract_command_cause, invalidates_verification
 from darkwing.tools.file_ops import patch_tool, write_file_tool
 from darkwing.tools.file_safety import get_read_block_error, resolve_safe_path
 from darkwing.tools.search_tool import search_files_tool
@@ -251,13 +251,21 @@ class DarkwingSDK:
         )
         parsed = json.loads(raw)
         if isinstance(parsed, dict) and "exit_code" in parsed:
-            out_tail = "\n".join(str(parsed.get("output") or "").splitlines()[-6:])[-400:]
+            raw_out = str(parsed.get("output") or "")
+            out_tail = "\n".join(raw_out.splitlines()[-6:])[-400:]
             cmd = command.strip()
+            rc = int(parsed["exit_code"])
             run = {
                 "command": cmd[:120],
-                "exit_code": int(parsed["exit_code"]),
+                "exit_code": rc,
                 "tail": out_tail,
             }
+            if rc != 0 or parsed.get("reported_test_failure"):
+                sig, label = extract_command_cause(raw_out[-1600:])
+                if sig:
+                    run["failure_cause"] = sig
+                if label:
+                    run["failure_label"] = label
             if len(cmd) >= 120:
                 run["command_checks"] = classify_command(cmd)
             if parsed.get("reported_test_failure"):
