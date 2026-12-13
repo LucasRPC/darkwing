@@ -1194,6 +1194,7 @@ def create_app(
     def api_status() -> dict[str, Any]:
         sessions = dw_agent.session_store.list_sessions(15) if dw_agent.session_store else []
         sts, ports = hub.status_snapshot()
+        seppia_status = sts["seppia"]
         q4_status = sts["qwen4"]
         q35_status = sts["qwen35"]
         q_status = sts["qwen"]
@@ -1224,6 +1225,7 @@ def create_app(
             "thinking_effort": dw_agent.settings.thinking_effort,
             "managed_engines_available": managed_avail,
             "engines": engine_catalog,
+            "seppia": seppia_status,
             "qwen4": q4_status,
             "qwen35": q35_status,
             "qwen": q_status,
@@ -1400,6 +1402,7 @@ def create_app(
 
     @app.post("/api/qwen/unload")
     def api_qwen_unload() -> dict[str, Any]:
+        hub.seppia.stop()
         hub.qwen4.stop()
         hub.strata.stop()
         return hub.qwen.stop()

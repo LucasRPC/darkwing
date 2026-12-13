@@ -506,3 +506,28 @@ def test_m5_local_only_and_workspace_scoped_scars(tmp_path: Path) -> None:
             mmu2.close()
     finally:
         mmu.close()
+
+
+def test_seppia_managed_engine_command_and_aliases() -> None:
+    """Verify Seppia v0.6.4 managed engine wiring, aliases, and VRAM-capped command builder."""
+    from darkwing.runtime.local_qwen import (
+        ENGINE_ORDER,
+        ENGINE_SPECS,
+        SeppiaControl,
+        build_seppia_command,
+        resolve_engine_key,
+    )
+
+    assert ENGINE_ORDER[0] == "seppia"
+    assert resolve_engine_key("seppia") == "seppia"
+    assert resolve_engine_key("swift") == "seppia"
+    assert resolve_engine_key("heretic") == "seppia"
+    assert ENGINE_SPECS["seppia"]["context_length"] == 262144
+    cmd = build_seppia_command(port=8095)
+    assert "serve" in cmd
+    assert "--port" in cmd and "8095" in cmd
+    assert "--vram-budget" in cmd
+    assert "--embed-host" in cmd
+    ctrl = SeppiaControl(port=8095)
+    assert ctrl.backend_name == "seppia"
+

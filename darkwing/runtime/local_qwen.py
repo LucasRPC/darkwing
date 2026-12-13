@@ -749,6 +749,133 @@ class Qwen4Control(_BaseLocalControl):
         return out
 
 
+SEPPIA_PORT = int(os.environ.get("DARKWING_SEPPIA_PORT", "8085") or 8085)
+SEPPIA_EXE = LAB_ROOT / "runtimes" / "seppia-v0.6.4" / "bin" / "seppia.exe"
+SEPPIA_MODEL_PATH = (
+    LAB_ROOT
+    / "models"
+    / "Swift-Qwen4-35B-A3B"
+    / "Heretic-UD-IQ4_XS"
+    / "Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-IQ4_XS-00001-of-00002.gguf"
+)
+SEPPIA_DFLASH2_DIR = LAB_ROOT / "models" / "qwen4-35b-a3b" / "DFlash2-hf"
+SEPPIA_MMPROJ = LAB_ROOT / "models" / "qwen4-35b-a3b" / "mmproj-F16.gguf"
+SEPPIA_ALIAS = (
+    os.environ.get("DARKWING_SEPPIA_MODEL", "").strip()
+    or "swift-qwen4-35b-a3b-heretic-ud-iq4_xs"
+)
+
+
+def _resolve_seppia_exe() -> Path:
+    env_bin = os.environ.get("DARKWING_SEPPIA_EXE", "").strip()
+    if env_bin:
+        return Path(env_bin)
+    return SEPPIA_EXE
+
+
+def _resolve_seppia_model() -> Path:
+    env_m = os.environ.get("DARKWING_SEPPIA_MODEL_PATH", "").strip()
+    if env_m:
+        return Path(env_m)
+    return SEPPIA_MODEL_PATH
+
+
+def _resolve_seppia_drafter() -> Path | None:
+    env_d = os.environ.get("DARKWING_SEPPIA_DRAFTER_PATH", "").strip()
+    p = Path(env_d) if env_d else SEPPIA_DFLASH2_DIR
+    return p if p.is_dir() else None
+
+
+def _resolve_seppia_mmproj() -> Path | None:
+    if os.environ.get("DARKWING_SEPPIA_NO_VISION", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    env_mm = os.environ.get("DARKWING_SEPPIA_MMPROJ_PATH", "").strip()
+    p = Path(env_mm) if env_mm else SEPPIA_MMPROJ
+    return p if p.is_file() else None
+
+
+def build_seppia_command(port: int = SEPPIA_PORT) -> list[str]:
+    exe = _resolve_seppia_exe()
+    mdl = _resolve_seppia_model()
+    drafter_dir = _resolve_seppia_drafter()
+    mmproj = _resolve_seppia_mmproj()
+    alias = os.environ.get("DARKWING_SEPPIA_MODEL", SEPPIA_ALIAS).strip() or SEPPIA_ALIAS
+    ctx = _env_int("DARKWING_SEPPIA_CTX", 262144, minimum=16384)
+    vram_budget = os.environ.get("DARKWING_SEPPIA_VRAM_BUDGET", "22gb").strip() or "22gb"
+    kv_fmt = os.environ.get("DARKWING_SEPPIA_KV", "int8").strip() or "int8"
+    quant_spec = f"kv={kv_fmt},vision=w4a8" if mmproj is not None else f"kv={kv_fmt}"
+    cmd = [
+        str(exe),
+        "serve",
+        str(mdl),
+        "--quant", quant_spec,
+        "--embed-host",
+        "--vram-budget", vram_budget,
+        "--ctx", ctx,
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "--model-id", alias,
+    ]
+    if drafter_dir is not None:
+        cmd.extend(["--drafter", "dflash2", "--drafter-path", str(drafter_dir)])
+    else:
+        cmd.extend(["--drafter", "mtp"])
+    if mmproj is not None:
+        cmd.extend(["--vision", str(mmproj)])
+    return cmd
+
+
+class SeppiaControl(_BaseLocalControl):
+    """Manage local Seppia C++20/CUDA Qwen4-35B-A3B (Swift Heretic UD-IQ4_XS + DFlash2 + W4A8 Vision)."""
+
+    backend_name = "seppia"
+    display_name = "Seppia Qwen4-35B-A3B (Swift Heretic IQ4_XS)"
+    exit_label = "seppia"
+    log_filename = "seppia.log"
+    default_timeout = 120.0
+    poll_interval = 0.4
+
+    def __init__(self, port: int = SEPPIA_PORT, state_root: Path | None = None) -> None:
+        super().__init__(port=port, state_root=state_root or (get_darkwing_home() / "seppia-service"))
+
+    def is_installed(self) -> bool:
+        return _resolve_seppia_exe().is_file() and _resolve_seppia_model().is_file()
+
+    def _is_healthy(self) -> bool:
+        if not _port_busy(self.port):
+            return False
+        if not _healthy(self.port):
+            return False
+        served = _query_served_models(self.port, timeout=1.0)
+        if not served:
+            return False
+        want = os.environ.get("DARKWING_SEPPIA_MODEL", SEPPIA_ALIAS).strip() or SEPPIA_ALIAS
+        return want in served or any("qwen4" in m.lower() for m in served)
+
+    def _build_command(self) -> list[str]:
+        return build_seppia_command(self.port)
+
+    def _validate_command(self, cmd: list[str]) -> str | None:
+        exe = _resolve_seppia_exe()
+        mdl = _resolve_seppia_model()
+        if not exe.is_file():
+            return f"Seppia binary not found: {exe}"
+        if not mdl.is_file():
+            return f"Seppia model GGUF not found: {mdl}"
+        return None
+
+    def _spawn_cwd(self, cmd: list[str]) -> str:
+        return str(Path(cmd[0]).parent)
+
+    def _enrich_ready(self, out: dict, cmd: list[str]) -> dict:
+        out["model"] = os.environ.get("DARKWING_SEPPIA_MODEL", SEPPIA_ALIAS).strip() or SEPPIA_ALIAS
+        out["n_ctx"] = int(_env_int("DARKWING_SEPPIA_CTX", 262144, minimum=16384))
+        out["kv_cache"] = os.environ.get("DARKWING_SEPPIA_KV", "int8").strip() or "int8"
+        out["max_output_tokens"] = ENGINE_SPECS["seppia"]["max_output_tokens"]
+        out["vision_enabled"] = _resolve_seppia_mmproj() is not None
+        return out
+
+
 QWEN35_PORT = 8086
 QWEN35_ALIAS = "qwen3.5-9b-ud-q4_k_xl"
 QWEN35_SERVER = (
@@ -852,19 +979,33 @@ class Qwen35Control(_BaseLocalControl):
 
 
 ENGINE_SPECS: dict[str, dict[str, object]] = {
+    "seppia": {
+        "key": "seppia",
+        "provider": "seppia",
+        "label": "Qwen4 35B · Seppia Swift Heretic",
+        "short": "Seppia Qwen4",
+        "model": SEPPIA_ALIAS,
+        "port": SEPPIA_PORT,
+        "context_length": 262144,
+        "max_output_tokens": 32768,
+        "thinking_effort": None,
+        "kv": "int8",
+        "speed": "~350–510 tok/s",
+        "note": "256K KV · Seppia v0.6.4 DFlash2 · CUDA W4A8 Vision · 4-bit Swift Heretic Flagship",
+    },
     "qwen4": {
         "key": "qwen4",
         "provider": "strata",
-        "label": "Qwen4 35B-A3B · IQ4_XS" if _TUNED_XS else "Qwen4 35B-A3B",
-        "short": "Qwen4 35B",
+        "label": "Qwen4 35B-A3B · IQ4_XS" if _TUNED_XS else "Qwen4 35B-A3B · Strata",
+        "short": "Strata Qwen4",
         "model": QWEN4_MODEL,
         "port": QWEN4_PORT,
         "context_length": 262144,
         "max_output_tokens": 16384 if _TUNED_XS else 32768,
         "thinking_effort": "xhigh" if _TUNED_XS else None,
         "kv": "int8",
-        "speed": "~260–308 tok/s",
-        "note": "256K int8 KV · Strata v0.2.29 DFlash2 · Vision · Flagship coder",
+        "speed": "~255–350 tok/s",
+        "note": "256K int8 KV · Strata v0.2.29 DFlash2 · Swift MiniPlus V3 · ~18 GB VRAM",
     },
     "qwen35": {
         "key": "qwen35",
@@ -908,11 +1049,16 @@ ENGINE_SPECS: dict[str, dict[str, object]] = {
 }
 
 ENGINE_ALIASES: dict[str, str] = {
+    "seppia": "seppia",
+    "swift": "seppia",
+    "heretic": "seppia",
+    "fast": "seppia",
     "qwen4": "qwen4",
     "q4": "qwen4",
     "35b": "qwen4",
     "qwen4-35b": "qwen4",
     "qwen4-35b-a3b": "qwen4",
+    "miniplus": "qwen4",
     "qwen35": "qwen35",
     "qwen3.5": "qwen35",
     "qwen3.5-9b": "qwen35",
@@ -932,7 +1078,7 @@ ENGINE_ALIASES: dict[str, str] = {
     "flash-next": "strata",
 }
 
-ENGINE_ORDER: tuple[str, ...] = ("qwen4", "qwen35", "qwen", "strata")
+ENGINE_ORDER: tuple[str, ...] = ("seppia", "qwen4", "qwen35", "qwen", "strata")
 
 
 def resolve_engine_key(name: str) -> str | None:
@@ -940,14 +1086,14 @@ def resolve_engine_key(name: str) -> str | None:
 
 
 def has_managed_local_engines(statuses: dict[str, dict] | None = None) -> bool:
-    """Return True if any managed local GPU runtime (Strata/llamAmpere) is running or installed on disk."""
+    """Return True if any managed local GPU runtime (Seppia/Strata/llamAmpere) is running or installed on disk."""
     if statuses:
         for st in statuses.values():
             if isinstance(st, dict) and st.get("state") in ("ready", "loading"):
                 return True
     return any(
         p.is_file()
-        for p in (QWEN4_CONFIG, QWEN4_SERVER, QWEN35_MODEL, STRATA_CONFIG, STRATA_SERVER, SERVER)
+        for p in (SEPPIA_EXE, QWEN4_CONFIG, QWEN4_SERVER, QWEN35_MODEL, STRATA_CONFIG, STRATA_SERVER, SERVER)
     )
 
 
@@ -960,12 +1106,14 @@ class LocalEngineHub:
     def __init__(
         self,
         *,
+        seppia: SeppiaControl | None = None,
         qwen4: Qwen4Control | None = None,
         qwen35: Qwen35Control | None = None,
         qwen: QwenControl | None = None,
         strata: StrataControl | None = None,
         lock_root: Path | None = None,
     ) -> None:
+        self.seppia = seppia or SeppiaControl()
         self.qwen4 = qwen4 or Qwen4Control()
         self.qwen35 = qwen35 or Qwen35Control()
         self.qwen = qwen or QwenControl()
@@ -974,6 +1122,8 @@ class LocalEngineHub:
 
     def controller(self, key: str) -> _BaseLocalControl:
         resolved = resolve_engine_key(key)
+        if resolved == "seppia":
+            return self.seppia
         if resolved == "qwen4":
             return self.qwen4
         if resolved == "qwen35":
