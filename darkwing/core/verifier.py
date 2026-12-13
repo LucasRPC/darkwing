@@ -530,6 +530,59 @@ def _is_trivial_smoke_command(cmd: str) -> bool:
     return bool(_TRIVIAL_SMOKE_RE.match(s))
 
 
+_PY_EXC_LINE_RE = re.compile(
+    r"^\s*([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning|Exit)\b(?::.*)?)\s*$"
+)
+_PYTEST_FAIL_LINE_RE = re.compile(r"^\s*(?:FAILED|ERROR)\s+(\S+::\S+)(?:\s+-\s+(.+))?$")
+_DIAG_ERR_LINE_RE = re.compile(
+    r"(?:^|:\s*)(?:fatal\s+)?error(?:\[[A-Za-z0-9_]+\])?:\s*\S.*|"
+    r"^\s*---\s*FAIL:\s*\S+.*|"
+    r"\b(?:undefined reference to|panicked at|Segmentation fault|Aborted)\b.*",
+    re.IGNORECASE,
+)
+_CARET_LINE_RE = re.compile(r"^\s*[\^~]+\s*$")
+_VOLATILE_CAUSE_RE = re.compile(
+    r"\b0x[0-9a-fA-F]+\b|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b|\bin\s+\d+(?:\.\d+)?s\b"
+)
+
+
+def _normalize_cause(text: str) -> str:
+    s = _VOLATILE_CAUSE_RE.sub("<v>", (text or "").strip())
+    return re.sub(r"\s+", " ", s)[:140]
+
+
+def _extract_command_cause(output: str) -> str:
+    """Extract a stable failure signature from command output so distinct exposed bugs reset stall count."""
+    lines = [ln.strip() for ln in (output or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    pytest_fails: list[str] = []
+    for ln in lines:
+        m = _PYTEST_FAIL_LINE_RE.match(ln)
+        if m:
+            item = m.group(1)
+            msg = (m.group(2) or "").strip()
+            pytest_fails.append(f"{item}: {msg}" if msg else item)
+    if pytest_fails:
+        return _normalize_cause(" ; ".join(pytest_fails[:3]))
+    for idx in range(len(lines) - 1, -1, -1):
+        m = _PY_EXC_LINE_RE.match(lines[idx])
+        if m:
+            exc = m.group(1).strip()
+            if ":" not in exc:
+                for back in range(idx - 1, max(-1, idx - 4), -1):
+                    cand = lines[back]
+                    if _CARET_LINE_RE.match(cand) or cand.startswith('File "'):
+                        continue
+                    exc = f"{exc} | {cand}"
+                    break
+            return _normalize_cause(exc)
+    for ln in lines:
+        if _DIAG_ERR_LINE_RE.search(ln):
+            return _normalize_cause(ln)
+    return ""
+
+
 @dataclass
 class _Outcome:
     """Compare the same check across distinct revisions, independently of intervening calls."""
@@ -633,11 +686,11 @@ class TurnEvidenceTracker:
             return
         prev = self._outcomes.get(key)
         if prev is None or score < prev.best:
-            self._outcomes[key] = _Outcome(score, self._revision, causes={cause})
+            self._outcomes[key] = _Outcome(score, self._revision, causes={cause} if cause else set())
             return
         # A genuinely different exception can be the next failure exposed by
         # a repair. Alternating between previously seen failures is still a loop.
-        if cause and cause not in prev.causes and score == prev.best:
+        if cause and cause not in prev.causes and len(prev.causes) < 8 and score == prev.best:
             prev.causes.add(cause)
             prev.revision = self._revision
             prev.stalled = 0
@@ -804,7 +857,7 @@ class TurnEvidenceTracker:
 
     def _record_command(
         self, cmd: str, rc: int, tail: str, *, current: bool = True, checks: Optional[dict[str, Any]] = None,
-        kind: str = "shell",
+        kind: str = "shell", raw_output: Optional[str] = None,
     ) -> None:
         self.terminal_runs.append({"kind": kind, "command": cmd[:120], "exit_code": rc, "tail": tail})
         self.last_failed_cmd = f"`{cmd[:60]}` (exit={rc})" if rc else ""
@@ -828,7 +881,9 @@ class TurnEvidenceTracker:
             else:
                 self._failed_checks.discard(check)
             fc = extract_failed_test_count(tail) if rc else 0
-            self._observe("command " + check, (fc or int(bool(rc)),), f"{fc} failing tests" if fc else f"exit code {rc}")
+            cause = _extract_command_cause(raw_output if raw_output is not None else tail) if rc else ""
+            detail = f"{fc} failing tests" if fc else (cause[:120] if cause else f"exit code {rc}")
+            self._observe("command " + check, (fc or int(bool(rc)),), detail, cause)
             self.verified_after_last_edit = rc == 0 and not (self.pages.pending or self.pages.failures or self._failed_checks)
             if rc == 0 and not self._failed_checks:
                 self._code_verified_after_last_code_edit = True
@@ -1036,7 +1091,11 @@ class TurnEvidenceTracker:
                 out_tail = "\n".join(raw_out.splitlines()[-6:])[-400:]
                 failed_in_out = rc == 0 and (data.get("reported_test_failure") or output_shows_test_failure(raw_out))
                 eff_rc = 1 if failed_in_out else rc
-                self._record_command(cmd, eff_rc, out_tail, kind="speculate_verify" if data.get("isolated") else "shell")
+                self._record_command(
+                    cmd, eff_rc, out_tail,
+                    kind="speculate_verify" if data.get("isolated") else "shell",
+                    raw_output=raw_out[-1600:],
+                )
                 if _TEST_SUITE_CMD_RE.search(cmd):
                     history = self._test_fail_history.setdefault(cmd, [])
                     if eff_rc == 0:

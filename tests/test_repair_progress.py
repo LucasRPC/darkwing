@@ -107,6 +107,46 @@ def test_distinct_browser_errors_and_honest_handoff_are_preserved(tmp_path):
     assert t.checked_reply(text) == text
 
 
+def test_distinct_command_exceptions_reset_stall_while_repeats_still_stop(tmp_path):
+    t = TurnEvidenceTracker(str(tmp_path), "generate gates.txt")
+    # 4 genuinely distinct sequential Python errors (as in iterative script debugging) must NOT abort.
+    distinct_outputs = [
+        'Traceback (most recent call last):\n  File "/app/gen.py", line 42\n    put(ZERO)\nNameError: name \'ZERO\' is not defined\n',
+        'Traceback (most recent call last):\n  File "/app/gen.py", line 28\n    gate[idx] = text\nNameError: name \'gate\' is not defined\n',
+        'Traceback (most recent call last):\n  File "/app/gen.py", line 260\n    return vec[0]\nIndexError: list index out of range\n',
+        'Traceback (most recent call last):\n  File "/app/gen.py", line 104\n    zip(a, b)\nTypeError: \'int\' object is not iterable\n',
+        'Traceback (most recent call last):\n  File "/app/gen.py", line 120\n    assert len(out) == 32\n           ^^^^^^^^^^^^^^\nAssertionError\n',
+        'Traceback (most recent call last):\n  File "/app/gen.py", line 135\n    assert out[-1] == 1\n           ^^^^^^^^^^^^\nAssertionError\n',
+    ]
+    for i, out in enumerate(distinct_outputs):
+        edit(t, "gen.py", i)
+        record(t, "terminal", {"command": "python3 gen.py"}, exit_code=1, output=out)
+        assert not t.stop_reason, f"False progress stop on distinct error #{i}: {t.stop_reason}"
+
+    # Repeating the SAME bare AssertionError (even if its line number shifts) must still trigger stop_reason after 3 stalls.
+    for j in range(3):
+        edit(t, "gen.py", 100 + j)
+        shifted = (
+            f'Traceback (most recent call last):\n  File "/app/gen.py", line {136 + j}\n'
+            '    assert out[-1] == 1\n           ^^^^^^^^^^^^\nAssertionError\n'
+        )
+        record(t, "terminal", {"command": "python3 gen.py"}, exit_code=1, output=shifted)
+        assert bool(t.stop_reason) == (j == 2)
+    assert "AssertionError" in t.stop_reason
+
+
+def test_alternating_command_errors_still_trigger_progress_stop(tmp_path):
+    t = TurnEvidenceTracker(str(tmp_path), "fix design.py")
+    err_a = 'Traceback (most recent call last):\n  File "/app/design.py", line 16\nValueError: bad unpack\n'
+    err_b = 'Traceback (most recent call last):\n  File "/app/design.py", line 21\nTypeError: bad type\n'
+    # First occurrence of A and B are new; oscillating back to A -> B -> A must stop on the 3rd stalled revision.
+    seq = [err_a, err_b, err_a, err_b, err_a]
+    for i, out in enumerate(seq):
+        edit(t, "design.py", i)
+        record(t, "terminal", {"command": "python3 design.py"}, exit_code=1, output=out)
+        assert bool(t.stop_reason) == (i == 4)
+
+
 def test_stream_cannot_leak_claims_about_cancelled_turn(tmp_path):
     tokens = []
 
