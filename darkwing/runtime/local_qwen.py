@@ -803,7 +803,8 @@ def build_seppia_command(port: int = SEPPIA_PORT) -> list[str]:
     ctx = _env_int("DARKWING_SEPPIA_CTX", 262144, minimum=16384)
     vram_budget = os.environ.get("DARKWING_SEPPIA_VRAM_BUDGET", "22gb").strip() or "22gb"
     kv_fmt = os.environ.get("DARKWING_SEPPIA_KV", "int8").strip() or "int8"
-    quant_spec = f"kv={kv_fmt},vision=w4a8" if mmproj is not None else f"kv={kv_fmt}"
+    vis_fmt = os.environ.get("DARKWING_SEPPIA_VISION_QUANT", "int8").strip() or "int8"
+    quant_spec = f"kv={kv_fmt},vision={vis_fmt}" if mmproj is not None else f"kv={kv_fmt}"
     cmd = [
         str(exe),
         "serve",
@@ -991,7 +992,7 @@ ENGINE_SPECS: dict[str, dict[str, object]] = {
         "thinking_effort": None,
         "kv": "int8",
         "speed": "~350–510 tok/s",
-        "note": "256K KV · Seppia v0.6.4 DFlash2 · CUDA W4A8 Vision · 4-bit Swift Heretic Flagship",
+        "note": "256K KV · Seppia v0.6.4 DFlash2 · CUDA INT8 Vision · 4-bit Swift Heretic Flagship",
     },
     "qwen4": {
         "key": "qwen4",
