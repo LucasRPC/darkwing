@@ -524,5 +524,69 @@ def test_qwen4_anti_rut_sampling_bumps_temperature_and_presence_penalty_on_loop_
     # Loop-recovery retry switches to anti-rut sampling so it breaks out of deterministic loops
     assert seen_calls[1]["temperature"] == 0.6
     assert seen_calls[1]["top_p"] == 0.95
-    assert seen_calls[1]["presence_penalty"] == 0.5
+    assert seen_calls[1]["presence_penalty"] == 0.6
+    # Loop-recovery nudge must stay ephemeral and never pollute persisted session messages
+    assert not any("repetition loop" in str(m.get("content", "")) for m in res["messages"])
+
+
+def test_qwen4_high_context_applies_presence_penalty_and_preserves_kv_effort_on_loop_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DARKWING_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("DARKWING_EXACT_LOCAL_ADMISSION", "0")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    seen_calls: list[dict] = []
+    paragraph = (
+        "Actually, let me reconsider the startup flow and check whether the launcher validates every flag.\n"
+        "First it checks the service state and local IPC handle, then it inspects the config manifest.\n"
+        "Let me check the process list and verify the exact return status before deciding on a patch.\n\n"
+    )
+
+    def fake_create(**kwargs):
+        seen_calls.append(dict(kwargs))
+        if len(seen_calls) == 1:
+            chunks = [paragraph[i : i + 64] for i in range(0, len(paragraph), 64)] * 10
+            return iter([
+                SimpleNamespace(
+                    usage=None,
+                    choices=[SimpleNamespace(finish_reason=None, delta=SimpleNamespace(reasoning_content=c, content=None, tool_calls=None))],
+                )
+                for c in chunks
+            ])
+        return iter([
+            SimpleNamespace(
+                usage=SimpleNamespace(prompt_tokens=42000, completion_tokens=12),
+                choices=[SimpleNamespace(finish_reason="stop", delta=SimpleNamespace(reasoning_content="Direct fix.", content="Done.", tool_calls=None))],
+            )
+        ])
+
+    agent = DarkwingAgent(
+        cwd=str(ws),
+        base_url="http://127.0.0.1:8084/v1",
+        api_key="local-only",
+        model="swift-qwen4-35b-a3b-miniplus-abliterated",
+        on_token=lambda _t: None,
+    )
+    agent.settings.thinking_effort = "xhigh"
+    agent.settings.enable_thinking = True
+    agent._last_actual_prompt_tokens = 42000
+    monkeypatch.setattr(agent._client.chat.completions, "create", fake_create)
+    try:
+        res = agent.run("Continue the investigation.")
+    finally:
+        agent.close()
+
+    assert res["final_response"] == "Done."
+    assert len(seen_calls) == 2
+    # High-context first call gets proactive mild presence_penalty=0.25
+    assert seen_calls[0]["presence_penalty"] == 0.25
+    assert seen_calls[0]["extra_body"]["chat_template_kwargs"]["reasoning_effort"] == "xhigh"
+    # High-context retry keeps reasoning_effort='xhigh' (preserves Strata 42K KV prefix cache) + bumps anti-rut penalty
+    assert seen_calls[1]["extra_body"]["chat_template_kwargs"]["reasoning_effort"] == "xhigh"
+    assert seen_calls[1]["presence_penalty"] == 0.6
+    assert seen_calls[1]["temperature"] == 0.6
+    assert not any("repetition loop" in str(m.get("content", "")) for m in res["messages"])
 

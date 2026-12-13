@@ -992,10 +992,13 @@ class DarkwingAgent:
                     # Break out of deterministic repetition ruts after a loop abort or stuck-tool warning.
                     api_kwargs["temperature"] = 0.6
                     api_kwargs["top_p"] = 0.95
-                    api_kwargs["presence_penalty"] = 0.5
+                    api_kwargs["presence_penalty"] = 0.6
                 else:
                     api_kwargs["temperature"] = 0.3
                     api_kwargs["top_p"] = 0.90
+                    if self._last_actual_prompt_tokens >= 32768:
+                        # Suppress long-context self-doubt rumination loops without hurting short-context Pareto speed.
+                        api_kwargs["presence_penalty"] = 0.25
             else:
                 api_kwargs["temperature"] = 0.7
                 api_kwargs["top_p"] = 0.80
@@ -1062,11 +1065,11 @@ class DarkwingAgent:
                         count = strata_prefix_length(api_kwargs["messages"]) if document else 1
                         api_kwargs["extra_body"]["strata_prefix"] = {"messages": count}
                 # Strata already reserves answer room at >=1024 tokens. Intervene
-                # only below that floor or on a temporary recovery attempt.
+                # only below that floor or on a temporary recovery / anti-rut attempt.
                 cap = effective_max_tokens
-                if (thinking_decision.enable_thinking and cap and cap > 1 and (cap < 1024 or recovery_effort_override)
+                if (thinking_decision.enable_thinking and cap and cap > 1 and (cap < 1024 or recovery_effort_override or anti_rut)
                         and not any(k in api_kwargs["extra_body"] for k in ("thinking_token_budget", "thinking_budget", "thinking_budget_tokens"))):
-                    api_kwargs["extra_body"]["reasoning_budget_tokens"] = min(4096, cap // 2)
+                    api_kwargs["extra_body"]["reasoning_budget_tokens"] = min(2048 if anti_rut else 4096, cap // 2)
             if is_loopback_listening(active_base_url, timeout=0.25) is False:
                 raise RuntimeError(
                     f"Local LLM endpoint {active_base_url} is not listening (connection refused). "
@@ -1455,22 +1458,27 @@ class DarkwingAgent:
                         if decision.action == "retry_reasoning_loop":
                             reasoning_loop_retried = True
                             parse_retry += 1
-                            cur_eff = call_recovery_effort or turn_pinned_effort or self.settings.thinking_effort
-                            call_recovery_effort = step_down_effort(
-                                cur_eff,
-                                strike=1,
-                                qwen4=is_qwen4_model(self.settings.model),
-                            )
+                            # On large local Qwen4 contexts (>=16K tok), changing reasoning_effort alters the
+                            # system template header and busts Strata's entire KV prefix cache (10s+ re-prefill).
+                            # Keep effort steady there and rely on anti_rut sampling + tighter reasoning_budget_tokens.
+                            if not (is_qwen4_model(self.settings.model) and self._last_actual_prompt_tokens >= 16384):
+                                cur_eff = call_recovery_effort or turn_pinned_effort or self.settings.thinking_effort
+                                call_recovery_effort = step_down_effort(
+                                    cur_eff,
+                                    strike=1,
+                                    qwen4=is_qwen4_model(self.settings.model),
+                                )
                             clamped_max_tokens = min(cur_cap, 4096)
-                            turn_msgs.append({
+                            # Keep the retry nudge ephemeral so failed loop prompts never pollute persisted session history.
+                            loop_nudge = {
                                 "role": "user",
                                 "content": (
                                     "[system_nudge: Your previous reasoning stream entered a repetition loop and was "
                                     "aborted early. Skip repetitive re-checking and emit your next concrete tool call "
                                     "or concise final answer immediately.]"
                                 ),
-                            })
-                            full_messages = [{"role": "system", "content": inline_prompt or self.system_prompt}, *turn_msgs]
+                            }
+                            full_messages = [{"role": "system", "content": inline_prompt or self.system_prompt}, *turn_msgs, loop_nudge]
                             continue
                         if decision.action == "clamp_max_tokens" and decision.clamped_max_tokens is not None:
                             parse_retry += 1
