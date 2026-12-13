@@ -295,13 +295,13 @@ class SQLiteMMUStore:
         # Restore recorded read paths across BOTH read_file AND code_mode (dw.read / dw.read_bytes / open)
         self._read_files.clear()
         for (fp,) in conn.execute("SELECT file_path FROM read_files").fetchall():
-            norm = str(fp).replace("\\", "/").lstrip("./").strip()
+            norm = str(fp).replace("\\", "/").removeprefix("./").strip()
             if norm:
                 self._read_files.add(norm)
         for (fp,) in conn.execute(
             "SELECT DISTINCT file_path FROM events WHERE tool = 'read_file' AND ok = 1 AND file_path IS NOT NULL"
         ).fetchall():
-            norm = str(fp).replace("\\", "/").lstrip("./").strip()
+            norm = str(fp).replace("\\", "/").removeprefix("./").strip()
             if norm:
                 self._read_files.add(norm)
         return conn
@@ -357,7 +357,7 @@ class SQLiteMMUStore:
             self._provenance_warnings.clear()
 
     def _note_read_locked(self, path_str: str) -> None:
-        norm = path_str.replace("\\", "/").lstrip("./").strip()
+        norm = path_str.replace("\\", "/").removeprefix("./").strip()
         if not norm:
             return
         self._read_files.add(norm)
@@ -381,7 +381,7 @@ class SQLiteMMUStore:
             return set(self._read_files)
 
     def record_provenance_warnings(self, file_path: str, warnings: list[dict[str, str]]) -> None:
-        norm = file_path.replace("\\", "/").lstrip("./").strip()
+        norm = file_path.replace("\\", "/").removeprefix("./").strip()
         if not norm:
             return
         with self._lock:
@@ -796,16 +796,7 @@ class SQLiteMMUStore:
                 "INSERT OR REPLACE INTO edited_files (file_path, tool, last_event_id, ts) VALUES (?, ?, ?, ?)",
                 (norm_ep, tool, event_id, now_ts),
             )
-        self._conn.commit()
-        self._maybe_mine_scar_locked(
-            event_id=event_id,
-            tool=tool,
-            target_key=target_key,
-            bad=bad,
-            first_err=first_err,
-            args=args,
-        )
-        # Harmonized read tracking for Host Provenance Linker (only REAL file reads — persisted across restarts!)
+        # Harmonized read tracking for Host Provenance Linker (persisted atomically with the event!)
         if not bad:
             read_paths: list[str] = []
             if tool == "read_file":
@@ -819,14 +810,22 @@ class SQLiteMMUStore:
                         read_paths.append(rf)
             if read_paths:
                 for rp in read_paths:
-                    norm_rp = str(rp).replace("\\", "/").lstrip("./").strip()
+                    norm_rp = str(rp).replace("\\", "/").removeprefix("./").strip()
                     if norm_rp:
                         self._note_read_locked(norm_rp)
                         self._conn.execute(
                             "INSERT OR REPLACE INTO read_files (file_path, tool, last_event_id, ts) VALUES (?, ?, ?, ?)",
                             (norm_rp, tool, event_id, now_ts),
                         )
-                self._conn.commit()
+        self._conn.commit()
+        self._maybe_mine_scar_locked(
+            event_id=event_id,
+            tool=tool,
+            target_key=target_key,
+            bad=bad,
+            first_err=first_err,
+            args=args,
+        )
         return out_str
 
     def compile_world_state(self, goal_text: str = "") -> str:

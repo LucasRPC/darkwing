@@ -181,7 +181,11 @@ class _EventStream:
         if self._waiting:
             loop, event = self._waiting
             self._waiting = None
-            loop.call_soon_threadsafe(event.set)
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                # Event loop already closed during disconnect/shutdown; never crash the caller thread.
+                self._closed = True
 
     def put(self, event: dict[str, Any] | None) -> None:
         with self._lock:
@@ -1158,10 +1162,13 @@ def create_app(
 
     def _broadcast(ev: dict[str, Any], origin: Optional[UUID]) -> None:
         with sub_lock:
-            for sq, client_id in subscribers.items():
+            for sq, client_id in list(subscribers.items()):
                 if origin is not None and client_id == origin:
                     continue  # This tab already receives every event on its POST response.
-                sq.put(ev)
+                try:
+                    sq.put(ev)
+                except Exception:
+                    pass
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:

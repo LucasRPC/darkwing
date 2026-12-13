@@ -14,7 +14,6 @@ import hashlib
 import json
 from pathlib import Path
 import re
-import shlex
 import subprocess
 import time
 from typing import Any, Optional
@@ -340,9 +339,27 @@ def _split_shell_segments_with_ops(cmd: str) -> list[tuple[list[str], str]]:
         s = seg.strip()
         if not s or s.startswith("#"):
             continue
-        try:
-            parts = shlex.split(s, posix=False)
-        except ValueError:
+        # Quote-aware split that preserves Windows backslashes AND handles mid-token quotes like FOO="a b".
+        parts: list[str] = []
+        wbuf: list[str] = []
+        w_sq = False
+        w_dq = False
+        for ch in s:
+            if ch == "'" and not w_dq:
+                w_sq = not w_sq
+                wbuf.append(ch)
+            elif ch == '"' and not w_sq:
+                w_dq = not w_dq
+                wbuf.append(ch)
+            elif ch.isspace() and not w_sq and not w_dq:
+                if wbuf:
+                    parts.append("".join(wbuf))
+                    wbuf.clear()
+            else:
+                wbuf.append(ch)
+        if wbuf:
+            parts.append("".join(wbuf))
+        if w_sq or w_dq:
             parts = s.split()
         # Strip surrounding quotes on tokens & unwrap leading `&` / env assignments
         cleaned = [p.strip("\"'") for p in parts if p.strip("\"'")]
@@ -535,6 +552,7 @@ class TurnEvidenceTracker:
     created_test_files: set[str] = field(default_factory=set)
     unresolved_diagnostics: dict[str, list[str]] = field(default_factory=dict)
     verified_after_last_edit: bool = True
+    _code_verified_after_last_code_edit: bool = True
     test_suite_verified_after_last_edit: bool = False
     behavioral_verified_after_last_edit: bool = False
     browser_verified_after_last_edit: bool = False
@@ -664,7 +682,17 @@ class TurnEvidenceTracker:
         ):
             return "No successful check covers the latest code edits."
         if self.previous_cancelled and not (self.browser_observations or self.behavioral_verified_after_last_edit):
-            return "The previous turn was cancelled. Its result has not been verified."
+            if (
+                self.pages.prior
+                or self.edited_files
+                or re.fullmatch(
+                    r"(?:continue|resume|go on|keep going|thanks|thank you|(?:is|did|does|was|are|can|have)\b[^.!?\n]{0,100}"
+                    r"\b(?:it|that|this|the page|the layout|the site|everything|the controls|tests?|checks?)\b[^.!?\n]{0,60})[.?! ]*",
+                    self.user_prompt.strip(),
+                    re.I,
+                )
+            ):
+                return "The previous turn was cancelled. Its result has not been verified."
         return ""
 
     def reply_gap(self) -> str:
@@ -742,7 +770,10 @@ class TurnEvidenceTracker:
                         if isinstance(x, dict) and all(isinstance(x.get(k), (float, int)) for k in ("left", "rightGap"))), default=0)
         frontend = all(Path(p).suffix.lower() in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
                        for p in self.edited_code_files)
-        covered = (frontend or self.behavioral_verified_after_last_edit) and not (self.pages.pending or self.pages.failures)
+        covered = (
+            (frontend or self._code_verified_after_last_code_edit or self.behavioral_verified_after_last_edit)
+            and not (self.pages.pending or self.pages.failures)
+        )
         self.browser_verified_after_last_edit = covered and not self.pages.findings
         self.verified_after_last_edit = covered and not self._failed_checks
         self.browser_observations.append({
@@ -769,7 +800,7 @@ class TurnEvidenceTracker:
         return None
 
     def retrying_check(self, cmd: str) -> bool:
-        return cmd in self._failed_checks
+        return check_key(cmd) in self._failed_checks
 
     def _record_command(
         self, cmd: str, rc: int, tail: str, *, current: bool = True, checks: Optional[dict[str, Any]] = None,
@@ -799,6 +830,8 @@ class TurnEvidenceTracker:
             fc = extract_failed_test_count(tail) if rc else 0
             self._observe("command " + check, (fc or int(bool(rc)),), f"{fc} failing tests" if fc else f"exit code {rc}")
             self.verified_after_last_edit = rc == 0 and not (self.pages.pending or self.pages.failures or self._failed_checks)
+            if rc == 0 and not self._failed_checks:
+                self._code_verified_after_last_code_edit = True
             if _TEST_SUITE_CMD_RE.search(cmd):
                 self.test_suite_verified_after_last_edit = rc == 0
                 if rc == 0:
@@ -889,6 +922,7 @@ class TurnEvidenceTracker:
                     if rel not in self.edited_code_files:
                         self.edited_code_files.append(rel)
                     self.verified_after_last_edit = False
+                    self._code_verified_after_last_code_edit = False
                     self.test_suite_verified_after_last_edit = False
                     self.behavioral_verified_after_last_edit = False
                     self.completed_cmd_deliverables.clear()

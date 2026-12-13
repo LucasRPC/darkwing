@@ -228,7 +228,8 @@ class ReplyConstraint:
                 return text, "unchecked"
             if str(actual) == self.expected:
                 return text, "verified"
-            return self.expected, "corrected"
+            # Never silently forge/overwrite a wrong model calculation; surface the mismatch honestly.
+            return text, "mismatch"
         if self.kind.startswith("json"):
             if text.count("```") == 2 and (m := _FENCED.search(text)):
                 if "{" not in text[:m.start()] and "[" not in text[:m.start()]:
@@ -272,5 +273,5 @@ class ReplyConstraint:
                 ratio = Fraction(int(m[1]), int(m[2]))
                 candidate = f"{ratio.numerator}/{ratio.denominator}"
             if self.expected is not None:
-                return self.expected, "verified" if candidate == self.expected else "corrected"
+                return candidate, "verified" if candidate == self.expected else "mismatch"
         return candidate, "valid" if candidate == text else "normalized"

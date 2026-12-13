@@ -9,6 +9,7 @@ from collections.abc import Iterable
 from contextvars import ContextVar
 import difflib
 import hashlib
+import io
 import json
 import os
 import re
@@ -22,6 +23,7 @@ from darkwing.tools.post_edit_diagnostics import collect_diagnostics, compute_po
 from darkwing.tools.turn_undo import TurnUndoManager
 
 _MAX_READ_CHARS = 48_000
+_MAX_FILE_BYTES = 2_000_000
 # Scoped to one dispatch, including nested dw.patch calls on its execution thread.
 patch_receipt_sink: ContextVar[Optional[Callable[[str, str], bool]]] = ContextVar("patch_receipt_sink", default=None)
 
@@ -112,18 +114,25 @@ def read_file_tool(
         return json.dumps({"path": str(resolved), "type": "directory", "entries": entries}, ensure_ascii=False)
 
     try:
-        file_size = resolved.stat().st_size
         with resolved.open("rb") as fh:
-            probe = fh.read(4096)
-        if b"\x00" in probe:
+            file_size = os.fstat(fh.fileno()).st_size
+            # A concurrent append must not bypass the read limit.
+            data = fh.read(4096 if file_size > _MAX_FILE_BYTES else file_size + 1)
+            if len(data) > file_size:
+                data += fh.read(_MAX_FILE_BYTES + 1 - len(data))
+                file_size = len(data)
+        if b"\x00" in data[:4096]:
             return json.dumps({
                 "error": f"Refused to read binary file ({file_size:,} bytes): {path}. Use specialized binary tools or a Python script instead."
             })
-        if file_size > 2_000_000:
+        if file_size > _MAX_FILE_BYTES:
             return json.dumps({
                 "error": f"File too large for read_file ({file_size:,} bytes > 2 MB): {path}. Use search_files or a targeted Python slice instead."
             })
-        raw = resolved.read_text(encoding="utf-8", errors="replace")
+        raw = data.decode("utf-8", errors="replace")
+        del data
+        if "\r" in raw:
+            raw = io.IncrementalNewlineDecoder(None, True).decode(raw, final=True)
     except OSError as exc:
         return json.dumps({"error": f"Could not read {path}: {exc}"})
 

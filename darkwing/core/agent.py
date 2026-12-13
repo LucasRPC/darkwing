@@ -1539,6 +1539,8 @@ class DarkwingAgent:
                     stats["cancelled"] = True
                     stats["session_switched"] = True
                     partial = tracker.checked_reply(str(assistant_msg.get("content") or "").strip(), complete=False)
+                    if usage.get("held_reply") and partial and self.on_token is not None:
+                        self.on_token(partial)
                     final_response = partial or "[Cancelled by session switch]"
                     turn_msgs.append({"role": "assistant", "content": final_response})
                     break
@@ -1546,6 +1548,8 @@ class DarkwingAgent:
                 if self._cancel_event.is_set():
                     stats["cancelled"] = True
                     partial = tracker.checked_reply(str(assistant_msg.get("content") or "").strip(), complete=False)
+                    if usage.get("held_reply") and partial and self.on_token is not None:
+                        self.on_token(partial)
                     final_response = (partial + "\n[Cancelled by user]").strip()
                     turn_msgs.append({"role": "assistant", "content": final_response})
                     break

@@ -23,10 +23,10 @@ from darkwing.runtime.stream_resilience import detect_reasoning_loop
     ("Return just an integer.", "7\n8", "7\n8", "ambiguous"),
     ("Return just an integer.", "Total\n**13**", "13", "normalized"),
     ("Return only the reduced fraction a/b.", "Answer\n6/8", "3/4", "normalized"),
-    ("What is 217 * 14?", "3028", "3038", "corrected"),
+    ("What is 217 * 14?", "3028", "3028", "mismatch"),
     ("What is 3 / 4?", "0.75", "0.75", "unchecked"),
     ("Calculate 2/4.", "1/2", "1/2", "verified"),
-    ("Calculate (105 + 7) * 8. Return just an integer.", "895", "896", "corrected"),
+    ("Calculate (105 + 7) * 8. Return just an integer.", "895", "895", "mismatch"),
     ("What is 3 / (4 + 2)? Return only a fraction.", "1/2", "1/2", "verified"),
     ("What is 1 / 0? Return only an integer.", "undefined", "undefined", "invalid"),
     ("Return only an integer. Read issue 34 and add 5.", "22", "22", "valid"),
@@ -56,7 +56,7 @@ def test_scope_and_steering():
 
 
 def test_no_normalization_on_incomplete_or_unverified_work():
-    t = TurnEvidenceTracker(".", "Return just an integer.")
+    t = TurnEvidenceTracker(".", "Thanks")
     assert t.checked_reply("Partial\n42", complete=False) == "Partial\n42"
     t.previous_cancelled = True
     assert "Verification pending" in t.checked_reply("All tests passed\n42")
@@ -132,7 +132,7 @@ def test_recovery_reserves_answer_room_and_preserves_original_limit(local, monke
 
     monkeypatch.setattr(local._client.chat.completions, "create", create)
     result = local.run("Calculate 2*5. Return only an integer.")
-    assert result["final_response"] == "10" and result["reply_check"] == "corrected"
+    assert result["final_response"] == "9" and result["reply_check"] == "mismatch"
     assert len(sent) == 2 and sent[1]["extra_body"]["reasoning_budget_tokens"] == 4096
     assert local.settings.max_output_tokens == sent[1]["max_tokens"] == 8192
     local.settings.max_output_tokens = 512

@@ -284,6 +284,11 @@ class HarmonizedOpenAIClient:
         self._sdk = openai_cls(**sdk_kw)
         self.chat = SimpleNamespace(completions=_HarmonizedOpenAICompletions(self._sdk, spec))
 
+    def close(self) -> None:
+        close = getattr(self._sdk, "close", None)
+        if callable(close):
+            close()
+
 
 # ---------------------------------------------------------------------------
 # Native Anthropic Messages API Adapter (zero extra dependencies; uses httpx)
@@ -503,11 +508,13 @@ class _AnthropicSSEStream:
         self._client = client
         self._cm = client.stream("POST", url, headers=headers, json=payload)
         self._resp = self._cm.__enter__()
-        if self._resp.status_code >= 400:
-            body = self._resp.read().decode("utf-8", errors="replace")[:500]
-            self.close()
-            raise RuntimeError(f"Anthropic API error HTTP {self._resp.status_code}: {body}")
         self._closed = False
+        if self._resp.status_code >= 400:
+            try:
+                body = self._resp.read().decode("utf-8", errors="replace")[:500]
+            finally:
+                self.close()
+            raise RuntimeError(f"Anthropic API error HTTP {self._resp.status_code}: {body}")
 
     def close(self) -> None:
         if not self._closed:
@@ -658,6 +665,9 @@ class HarmonizedAnthropicClient:
             headers.update(extra_headers)
         self._http = httpx.Client(timeout=timeout)
         self.chat = SimpleNamespace(completions=_HarmonizedAnthropicCompletions(self._http, messages_url, headers))
+
+    def close(self) -> None:
+        self._http.close()
 
 
 def build_harmonized_client(

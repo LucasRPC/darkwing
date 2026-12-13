@@ -66,8 +66,8 @@ class EpochArchiveStore:
             )
 
     def put(self, tool_name: str, content: str) -> str:
-        text = str(content)
-        digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+        text = str(content).encode("utf-8", errors="replace").decode("utf-8")
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
         with closing(self._connect()) as conn, conn:
             conn.execute(
                 "INSERT OR IGNORE INTO entries (digest, tool_name, content, total_chars, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -83,8 +83,8 @@ class EpochArchiveStore:
         rows: list[tuple[str, str, str, int, float]] = []
         digests: list[str] = []
         for tool_name, content in items:
-            text = str(content)
-            digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+            text = str(content).encode("utf-8", errors="replace").decode("utf-8")
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
             digests.append(digest)
             rows.append((digest, str(tool_name or "tool"), text, len(text), now))
         with closing(self._connect()) as conn, conn:
