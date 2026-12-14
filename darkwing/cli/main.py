@@ -24,10 +24,12 @@ from darkwing.tools.file_safety import get_read_block_error, redact_secrets
 
 from darkwing.runtime.adaptive_thinking import next_thinking_effort, normalize_thinking_effort
 from darkwing.runtime.local_qwen import (
+    ENGINE_ORDER,
     ENGINE_SPECS,
     LocalEngineHub,
     Qwen4Control,
     QwenControl,
+    SeppiaControl,
     StrataControl,
     resolve_engine_key,
 )
@@ -562,6 +564,7 @@ def _run_repl(
     qwen: QwenControl,
     strata: Optional[StrataControl] = None,
     qwen4: Optional[Qwen4Control] = None,
+    seppia: Optional[SeppiaControl] = None,
     pause_watch: threading.Event,
     auto_sharpen: bool = False,
     auto_attach_live: bool = False,
@@ -575,6 +578,7 @@ def _run_repl(
     )
 
     hub = LocalEngineHub(
+        seppia=seppia or SeppiaControl(),
         qwen4=qwen4 or Qwen4Control(),
         qwen=qwen,
         strata=strata or StrataControl(),
@@ -583,12 +587,19 @@ def _run_repl(
     sharpen_on = auto_sharpen
 
     cached_engine_key: Optional[str] = None
+    qwen4_default_aliases = frozenset({"qwen4", "q4", "35b", "qwen4-35b", "qwen4-35b-a3b"})
+
+    def _resolve_cli_engine(raw_key: str) -> Optional[str]:
+        tok = (raw_key or "").strip().lower()
+        if tok in qwen4_default_aliases and hub.is_installed("seppia"):
+            return "seppia"
+        return resolve_engine_key(tok)
 
     def _refresh_engine_state() -> dict[str, dict]:
         nonlocal cached_engine_key
         sts = hub.statuses()
         cached_engine_key = None
-        for key in ("qwen4", "qwen35", "qwen", "strata"):
+        for key in ENGINE_ORDER:
             if (sts.get(key) or {}).get("state") == "ready":
                 cached_engine_key = key
                 break
@@ -928,15 +939,26 @@ def _run_repl(
                     cached_engine_key = None
                     ui.success("All local GPU engines stopped (VRAM freed).")
                 else:
-                    resolved_u = resolve_engine_key(target_arg)
-                    if resolved_u is not None:
-                        hub.controller(resolved_u).stop()
+                    if target_arg in qwen4_default_aliases:
+                        stopped_labels = []
+                        for k in ("seppia", "qwen4"):
+                            st_k = hub.controller(k).status()
+                            if st_k.get("state") in ("ready", "loading", "occupied"):
+                                hub.controller(k).stop()
+                                stopped_labels.append(str(ENGINE_SPECS[k]["label"]))
                         _refresh_engine_state()
-                        ui.success(f"{ENGINE_SPECS[resolved_u]['label']} stopped (VRAM freed).")
+                        lbl = ", ".join(stopped_labels) if stopped_labels else str(ENGINE_SPECS[_resolve_cli_engine(target_arg) or "qwen4"]["label"])
+                        ui.success(f"{lbl} stopped (VRAM freed).")
                     else:
-                        hub.stop_all()
-                        cached_engine_key = None
-                        ui.success("All local GPU engines stopped (VRAM freed).")
+                        resolved_u = _resolve_cli_engine(target_arg)
+                        if resolved_u is not None:
+                            hub.controller(resolved_u).stop()
+                            _refresh_engine_state()
+                            ui.success(f"{ENGINE_SPECS[resolved_u]['label']} stopped (VRAM freed).")
+                        else:
+                            hub.stop_all()
+                            cached_engine_key = None
+                            ui.success("All local GPU engines stopped (VRAM freed).")
                 continue
 
             if low.startswith("/load") or low.startswith("/use") or low.startswith("/engine"):
@@ -973,7 +995,7 @@ def _run_repl(
                     )
                     ui.success(f"Switched to saved profile '{saved_prof.name}' -> {saved_prof.provider}:{saved_prof.model} ({saved_prof.base_url})")
                     continue
-                resolved = resolve_engine_key(arg_low)
+                resolved = _resolve_cli_engine(arg_low)
                 if resolved is None:
                     avail = [item["key"] for item in hub.catalog()]
                     avail_hint = " | ".join(avail) if avail else "<profile>"
@@ -984,16 +1006,24 @@ def _run_repl(
 
             if low.startswith("/qwen4"):
                 sub = line[6:].strip().lower() or "status"
+                target_q4 = _resolve_cli_engine("qwen4") or "qwen4"
                 if sub == "load":
-                    _switch_local_engine("qwen4")
+                    _switch_local_engine(target_q4)
                 elif sub in ("unload", "stop"):
-                    st = hub.qwen4.stop()
+                    st_s = hub.seppia.stop() if hub.seppia.status().get("state") in ("ready", "loading", "occupied") else None
+                    st_q = hub.qwen4.stop() if hub.qwen4.status().get("state") in ("ready", "loading", "occupied") else None
+                    st = st_s or st_q or hub.controller(target_q4).stop()
                     _refresh_engine_state()
                     ui.success(f"Qwen4 35B-A3B stopped (state={st.get('state')}, VRAM freed).")
                 else:
-                    st = hub.qwen4.status()
-                    if st.get("state") == "ready":
+                    st_q = hub.qwen4.status()
+                    if st_q.get("state") == "ready":
+                        st = st_q
                         cached_engine_key = "qwen4"
+                    else:
+                        st = hub.controller(target_q4).status()
+                        if st.get("state") == "ready":
+                            cached_engine_key = target_q4
                     ui.render_qwen_status(st)
                 continue
 

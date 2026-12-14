@@ -1064,6 +1064,7 @@ ENGINE_ALIASES: dict[str, str] = {
     "qwen4-35b": "qwen4",
     "qwen4-35b-a3b": "qwen4",
     "miniplus": "qwen4",
+    "strata-qwen4": "qwen4",
     "qwen35": "qwen35",
     "qwen3.5": "qwen35",
     "qwen3.5-9b": "qwen35",

@@ -27,7 +27,7 @@ from rich.text import Text
 from darkwing import __version__
 from darkwing.core.receipts import decode_tool_receipt, failed
 from darkwing.runtime.stream_resilience import tail_from_parts
-from darkwing.runtime.local_qwen import ENGINE_SPECS
+from darkwing.runtime.local_qwen import ENGINE_ORDER, ENGINE_SPECS
 
 try:
     from prompt_toolkit import PromptSession
@@ -1222,7 +1222,7 @@ class DarkwingUI:
                 "note": ENGINE_SPECS[k]["note"],
                 "state": (statuses.get(k) or {}).get("state", "off"),
             }
-            for k in ("qwen4", "qwen35", "qwen", "strata")
+            for k in ENGINE_ORDER
             if k in statuses
         ]
         if not rows:
@@ -1288,7 +1288,7 @@ class DarkwingUI:
             )
         eng_summary = "  ·  ".join(
             f"{ENGINE_SPECS[k]['short']}: {'● READY' if (statuses.get(k) or {}).get('state') == 'ready' else (statuses.get(k) or {}).get('state', 'off')}"
-            for k in ("qwen4", "qwen35", "qwen", "strata")
+            for k in ENGINE_ORDER
             if k in statuses
         )
         if eng_summary:

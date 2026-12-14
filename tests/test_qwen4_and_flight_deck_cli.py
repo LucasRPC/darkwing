@@ -149,10 +149,12 @@ def test_load_qwen4_restores_xs_defaults_after_auto(tmp_path: Path, monkeypatch)
         seen.append((s.model, s.thinking_effort, s.enable_thinking, s.max_output_tokens))
         return next(commands)
 
+    uninstalled_seppia = _FakeCtrl("seppia", state="off", port=8085, model="swift-heretic")
+    uninstalled_seppia.is_installed = lambda: False  # type: ignore[attr-defined]
     monkeypatch.setattr(ui, "prompt_user", prompt)
     try:
         assert cli_main._run_repl(
-            agent, ui, qwen4=_FakeCtrl("qwen4", model=model),
+            agent, ui, seppia=uninstalled_seppia, qwen4=_FakeCtrl("qwen4", model=model),
             qwen=_FakeCtrl("qwen", model="huihui", port=8082, max_out=12288),
             strata=_FakeCtrl("strata", port=8080), pause_watch=threading.Event(),
         ) == 0
@@ -164,6 +166,39 @@ def test_load_qwen4_restores_xs_defaults_after_auto(tmp_path: Path, monkeypatch)
         (model, "xhigh", True, 16384),
         ("huihui", "auto", False, 12288),
     ]
+
+
+def test_load_qwen4_prefers_seppia_heretic_when_installed(tmp_path: Path, monkeypatch) -> None:
+    ui = DarkwingUI(history_path=tmp_path / "history", cwd_getter=lambda: str(tmp_path))
+    ui.console = Console(file=io.StringIO(), force_terminal=False)
+    agent = DarkwingAgent(home=tmp_path / "home", cwd=str(tmp_path), enable_memory=False, enable_sessions=False)
+    sep = _FakeCtrl("seppia", state="off", port=8085, model="swift-qwen4-35b-a3b-heretic-ud-iq4_xs", n_ctx=262144, max_out=32768)
+    sep.is_installed = lambda: True  # type: ignore[attr-defined]
+    q4 = _FakeCtrl("qwen4", state="off", port=8084, model="swift-qwen4-35b-a3b-miniplus-abliterated", n_ctx=262144, max_out=32768)
+    q4.is_installed = lambda: True  # type: ignore[attr-defined]
+    commands = iter(["/load qwen4", "/load miniplus", "/qwen4 load", "/qwen4 unload", "/exit"])
+    seen = []
+
+    def prompt(toolbar):
+        seen.append((agent.settings.model, agent.settings.base_url))
+        return next(commands)
+
+    monkeypatch.setattr(ui, "prompt_user", prompt)
+    try:
+        assert cli_main._run_repl(
+            agent, ui, seppia=sep, qwen4=q4,
+            qwen=_FakeCtrl("qwen", model="huihui", port=8082, max_out=12288),
+            strata=_FakeCtrl("strata", port=8080), pause_watch=threading.Event(),
+        ) == 0
+    finally:
+        agent.close()
+    assert seen[1:4] == [
+        ("swift-qwen4-35b-a3b-heretic-ud-iq4_xs", "http://127.0.0.1:8085/v1"),
+        ("swift-qwen4-35b-a3b-miniplus-abliterated", "http://127.0.0.1:8084/v1"),
+        ("swift-qwen4-35b-a3b-heretic-ud-iq4_xs", "http://127.0.0.1:8085/v1"),
+    ]
+    assert sep.stop_calls >= 2
+    assert resolve_engine_key("strata-qwen4") == "qwen4"
 
 
 def test_custom_managed_launch_keeps_routing_and_media_caps_in_sync(tmp_path, monkeypatch):
@@ -329,6 +364,8 @@ def test_repl_commands_use_shell_escape_status_and_export(tmp_path: Path, monkey
     q4 = _FakeCtrl("qwen4", state="off", port=8084, model="qwen4-35b-a3b-ud-iq4_xs", n_ctx=262144, max_out=16384)
     q27 = _FakeCtrl("qwen", state="off", port=8082, model="huihui", n_ctx=131072, max_out=12288)
     fl = _FakeCtrl("strata", state="off", port=8080, model="qwen3.8-flash-next-iq3_xxs", n_ctx=65536, max_out=12288)
+    sep = _FakeCtrl("seppia", state="off", port=8085, model="swift-heretic")
+    sep.is_installed = lambda: False  # type: ignore[attr-defined]
 
     agent = DarkwingAgent(home=tmp_path / "home", cwd=str(tmp_path), enable_memory=False, enable_sessions=False)
     commands = iter([
@@ -362,6 +399,7 @@ def test_repl_commands_use_shell_escape_status_and_export(tmp_path: Path, monkey
             qwen=q27,
             strata=fl,
             qwen4=q4,
+            seppia=sep,
             pause_watch=threading.Event(),
         )
     finally:
