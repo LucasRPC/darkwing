@@ -450,7 +450,7 @@ class ToolRegistry:
                 continue
             if name not in self.deferred_names:
                 active.append(ALL_TOOL_SCHEMAS[name])
-        for name in ("read_archive", "process_manage", "delegate_task", "speculate", "forensic_audit", "web_fetch", "web_inspect", "save_skill"):
+        for name in ("read_archive", "process_manage", "delegate_task", "speculate", "forensic_audit", "web_fetch", "web_inspect", "view_image", "save_skill"):
             if name == "delegate_task" and not self.allow_delegate:
                 continue
             if name not in self.deferred_names:

@@ -1273,10 +1273,23 @@ def _run_repl(
                 ui.render_resumed(agent, row)
                 continue
 
+            pending_skill_prefix = ""
             if low == "/skills":
                 agent.reload_skills()
                 ui.render_skills(agent.skills)
                 continue
+
+            if low == "/skill" or low.startswith("/skill "):
+                from darkwing.core.skills import apply_skill_command
+                agent.reload_skills()
+                sk_name, sk_prefix, user_task, sk_err = apply_skill_command(line, agent.skills)
+                if sk_err or not sk_prefix or not user_task:
+                    ui.warn(sk_err or "Usage: /skill <name> <task>")
+                    continue
+                pending_skill_prefix = sk_prefix
+                line = user_task
+                low = ""
+                ui.info(f"Applying skill `{sk_name}` to this turn...", "#38bdf8")
 
             if low.startswith("/learn"):
                 from darkwing.tools.skill_tool import build_learn_prompt
@@ -1384,6 +1397,8 @@ def _run_repl(
                         ui.info(f"  @attached: {', '.join(mentioned)}", "dim #38bdf8")
                 if sharpen_on:
                     line = sharpen_prompt(line, cwd=agent.cwd, force=False)
+            if pending_skill_prefix:
+                line = pending_skill_prefix + line
 
             before_git = git_dirty_snapshot(agent.cwd)
             ui.last_reasoning = ""

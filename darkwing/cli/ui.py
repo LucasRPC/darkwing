@@ -95,6 +95,7 @@ _WORKSPACE_COMMANDS = (
     ("/model", "Show or change the model and endpoint."),
     ("/memory", "Read persistent notes."),
     ("/skills", "List available skills."),
+    ("/skill", "Run a task with an installed skill: /skill <name> <task>."),
     ("/learn", "Save a lesson from this session."),
     ("/resume", "Search sessions, or use last, row, ID or title."),
     ("/export", "Save the transcript as Markdown."),
@@ -1444,7 +1445,8 @@ class DarkwingUI:
         tbl.add_column("Skill", style="bold #4ade80", no_wrap=True)
         tbl.add_column("Description", style="#e2e8f0")
         for s in skills:
-            tbl.add_row(Text(s.name), Text(s.description[:95]))
+            label = f"{s.name} [manual]" if getattr(s, "disable_model_invocation", False) else s.name
+            tbl.add_row(Text(label), Text(s.description[:95]))
         self.console.print(tbl)
 
     def render_safety_prompt(self, command: str, reason: str) -> None:

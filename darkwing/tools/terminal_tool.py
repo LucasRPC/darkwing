@@ -22,7 +22,7 @@ import uuid
 
 from darkwing.config import env_flag
 from darkwing.core.epoch_archive import EpochArchiveStore
-from darkwing.core.verifier import output_shows_test_failure, parse_verification_measurement
+from darkwing.core.verifier import is_inspection_command, output_shows_test_failure, parse_verification_measurement
 from darkwing.tools.command_guard import ApprovalCallback, authorize_command
 from darkwing.tools.file_safety import redact_secrets, resolve_safe_path
 from darkwing.tools.output_distiller import distill_terminal_output
@@ -853,7 +853,7 @@ class TerminalManager:
         }
         if rc == 0 and (pipe_state.get("reported_test_failure") or output_shows_test_failure(raw_out)):
             payload["reported_test_failure"] = True
-        meas = parse_verification_measurement(raw_out)
+        meas = None if is_inspection_command(cmd) else parse_verification_measurement(raw_out)
         if meas is not None:
             payload["verification_measurement"] = meas
         if pipe_state.get("truncated"):

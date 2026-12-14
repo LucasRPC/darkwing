@@ -457,7 +457,15 @@ def build_working_state_brief(
         lines.append("- Saved memories: " + "; ".join(memory_notes[-4:]))
 
     brief = "\n".join(lines)
-    if len(brief) > max_chars:
-        brief = brief[: max_chars - 3] + "..."
     strat = f"- Strategy status: {strategy_context.strip()}" if strategy_context and strategy_context.strip() else ""
-    return "\n".join(part for part in (mmu_snapshot, brief, strat) if part)
+    if strat:
+        strat = strat[:max_chars]
+        budget = max(0, max_chars - len(strat) - (1 if brief else 0))
+        if len(brief) > budget:
+            brief = (brief[: budget - 3] + "...") if budget >= 3 else brief[:budget]
+        body = f"{brief}\n{strat}" if brief else strat
+    else:
+        if len(brief) > max_chars:
+            brief = brief[: max_chars - 3] + "..."
+        body = brief
+    return "\n".join(part for part in (mmu_snapshot, body) if part)

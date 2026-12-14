@@ -274,7 +274,7 @@ def test_parse_verification_measurement_and_false_positive_guardrails():
 
 
 def test_strategy_checkpoint_stagnation_lifecycle_and_healthy_control(tmp_path):
-    # 1. Exit-0 comparison failures across renamed debug scripts emit advisory on stall #3 and #5, NEVER hard-stop
+    # 1. Exit-0 comparison failures across renamed debug scripts emit advisory on stall #2 and #4, NEVER hard-stop
     t = TurnEvidenceTracker(str(tmp_path), "build circuit")
     notes = []
     for i in range(6):
@@ -291,10 +291,11 @@ def test_strategy_checkpoint_stagnation_lifecycle_and_healthy_control(tmp_path):
         assert loop_note is None  # never counts as loop_guard
         assert not t.stop_reason  # never hard-stops
         notes.append(t.strategy_note)
-    assert not notes[0] and not notes[1] and not notes[2]
-    assert "[strategy_checkpoint:" in notes[3] and "3 code revisions" in notes[3]
-    assert not notes[4]
-    assert "[strategy_checkpoint:" in notes[5] and "5 code revisions" in notes[5]
+    assert not notes[0] and not notes[1]
+    assert "[strategy_checkpoint:" in notes[2] and "2 code revisions" in notes[2]
+    assert not notes[3]
+    assert "[strategy_checkpoint:" in notes[4] and "4 code revisions" in notes[4]
+    assert not notes[5]
     assert "Active evaluation plateau" in t.strategy_summary_line()
 
     # Improvement clears stagnation & summary line
@@ -450,12 +451,151 @@ def test_strategy_checkpoint_astra_hardening_all_13_cases(tmp_path):
     ])
     assert not t10.strategy_note and not t10.strategy_summary_line()
 
-    # 12. Failed custom evaluator (exit code 1) IS observed by strategy tracker
+    # 12. Failed custom evaluator (exit code 1) emits strategy checkpoint at stall #2 BEFORE hard-stop at #3
     t12 = TurnEvidenceTracker(str(tmp_path), "custom eval")
-    for i in range(4):
+    t12_notes = []
+    for i in range(3):
         edit(t12, "app.py", i)
         record(t12, "terminal", {"command": "./run_check"}, exit_code=1, output=f"iter={i}\n4/10 cases passed\n")
-    assert "[strategy_checkpoint:" in t12.strategy_note
+        t12_notes.append(t12.strategy_note)
+    assert not t12_notes[0] and not t12_notes[1]
+    assert "[strategy_checkpoint:" in t12_notes[2] and "2 code revisions" in t12_notes[2]
+    # Clean exit-0 pass without metrics clears the plateau summary
+    edit(t12, "app.py", 99)
+    record(t12, "terminal", {"command": "./run_check"}, exit_code=0, output="ALL TESTS PASSED!\n")
+    assert not t12.strategy_summary_line()
+
+
+def test_strategy_checkpoint_challenge_audit_regressions(tmp_path):
+    from darkwing.core.micro_compact import build_working_state_brief
+    from darkwing.core.verifier import is_inspection_command, parse_verification_measurement
+
+    # A. Renamed debug scripts never poison _failed_checks; dbg_final.py cleanly verifies
+    t = TurnEvidenceTracker(str(tmp_path), "fix circuit")
+    edit(t, "gen.py", 0)
+    record(t, "terminal", {"command": "python3 dbg0.py"}, exit_code=0, output="N=1 exp=1 got=0 FAIL\n")
+    assert not t.verified_after_last_edit
+    assert not t._failed_checks
+    edit(t, "gen.py", 1)
+    record(t, "terminal", {"command": "python3 dbg_final.py"}, exit_code=0, output="N=1 exp=1 got=1 PASS\n")
+    assert t.verified_after_last_edit
+    assert check_pre_finish_gate(t) is None
+
+    # B. Passing pytest -s with fixture strings and "0/10 matched" and historical lines stay verified
+    t_suite = TurnEvidenceTracker(str(tmp_path), "run pytest")
+    edit(t_suite, "app.py", 0)
+    record(
+        t_suite,
+        "terminal",
+        {"command": "pytest -s tests/test_parser.py"},
+        exit_code=0,
+        output="fixture: N=1 exp=1 got=0 FAIL\n4/10 cases passed\n1 passed in 0.04s\n",
+    )
+    assert t_suite.verified_after_last_edit
+    assert parse_verification_measurement("0/10 matched\n") is None
+    assert parse_verification_measurement("Previous run: 4/10 cases passed\n10 passed\n") is None
+    m_mix = parse_verification_measurement("N=1 exp=1 got=1 PASS\n4/10 cases passed\n")
+    assert m_mix is not None and m_mix["kind"] == "ratio" and m_mix["failed"] == 6
+
+    # C. Intermediate SyntaxError crash never overwrites counted failure best score -> improving run never hard-stops
+    t_syn = TurnEvidenceTracker(str(tmp_path), "fix solver")
+    for idx, (out,) in enumerate([
+        ("1/10 cases passed\n",),
+        ("SyntaxError: invalid syntax\n",),
+        ("3/10 cases passed\n",),
+        ("5/10 cases passed\n",),
+        ("8/10 cases passed\n",),
+    ]):
+        edit(t_syn, "solver.py", idx)
+        record(t_syn, "terminal", {"command": "python3 eval.py"}, exit_code=1, output=out)
+        assert not t_syn.stop_reason
+
+    # D. Growing denominators (1/3 -> 2/4 -> 4/6 -> 7/8) and rising metrics (40% -> 43% -> 46% -> 49%) never hard-stop
+    t_den = TurnEvidenceTracker(str(tmp_path), "expand cases")
+    for idx, txt in enumerate(("1/3 cases passed\n", "2/4 cases passed\n", "4/6 cases passed\n", "7/8 cases passed\n")):
+        edit(t_den, "solver.py", idx)
+        record(t_den, "terminal", {"command": "python3 eval.py"}, exit_code=1, output=txt)
+        assert not t_den.stop_reason
+    t_met = TurnEvidenceTracker(str(tmp_path), "improve accuracy")
+    for idx, acc in enumerate((40.0, 43.0, 46.0, 49.0)):
+        edit(t_met, "model.py", idx)
+        record(t_met, "terminal", {"command": "python3 eval.py"}, exit_code=1, output=f"accuracy: {acc}%\n")
+        assert not t_met.stop_reason
+
+    # E. Real source files starting with 'v' (verifier.py, validator.py) advance _code_revision; tests/helper.py does not
+    t_rev = TurnEvidenceTracker(str(tmp_path), "edit verifier")
+    edit(t_rev, "darkwing/core/verifier.py", 0)
+    assert t_rev._code_revision == 1
+    edit(t_rev, "validator.py", 0)
+    assert t_rev._code_revision == 2
+    edit(t_rev, "tests/helper.py", 0)
+    assert t_rev._code_revision == 2
+    edit(t_rev, "v2_probe.py", 0)
+    assert t_rev._code_revision == 2
+
+    # F. Piped evaluators (`python3 eval.py | tail -n 30`) and mixed chains (`ls && python eval.py`) are NOT inspection
+    assert not is_inspection_command("python3 eval.py | tail -n 30")
+    assert not is_inspection_command("cd /app && python3 eval.py | head -n 50")
+    assert not is_inspection_command("ls && python eval.py")
+    assert is_inspection_command("cd /app && rg -n accuracy src/")
+    assert is_inspection_command("cat report.txt | head -n 20")
+
+    # F2. Compound inspection + failing evaluator must NOT grant verification credit
+    t_ls = TurnEvidenceTracker(str(tmp_path), "run eval after ls")
+    edit(t_ls, "solver.py", 0)
+    record(t_ls, "terminal", {"command": "ls && python eval.py"}, exit_code=0, output="4/10 cases passed\n")
+    assert not t_ls.verified_after_last_edit
+    assert check_pre_finish_gate(t_ls) is not None
+
+    # F3. Non-suite commands mentioning 'pytest' as an arg or chained with another script get NO suite exemption
+    for bad_cmd in ("python eval.py --mode pytest", "pytest && python eval.py"):
+        t_ns = TurnEvidenceTracker(str(tmp_path), "non-suite eval")
+        edit(t_ns, "solver.py", 0)
+        record(t_ns, "terminal", {"command": bad_cmd}, exit_code=0, output="4/10 cases passed\n")
+        assert not t_ns.verified_after_last_edit
+        assert not t_ns.test_suite_verified_after_last_edit
+
+    # F4. Inline pre-comparison verdict (`case_A FAIL exp=1 got=0`) & indented historical lines
+    m_mid = parse_verification_measurement("case_A FAIL exp=1 got=0\n")
+    assert m_mid is not None and m_mid["kind"] == "comparison" and m_mid["failed"] == 1
+    assert parse_verification_measurement("  Previous run: 4/10 cases passed\n10 passed\n") is None
+
+    # F5. Mixed scoring units (`9 failed, 1 passed` + `1/10` -> `2/10` -> `3/10` -> `4/10`) never false-hard-stop
+    t_mix = TurnEvidenceTracker(str(tmp_path), "mixed units")
+    for idx, out in enumerate([
+        "9 failed, 1 passed\n1/10 cases passed\n",
+        "2/10 cases passed\n",
+        "3/10 cases passed\n",
+        "4/10 cases passed\n",
+    ]):
+        edit(t_mix, "solver.py", idx)
+        record(t_mix, "terminal", {"command": "python3 eval.py"}, exit_code=1, output=out)
+        assert not t_mix.stop_reason
+
+    # F6. Unit switch from raw count (`9 failed`) to improving ratio (`2/10` -> `3/10` -> `4/10`) never false-hard-stops
+    t_sw = TurnEvidenceTracker(str(tmp_path), "unit switch")
+    for idx, out in enumerate([
+        "9 failed\n",
+        "2/10 cases passed\n",
+        "3/10 cases passed\n",
+        "4/10 cases passed\n",
+    ]):
+        edit(t_sw, "solver.py", idx)
+        record(t_sw, "terminal", {"command": "python3 eval.py"}, exit_code=1, output=out)
+        assert not t_sw.stop_reason
+
+    # G. Compaction brief with strategy_context obeys max_chars when mmu_snapshot=""
+    msgs = [
+        {"role": "user", "content": "Fix solver " + ("x" * 600)},
+        {"role": "assistant", "content": "", "tool_calls": [call("write_file", path="solver.py", content="x=1")]},
+        {"role": "tool", "tool_call_id": "write_file", "name": "write_file",
+         "content": json.dumps({"success": True, "path": "solver.py"})},
+    ]
+    bounded = build_working_state_brief(
+        msgs, max_chars=240, mmu_snapshot="", strategy_context="Active evaluation plateau (3/3 fail)"
+    )
+    assert len(bounded) <= 240
+    assert "- Strategy status: Active evaluation plateau" in bounded
 
 
 def test_stream_cannot_leak_claims_about_cancelled_turn(tmp_path):

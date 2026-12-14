@@ -121,12 +121,19 @@ _LUNA_CHECKLIST = (
 
 
 def luna_handoff_prompt(system_prompt: str) -> str:
-    return system_prompt.replace(f"{_PLAN_LEAD} {_CHECKLIST}", f"{_PLAN_LEAD} {_LUNA_CHECKLIST}", 1)
+    target = f"{_PLAN_LEAD} {_CHECKLIST}"
+    if target in system_prompt:
+        return system_prompt.replace(target, f"{_PLAN_LEAD} {_LUNA_CHECKLIST}", 1)
+    return system_prompt
 
 
 def qwen_handoff_prompt(system_prompt: str) -> str:
     """Customize only the harness workflow; preserve user and project instructions."""
-    return system_prompt.replace(_PLAN_LEAD + " On multi-step tasks", _QWEN_PLAN_LEAD + " On multi-step tasks", 1)
+    if _QWEN_PLAN_LEAD in system_prompt:
+        return system_prompt
+    if _PLAN_LEAD in system_prompt:
+        return system_prompt.replace(_PLAN_LEAD, _QWEN_PLAN_LEAD, 1)
+    return system_prompt
 
 
 def build_system_prompt(
