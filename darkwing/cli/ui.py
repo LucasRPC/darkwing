@@ -32,9 +32,11 @@ from darkwing.runtime.local_qwen import ENGINE_ORDER, ENGINE_SPECS
 try:
     from prompt_toolkit import PromptSession
     from prompt_toolkit.completion import Completer, Completion
+    from prompt_toolkit.filters import Condition
     from prompt_toolkit.formatted_text import FormattedText, HTML
     from prompt_toolkit.history import FileHistory
     from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.keys import Keys
     from prompt_toolkit.styles import Style as PtkStyle
     _HAS_PTK = True
 except ImportError:
@@ -123,6 +125,216 @@ _SKIP_DIRS = frozenset({
 })
 
 _MENTION_RE = re.compile(r"(?:^|\s)@([A-Za-z0-9_./\\-]{1,160})$")
+_PASTE_PILL_RE = re.compile(r"\[Pasted text #(\d+) \+\d+ (?:lines?|chars)\]")
+PASTE_COLLAPSE_MIN_CHARS = 200
+PASTE_COLLAPSE_MIN_LINES = 4
+PASTE_COALESCE_WINDOW_S = 0.25
+
+
+class PasteStore:
+    """Collapse long/multiline clipboard pastes into sleek `[Pasted text #N +M lines]` pills and expand on submit.
+
+    Safety invariants:
+    - Exact pill-label matching (`pill -> text`): altered line/char counts never match.
+    - Scoped to the active prompt/draft (`clear()` / `discard_pill()` / `prune_unreferenced()`):
+      deleted pills and previous-session history pills can never expand to stale or unrelated clipboard data.
+    - Raw chunks are joined before CRLF normalization so split `\\r` + `\\n` chunks never create phantom blank lines.
+    - Immutable pill entries until submit so editor Undo restores the exact earlier chunk.
+    """
+
+    def __init__(
+        self,
+        *,
+        min_chars: int = PASTE_COLLAPSE_MIN_CHARS,
+        min_lines: int = PASTE_COLLAPSE_MIN_LINES,
+        coalesce_window_s: float = PASTE_COALESCE_WINDOW_S,
+        max_blocks: int = 64,
+    ) -> None:
+        self.min_chars = min_chars
+        self.min_lines = min_lines
+        self.coalesce_window_s = coalesce_window_s
+        self.max_blocks = max_blocks
+        self._next_id = 1
+        self._pills: dict[str, str] = {}       # exact pill label -> normalized text
+        self._raw_by_id: dict[int, str] = {}   # block_id -> raw (pre-CRLF-norm) text for chunk coalescing
+        self._last_ts = 0.0
+        self._last_block_id: Optional[int] = None
+        self._last_pill = ""
+        self._last_inline_raw = ""
+        self._last_inline_norm = ""
+
+    @staticmethod
+    def _normalize(raw: str) -> str:
+        return (raw or "").replace("\r\n", "\n").replace("\r", "\n")
+
+    @staticmethod
+    def format_pill(block_id: int, text: str) -> str:
+        n_lines = text.count("\n") + 1
+        if n_lines >= 2:
+            return f"[Pasted text #{block_id} +{n_lines} lines]"
+        return f"[Pasted text #{block_id} +{len(text)} chars]"
+
+    def _should_collapse(self, text: str) -> bool:
+        return len(text) >= self.min_chars or (text.count("\n") + 1) >= self.min_lines
+
+    def _alloc(self, raw_text: str) -> tuple[int, str, str]:
+        bid = self._next_id
+        self._next_id += 1
+        norm = self._normalize(raw_text)
+        pill = self.format_pill(bid, norm)
+        self._raw_by_id[bid] = raw_text
+        self._pills[pill] = norm
+        return bid, pill, norm
+
+    def record_paste(
+        self,
+        raw_text: str,
+        *,
+        before_cursor: str = "",
+        now: Optional[float] = None,
+    ) -> tuple[int, str, Optional[int], bool]:
+        """Register a pasted chunk and return `(delete_before_cursor, insert_text, block_id, collapsed)`.
+
+        Coalesces consecutive rapid chunks (e.g. Windows ConPTY 1024-char splits) into one pill.
+        """
+        if not raw_text:
+            return 0, "", None, False
+        ts = time.monotonic() if now is None else now
+        within_window = self._last_ts > 0.0 and (ts - self._last_ts) <= self.coalesce_window_s
+
+        # Case 1: Continuation chunk immediately following an existing collapsed pill
+        if (
+            within_window
+            and self._last_block_id is not None
+            and self._last_pill
+            and before_cursor.endswith(self._last_pill)
+            and self._last_block_id in self._raw_by_id
+            and self._last_pill in self._pills
+        ):
+            bid = self._last_block_id
+            old_pill = self._last_pill
+            merged_raw = self._raw_by_id[bid] + raw_text
+            merged_norm = self._normalize(merged_raw)
+            new_pill = self.format_pill(bid, merged_norm)
+            self._raw_by_id[bid] = merged_raw
+            # Keep old_pill entry immutable until submit/prune so Undo still expands the earlier chunk accurately
+            self._pills[new_pill] = merged_norm
+            self._last_pill = new_pill
+            self._last_inline_raw = ""
+            self._last_inline_norm = ""
+            self._last_ts = ts
+            return len(old_pill), new_pill, bid, True
+
+        # Case 2: Rapid continuation chunk following an inline chunk
+        if within_window and self._last_inline_norm and before_cursor.endswith(self._last_inline_norm):
+            prev_norm = self._last_inline_norm
+            merged_raw = self._last_inline_raw + raw_text
+            merged_norm = self._normalize(merged_raw)
+            if self._should_collapse(merged_norm):
+                bid, pill, _ = self._alloc(merged_raw)
+                self._last_block_id = bid
+                self._last_pill = pill
+                self._last_inline_raw = ""
+                self._last_inline_norm = ""
+                self._last_ts = ts
+                return len(prev_norm), pill, bid, True
+            self._last_inline_raw = merged_raw
+            self._last_inline_norm = merged_norm
+            self._last_ts = ts
+            return len(prev_norm), merged_norm, None, False
+
+        # Fresh paste
+        norm = self._normalize(raw_text)
+        if self._should_collapse(norm) and len(self._pills) < self.max_blocks:
+            bid, pill, _ = self._alloc(raw_text)
+            self._last_block_id = bid
+            self._last_pill = pill
+            self._last_inline_raw = ""
+            self._last_inline_norm = ""
+            self._last_ts = ts
+            return 0, pill, bid, True
+
+        self._last_block_id = None
+        self._last_pill = ""
+        self._last_inline_raw = raw_text
+        self._last_inline_norm = norm
+        self._last_ts = ts
+        return 0, norm, None, False
+
+    def trailing_pill(self, before_cursor: str) -> Optional[str]:
+        """Return the trailing active paste pill immediately before the cursor, if any."""
+        if not before_cursor or not before_cursor.endswith("]"):
+            return None
+        idx = before_cursor.rfind("[Pasted text #")
+        if idx < 0:
+            return None
+        cand = before_cursor[idx:]
+        return cand if cand in self._pills else None
+
+    def discard_pill(self, pill: str) -> None:
+        """Invalidate a deleted pill so re-typing it later can never resurrect deleted clipboard contents."""
+        self._pills.pop(pill, None)
+        if pill == self._last_pill:
+            self._last_pill = ""
+            self._last_block_id = None
+
+    def clear(self) -> None:
+        """Clear all active prompt paste blocks (called on submit / Esc clear / Ctrl+U)."""
+        self._pills.clear()
+        self._raw_by_id.clear()
+        self._last_block_id = None
+        self._last_pill = ""
+        self._last_inline_raw = ""
+        self._last_inline_norm = ""
+
+    def get_pill_text(self, pill: str) -> Optional[str]:
+        return self._pills.get(pill)
+
+    def expand(self, text: str, *, clear_after: bool = False) -> str:
+        """Replace active exact `[Pasted text #N ...]` pills with their verbatim text (single-pass)."""
+        if not text or "[Pasted text #" not in text or not self._pills:
+            if clear_after:
+                self.clear()
+            return text
+
+        def _repl(m: re.Match[str]) -> str:
+            token = m.group(0)
+            val = self._pills.get(token)
+            return val if val is not None else token
+
+        out = _PASTE_PILL_RE.sub(_repl, text)
+        if clear_after:
+            self.clear()
+        return out
+
+
+def _create_fast_ptk_input() -> Any:
+    """On legacy Windows ConHost (without VT100 input), treat >=16-char bursts as BracketedPaste too."""
+    if not _HAS_PTK or os.name != "nt" or not sys.stdin.isatty():
+        return None
+    try:
+        from prompt_toolkit.input.win32 import ConsoleInputReader, Win32Input
+    except Exception:
+        return None
+
+    class _FastWin32Input(Win32Input):
+        def __init__(self) -> None:
+            super().__init__()
+            if isinstance(self.console_input_reader, ConsoleInputReader):
+                orig = self.console_input_reader._is_paste
+
+                def _burst_is_paste(keys: list[Any]) -> bool:
+                    if orig(keys):
+                        return True
+                    text_count = sum(1 for k in keys if not isinstance(k.key, Keys))
+                    return text_count >= 16
+
+                self.console_input_reader._is_paste = _burst_is_paste  # type: ignore[method-assign]
+
+    try:
+        return _FastWin32Input()
+    except Exception:
+        return None
 
 
 def _list_workspace_files(cwd: str, limit: int = 500, max_depth: int = 4, budget_s: float = 0.08) -> list[str]:
@@ -359,6 +571,7 @@ class DarkwingUI:
 
         # Pending composer image attachments (Alt+V / Ctrl+V) & live type-ahead queue state
         self.pending_images: list[Path] = []
+        self.paste_store = PasteStore()
         self._typeahead_enabled = False
         self._typeahead_draft: str = ""
         self._typeahead_queued: list[str] = []
@@ -392,13 +605,17 @@ class DarkwingUI:
                 "completion-menu.meta.completion.current": "bg:#0369a1 #e0f2fe",
             })
             kb = self._build_keybindings()
-            self._ptk_session = PromptSession(
-                history=FileHistory(str(history_path)),
-                completer=_DarkwingCompleter(self._cwd_getter),
-                complete_while_typing=True,
-                key_bindings=kb,
-                style=style,
-            )
+            ptk_input = _create_fast_ptk_input()
+            session_kwargs: dict[str, Any] = {
+                "history": FileHistory(str(history_path)),
+                "completer": _DarkwingCompleter(self._cwd_getter),
+                "complete_while_typing": True,
+                "key_bindings": kb,
+                "style": style,
+            }
+            if ptk_input is not None:
+                session_kwargs["input"] = ptk_input
+            self._ptk_session = PromptSession(**session_kwargs)
 
     def attach_pending_image(self, img_path: Path) -> int:
         p = Path(img_path)
@@ -415,6 +632,26 @@ class DarkwingUI:
         self.pending_images.clear()
         return out
 
+    def expand_pasted_blocks(self, text: str, *, clear_after: bool = False) -> str:
+        return self.paste_store.expand(text, clear_after=clear_after)
+
+    def _insert_pasted_text(self, event: Any, raw_text: str) -> None:
+        buf = event.current_buffer
+        before = buf.document.text_before_cursor
+        del_n, ins_txt, bid, collapsed = self.paste_store.record_paste(raw_text, before_cursor=before)
+        if del_n > 0:
+            buf.delete_before_cursor(count=del_n)
+        if ins_txt:
+            buf.insert_text(ins_txt)
+        if collapsed and bid is not None:
+            full = self.paste_store.get_pill_text(ins_txt) or ""
+            n_lines = full.count("\n") + 1
+            self._flash_notice = (
+                f"Pasted #{bid} ({n_lines} lines, {len(full):,} chars) · expands on Enter · Backspace removes",
+                time.monotonic() + 4.0,
+            )
+        event.app.invalidate()
+
     def _build_keybindings(self) -> Any:
         kb = KeyBindings()
 
@@ -422,6 +659,33 @@ class DarkwingUI:
         @kb.add("escape", "enter")
         def _newline(event) -> None:
             event.current_buffer.insert_text("\n")
+
+        @kb.add(Keys.BracketedPaste)
+        def _bracketed_paste(event) -> None:
+            data = getattr(event, "data", "") or ""
+            if data:
+                self._insert_pasted_text(event, data)
+
+        def _has_trailing_paste_pill() -> bool:
+            try:
+                from prompt_toolkit.application.current import get_app
+                buf = get_app().current_buffer
+                if buf.selection_state is not None:
+                    return False
+                return self.paste_store.trailing_pill(buf.document.text_before_cursor) is not None
+            except Exception:
+                return False
+
+        @kb.add("c-h", filter=Condition(_has_trailing_paste_pill))
+        def _delete_trailing_paste_pill(event) -> None:
+            buf = event.current_buffer
+            pill = self.paste_store.trailing_pill(buf.document.text_before_cursor)
+            if pill:
+                buf.delete_before_cursor(count=len(pill))
+                # Only invalidate the pill if no other copy remains in the buffer
+                if pill not in buf.text:
+                    self.paste_store.discard_pill(pill)
+                event.app.invalidate()
 
         @kb.add("c-t")
         def _toggle_think(event) -> None:
@@ -456,8 +720,7 @@ class DarkwingUI:
                     except Exception:
                         txt = None
                 if txt:
-                    event.current_buffer.insert_text(txt.replace("\r\n", "\n").replace("\r", "\n"))
-                    event.app.invalidate()
+                    self._insert_pasted_text(event, txt)
                     return
             self._flash_notice = (
                 "No image on clipboard (take a screenshot with Win+Shift+S, then press Alt+V)",
@@ -573,12 +836,15 @@ class DarkwingUI:
                 images = f" [{len(self.pending_images)} img]" if self.pending_images else ""
                 return HTML(f"<prompt.edge>  ›{images}  </prompt.edge>")
 
-            return self._ptk_session.prompt(
+            if not default or "[Pasted text #" not in default:
+                self.paste_store.clear()
+            raw = self._ptk_session.prompt(
                 _prompt_msg,
                 placeholder="Describe a task, @file for context, / for commands",
                 bottom_toolbar=toolbar_fn,
                 default=default,
             )
+            return self.expand_pasted_blocks(raw, clear_after=True)
         return input("  >  ")
 
     def build_toolbar(

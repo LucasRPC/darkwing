@@ -244,15 +244,22 @@ class _TurnInputController:
         on_ui_update: Optional[Callable[[str, list[str], int, str], None]] = None,
         paste_image_fn: Optional[Callable[[], Optional[Path]]] = None,
         paste_text_fn: Optional[Callable[[], Optional[str]]] = None,
+        paste_store: Optional[object] = None,
     ) -> None:
+        from darkwing.cli.ui import PasteStore
+
         self._lock = threading.Lock()
         self._on_cancel = on_cancel
         self._on_ui_update = on_ui_update
         self._paste_image_fn = paste_image_fn
         self._paste_text_fn = paste_text_fn
+        self._paste_store: PasteStore = paste_store if isinstance(paste_store, PasteStore) else PasteStore()
         self._draft: list[str] = []
         self._draft_images: list[Path] = []
         self._queue: deque[tuple[str, list[str]]] = deque()
+        self._in_bracketed_paste = False
+        self._bracketed_paste_buf: list[str] = []
+        self._bracketed_paste_tail = ""
         self.cancelled = False
 
     def _emit_ui(self, notice: str = "") -> None:
@@ -267,6 +274,24 @@ class _TurnInputController:
             n_img = len(self._draft_images)
         self._on_ui_update(draft_s, q_previews, n_img, notice)
 
+    def feed_paste(self, raw_text: str) -> None:
+        """Insert a clipboard/bracketed paste atomically, collapsing large blocks into a paste pill."""
+        if not raw_text:
+            return
+        notice = ""
+        with self._lock:
+            cur = "".join(self._draft)
+            del_n, ins_txt, bid, collapsed = self._paste_store.record_paste(raw_text, before_cursor=cur)
+            if del_n > 0:
+                cur = cur[:-del_n]
+            if ins_txt:
+                self._draft = [cur + ins_txt]
+            if collapsed and bid is not None:
+                full = self._paste_store.get_pill_text(ins_txt) or ""
+                n_lines = full.count("\n") + 1
+                notice = f"Pasted #{bid} ({n_lines} lines, {len(full):,} chars) · expands on Enter"
+        self._emit_ui(notice)
+
     def _attach_image_or_notice(self, *, fallback_text: bool) -> None:
         img = self._paste_image_fn() if self._paste_image_fn is not None else None
         if img is not None:
@@ -277,20 +302,36 @@ class _TurnInputController:
         if fallback_text and self._paste_text_fn is not None:
             txt = self._paste_text_fn()
             if txt:
-                clean = " ".join(txt.replace("\r", " ").replace("\n", " ").split())
-                if clean:
-                    with self._lock:
-                        self._draft.append(clean)
-                    self._emit_ui()
-                    return
+                self.feed_paste(txt)
+                return
         self._emit_ui("No image on clipboard (Win+Shift+S first)")
 
     def feed_char(self, ch: str, *, peek_next: Optional[Callable[[], Optional[str]]] = None) -> None:
         if not ch:
             return
         if ch == "\x03":  # Ctrl+C always cancels immediately
+            self._in_bracketed_paste = False
+            self._bracketed_paste_buf.clear()
+            self._bracketed_paste_tail = ""
             self.cancelled = True
             self._on_cancel()
+            return
+
+        if self._in_bracketed_paste:
+            # Persistent bracketed-paste state machine: survives arbitrary gaps and drains >512KB frames
+            # cleanly until ESC[201~ without ever submitting embedded CR/LF as Enter.
+            self._bracketed_paste_tail = (self._bracketed_paste_tail + ch)[-6:]
+            if len(self._bracketed_paste_buf) < 512_000:
+                self._bracketed_paste_buf.append(ch)
+            if self._bracketed_paste_tail == "\x1b[201~":
+                self._in_bracketed_paste = False
+                self._bracketed_paste_tail = ""
+                body = "".join(self._bracketed_paste_buf)
+                self._bracketed_paste_buf.clear()
+                if body.endswith("\x1b[201~"):
+                    body = body[:-6]
+                if body:
+                    self.feed_paste(body)
             return
 
         if ch == "\x1b":  # Esc OR ANSI/Alt escape sequence (Windows Terminal VT mode)
@@ -301,6 +342,7 @@ class _TurnInputController:
                     had_draft = bool(self._draft or self._draft_images)
                     self._draft.clear()
                     self._draft_images.clear()
+                    self._paste_store.clear()
                 if had_draft:
                     self._emit_ui("Draft cleared — press Esc again to cancel turn")
                 else:
@@ -316,13 +358,25 @@ class _TurnInputController:
                 self._emit_ui("Cleared attached draft image(s)")
                 return
             if nxt in ("[", "O") and peek_next is not None:
-                # Drain CSI / SS3 sequences (arrow keys, Home/End/PgUp/Fn) without cancelling!
+                # Drain CSI / SS3 sequences (arrow keys, Home/End/PgUp/Fn, or Bracketed Paste 200~...201~)
+                seq_chars: list[str] = []
                 for _ in range(16):
                     seq_ch = peek_next()
                     if seq_ch is None:
                         break
+                    seq_chars.append(seq_ch)
                     if 0x40 <= ord(seq_ch) <= 0x7E:
                         break
+                if nxt == "[" and "".join(seq_chars) == "200~":
+                    self._in_bracketed_paste = True
+                    self._bracketed_paste_buf.clear()
+                    self._bracketed_paste_tail = ""
+                    # Opportunistically drain already-available paste chars without terminating on gap
+                    while self._in_bracketed_paste:
+                        pc = peek_next()
+                        if pc is None:
+                            break
+                        self.feed_char(pc)
             return
 
         if ch in ("\x00", "\xe0"):  # Win32 console extended scan-code prefix
@@ -336,7 +390,8 @@ class _TurnInputController:
 
         if ch in ("\r", "\n"):  # Enter commits draft into queued follow-up / mid-turn steering
             with self._lock:
-                text = "".join(self._draft).strip()
+                raw_text = "".join(self._draft).strip()
+                text = self._paste_store.expand(raw_text, clear_after=True).strip() if raw_text else ""
                 imgs = [str(p) for p in self._draft_images]
                 if not text and not imgs:
                     return
@@ -349,12 +404,20 @@ class _TurnInputController:
         if ch in ("\x08", "\x7f"):  # Backspace
             with self._lock:
                 if self._draft:
-                    # Pop single char even if last entry was a pasted multi-char chunk
-                    last = self._draft[-1]
-                    if len(last) > 1:
-                        self._draft[-1] = last[:-1]
+                    cur = "".join(self._draft)
+                    pill = self._paste_store.trailing_pill(cur)
+                    if pill:
+                        rem = cur[: -len(pill)]
+                        self._draft = [rem] if rem else []
+                        if pill not in rem:
+                            self._paste_store.discard_pill(pill)
                     else:
-                        self._draft.pop()
+                        # Pop single char even if last entry was a pasted multi-char chunk
+                        last = self._draft[-1]
+                        if len(last) > 1:
+                            self._draft[-1] = last[:-1]
+                        else:
+                            self._draft.pop()
             self._emit_ui()
             return
 
@@ -371,6 +434,7 @@ class _TurnInputController:
             with self._lock:
                 self._draft.clear()
                 self._draft_images.clear()
+                self._paste_store.clear()
             self._emit_ui("Draft cleared")
             return
 
@@ -435,6 +499,7 @@ def _run_with_cancel_keys(
         ),
         paste_image_fn=lambda: grab_clipboard_image(agent.home),
         paste_text_fn=grab_clipboard_text,
+        paste_store=getattr(ui, "paste_store", None),
     )
 
     def _key_watcher() -> None:
@@ -445,7 +510,7 @@ def _run_with_cancel_keys(
 
         def _peek_next() -> Optional[str]:
             deadline = time.monotonic() + 0.018
-            while time.monotonic() < deadline:
+            while time.monotonic() < deadline and not stop_watch.is_set():
                 if msvcrt.kbhit():
                     return msvcrt.getwch()
                 time.sleep(0.002)
@@ -458,7 +523,51 @@ def _run_with_cancel_keys(
             try:
                 if msvcrt.kbhit():
                     ch = msvcrt.getwch()
-                    ctrl.feed_char(ch, peek_next=_peek_next)
+                    # Exclude Win32 extended scan-code prefixes (\x00, \xe0) BEFORE isprintable()
+                    # because "\xe0".isprintable() is True (Unicode 'à')!
+                    if (
+                        not ctrl._in_bracketed_paste
+                        and ch not in ("\x00", "\xe0")
+                        and (ch.isprintable() or ch == "\t")
+                        and msvcrt.kbhit()
+                    ):
+                        burst = [ch]
+                        idle_deadline = time.monotonic() + 0.012
+                        while len(burst) < 200_000 and not stop_watch.is_set():
+                            if msvcrt.kbhit():
+                                nxt_c = msvcrt.getwch()
+                                if nxt_c == "\x03":
+                                    ctrl.feed_char(nxt_c, peek_next=_peek_next)
+                                    return
+                                if nxt_c not in ("\x00", "\xe0") and (nxt_c.isprintable() or nxt_c in ("\r", "\n", "\t")):
+                                    burst.append(nxt_c)
+                                    idle_deadline = time.monotonic() + 0.012
+                                    continue
+                                if len(burst) >= 16:
+                                    ctrl.feed_paste("".join(burst))
+                                else:
+                                    for bch in burst:
+                                        ctrl.feed_char(bch, peek_next=_peek_next)
+                                burst.clear()
+                                ctrl.feed_char(nxt_c, peek_next=_peek_next)
+                                break
+                            if len(burst) >= 16 and time.monotonic() < idle_deadline:
+                                time.sleep(0.002)
+                                continue
+                            break
+                        if burst:
+                            joined = "".join(burst)
+                            # Preserve short typing + trailing Enter (`ok\r`) as real submission;
+                            # treat as unframed paste only for >=16 chars or embedded newlines with text after them.
+                            stripped_end = joined.rstrip("\r\n")
+                            has_embedded_nl = ("\n" in stripped_end) or ("\r" in stripped_end)
+                            if len(burst) >= 16 or has_embedded_nl:
+                                ctrl.feed_paste(joined)
+                            else:
+                                for bch in burst:
+                                    ctrl.feed_char(bch, peek_next=_peek_next)
+                    else:
+                        ctrl.feed_char(ch, peek_next=_peek_next)
                     if ctrl.cancelled:
                         return
                     continue
@@ -946,9 +1055,12 @@ def _run_repl(
                             if st_k.get("state") in ("ready", "loading", "occupied"):
                                 hub.controller(k).stop()
                                 stopped_labels.append(str(ENGINE_SPECS[k]["label"]))
+                        if not stopped_labels:
+                            fallback_k = _resolve_cli_engine(target_arg) or "qwen4"
+                            hub.controller(fallback_k).stop()
+                            stopped_labels.append(str(ENGINE_SPECS[fallback_k]["label"]))
                         _refresh_engine_state()
-                        lbl = ", ".join(stopped_labels) if stopped_labels else str(ENGINE_SPECS[_resolve_cli_engine(target_arg) or "qwen4"]["label"])
-                        ui.success(f"{lbl} stopped (VRAM freed).")
+                        ui.success(f"{', '.join(stopped_labels)} stopped (VRAM freed).")
                     else:
                         resolved_u = _resolve_cli_engine(target_arg)
                         if resolved_u is not None:

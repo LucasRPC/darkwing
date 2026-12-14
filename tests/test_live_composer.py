@@ -44,3 +44,159 @@ def test_no_interactive_hint_without_keyboard_listener(tmp_path):
     ui = DarkwingUI(history_path=tmp_path / "history")
     ui._typeahead_enabled = False
     assert not ui._build_typeahead_rows()
+
+
+def test_paste_store_collapses_coalesces_expands_and_preserves_literals():
+    from darkwing.cli.ui import PasteStore
+
+    store = PasteStore(min_chars=200, min_lines=4, coalesce_window_s=0.25)
+
+    # Short single-line paste stays inline
+    del_n, ins, bid, collapsed = store.record_paste("https://example.com", before_cursor="check ", now=10.0)
+    assert (del_n, ins, bid, collapsed) == (0, "https://example.com", None, False)
+
+    # Multiline paste collapses into pill and expands verbatim
+    multi = "line 1\nline 2\nline 3\nline 4\nline 5"
+    del_n, pill1, bid1, collapsed = store.record_paste(multi, before_cursor="summarize: ", now=20.0)
+    assert collapsed and bid1 == 1 and del_n == 0 and pill1 == "[Pasted text #1 +5 lines]"
+
+    # Windows ConPTY rapid continuation chunk coalesces into the SAME pill #1
+    cont = "\nline 6\nline 7"
+    del_n2, pill1_upd, bid1_upd, collapsed2 = store.record_paste(
+        cont, before_cursor=f"summarize: {pill1}", now=20.05
+    )
+    assert collapsed2 and bid1_upd == 1 and del_n2 == len(pill1) and pill1_upd == "[Pasted text #1 +7 lines]"
+    assert store.expand(f"summarize: {pill1_upd} please") == f"summarize: {multi}{cont} please"
+
+    # Long single-line paste collapses with +N chars and gets #2
+    long_line = "a" * 350
+    del_n3, pill2, bid2, collapsed3 = store.record_paste(long_line, before_cursor="compare ", now=25.0)
+    assert collapsed3 and bid2 == 2 and del_n3 == 0 and pill2 == "[Pasted text #2 +350 chars]"
+
+    # Multiple pills expand in one pass; unknown literal pills stay untouched
+    prompt = f"{pill1_upd} vs {pill2} and [Pasted text #999 +10 lines]"
+    assert store.expand(prompt) == f"{multi}{cont} vs {long_line} and [Pasted text #999 +10 lines]"
+
+    # Non-recursive expansion: pasted text mentioning pill #1 does not re-expand
+    tricky = f"quoted {pill1_upd}\n" * 4
+    _, pill3, bid3, _ = store.record_paste(tricky, before_cursor="", now=30.0)
+    assert bid3 == 3
+    assert store.expand(pill3) == tricky
+
+    # Trailing pill detection for 1-tap Backspace
+    assert store.trailing_pill(f"hello {pill2}") == pill2
+    assert store.trailing_pill(f"hello {pill2} ") is None
+    assert store.trailing_pill("literal [Pasted text #999 +4 lines]") is None
+
+
+def test_paste_store_upgrades_rapid_inline_chunks_crossing_threshold():
+    from darkwing.cli.ui import PasteStore
+
+    store = PasteStore(min_chars=200, min_lines=4, coalesce_window_s=0.25)
+    c1 = "first chunk " * 10  # 120 chars (below threshold)
+    c2 = "second chunk " * 10  # +130 chars -> 250 chars total (crosses threshold)
+    d1, ins1, b1, col1 = store.record_paste(c1, before_cursor="x ", now=1.0)
+    assert not col1 and d1 == 0 and b1 is None and ins1 == c1
+    d2, ins2, b2, col2 = store.record_paste(c2, before_cursor="x " + ins1, now=1.04)
+    assert col2 and b2 == 1 and d2 == len(c1) and ins2 == f"[Pasted text #1 +{len(c1) + len(c2)} chars]"
+    assert store.expand("x " + ins2) == "x " + c1 + c2
+
+
+def test_prompt_toolkit_bracketed_paste_and_atomic_backspace(tmp_path):
+    from types import SimpleNamespace
+    from prompt_toolkit.buffer import Buffer
+    from prompt_toolkit.keys import Keys
+
+    ui = DarkwingUI(history_path=tmp_path / "history")
+    kb = ui._build_keybindings()
+    buf = Buffer()
+    invalidated = {"n": 0}
+    fake_app = SimpleNamespace(invalidate=lambda: invalidated.__setitem__("n", invalidated["n"] + 1))
+
+    # Find BracketedPaste handler and fire it with a 6-line paste
+    bp_bindings = [b for b in kb.bindings if b.keys == (Keys.BracketedPaste,)]
+    assert bp_bindings
+    raw_paste = "\n".join(f"paragraph line {i}" for i in range(1, 7))
+    event = SimpleNamespace(current_buffer=buf, app=fake_app, data=raw_paste)
+    buf.insert_text("review: ")
+    bp_bindings[0].handler(event)
+
+    assert buf.text == "review: [Pasted text #1 +6 lines]"
+    assert ui.expand_pasted_blocks(buf.text) == f"review: {raw_paste}"
+
+    # 1-tap Backspace deletes the entire pill cleanly
+    bs_bindings = [b for b in kb.bindings if b.keys == (Keys.ControlH,)]
+    assert bs_bindings
+    bs_bindings[0].handler(event)
+    assert buf.text == "review: "
+
+
+def test_turn_input_controller_bracketed_paste_and_handoff(tmp_path):
+    from darkwing.cli.main import _TurnInputController
+
+    ui = DarkwingUI(history_path=tmp_path / "history")
+    ctrl = _TurnInputController(on_cancel=lambda: None, paste_store=ui.paste_store)
+
+    # Simulate ESC[200~ ... multiline paste ... ESC[201~ during an active turn
+    body = "line one\nline two\nline three\nline four\nline five"
+    seq = iter(f"[200~{body}\x1b[201~")
+    ctrl.feed_char("\x1b", peek_next=lambda: next(seq, None))
+
+    # Must NOT have submitted early on embedded newlines, and must collapse into a pill in draft
+    assert ctrl.pop_queued() is None
+    assert "".join(ctrl._draft) == "[Pasted text #1 +5 lines]"
+
+    # Hitting Enter expands the pill into the queued follow-up verbatim
+    ctrl.feed_char("\r")
+    queued = ctrl.pop_queued()
+    assert queued == (body, [])
+
+    # Unsubmitted leftover draft hands off cleanly to DarkwingUI via shared paste_store
+    ctrl.feed_paste("a\nb\nc\nd\ne\nf")
+    _, rem_draft, _ = ctrl.drain_remaining()
+    assert rem_draft == "[Pasted text #2 +6 lines]"
+    assert ui.expand_pasted_blocks(rem_draft) == "a\nb\nc\nd\ne\nf"
+
+    # 1-tap Backspace during active turn removes entire pill cleanly AND invalidates it
+    ctrl.feed_paste("1\n2\n3\n4\n5")
+    assert "".join(ctrl._draft) == "[Pasted text #3 +5 lines]"
+    ctrl.feed_char("\x08")
+    assert "".join(ctrl._draft) == ""
+    assert ui.expand_pasted_blocks("[Pasted text #3 +5 lines]") == "[Pasted text #3 +5 lines]"
+
+
+def test_paste_store_astra_challenge_edge_cases(tmp_path):
+    from darkwing.cli.main import _TurnInputController
+    from darkwing.cli.ui import PasteStore
+
+    # 1. Split CRLF across ConPTY chunks (`"abc\r"` + `"\ndef\nghi"`) must NOT create phantom blank lines
+    s = PasteStore(min_chars=10, min_lines=4, coalesce_window_s=0.25)
+    _, p1, _, _ = s.record_paste("line1\r\nline2\r\nline3\r\nabc\r", before_cursor="", now=1.0)
+    _, p2, _, _ = s.record_paste("\ndef\nghi", before_cursor=p1, now=1.02)
+    assert p1 != p2
+    assert s.expand(p2) == "line1\nline2\nline3\nabc\ndef\nghi"
+    # Undo consistency: old pill p1 stays immutable until clear/submit
+    assert s.expand(p1) == "line1\nline2\nline3\nabc\n"
+
+    # 2. Exact pill matching + invalidation after submit (prevents cross-session history collision & deleted-pill resurrection)
+    assert s.expand("[Pasted text #1 +99 lines]") == "[Pasted text #1 +99 lines]"
+    assert s.expand(p2, clear_after=True) == "line1\nline2\nline3\nabc\ndef\nghi"
+    assert s.expand(p2) == p2  # Cleared after submit; stale history pill cannot expand
+
+    # 3. Persistent bracketed-paste state machine survives input gaps & never submits embedded CR/LF
+    ui = DarkwingUI(history_path=tmp_path / "history")
+    ctrl = _TurnInputController(on_cancel=lambda: None, paste_store=ui.paste_store)
+    part1 = iter("[200~chunkA\r\nchunkB\r\n")  # gap: peek_next runs out before ESC[201~
+    ctrl.feed_char("\x1b", peek_next=lambda: next(part1, None))
+    assert ctrl._in_bracketed_paste and ctrl.pop_queued() is None
+    for ch in "chunkC\r\nchunkD\r\n\x1b[201~":
+        ctrl.feed_char(ch)
+    assert not ctrl._in_bracketed_paste and ctrl.pop_queued() is None
+    assert "".join(ctrl._draft) == "[Pasted text #1 +5 lines]"
+    ctrl.feed_char("\r")
+    assert ctrl.pop_queued() == ("chunkA\nchunkB\nchunkC\nchunkD", [])
+
+    # 4. Windows extended scan-code prefix \xe0 (arrow keys) never injects scan code letter into draft
+    seq_arrow = iter("K")
+    ctrl.feed_char("\xe0", peek_next=lambda: next(seq_arrow, None))
+    assert "".join(ctrl._draft) == ""

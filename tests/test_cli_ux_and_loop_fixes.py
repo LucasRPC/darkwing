@@ -306,6 +306,8 @@ def test_repl_unload_with_engine_arg_does_not_call_llm(tmp_path: Path) -> None:
     q4 = _FakeCtrl("qwen4", 8084)
     q27 = _FakeCtrl("qwen", 8082)
     fl = _FakeCtrl("strata", 8083)
+    sep = _FakeCtrl("seppia", 8085)
+    sep.is_installed = lambda: False  # type: ignore[attr-defined]
 
     ui = DarkwingUI(history_path=tmp_path / "hist.txt", cwd_getter=lambda: str(tmp_path))
     ui.console = Console(file=io.StringIO(), force_terminal=False, width=100)
@@ -318,6 +320,7 @@ def test_repl_unload_with_engine_arg_does_not_call_llm(tmp_path: Path) -> None:
         qwen=q27,  # type: ignore[arg-type]
         qwen4=q4,  # type: ignore[arg-type]
         strata=fl,  # type: ignore[arg-type]
+        seppia=sep,  # type: ignore[arg-type]
         pause_watch=threading.Event(),
     )
     assert rc == 0
