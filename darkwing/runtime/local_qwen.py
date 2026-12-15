@@ -995,8 +995,8 @@ ENGINE_SPECS: dict[str, dict[str, object]] = {
         "max_output_tokens": 32768,
         "thinking_effort": None,
         "kv": "int8",
-        "speed": "~350–510 tok/s",
-        "note": "256K KV · Seppia v0.6.4 DFlash2 · CUDA INT8 Vision · 4-bit Swift Heretic Flagship",
+        "speed": "~295–350 tok/s",
+        "note": "256K KV · Seppia v0.6.4 DFlash2 · CUDA INT8 Vision · Swift Heretic UD-IQ4_XS + Q8_0 PLE",
     },
     "qwen4": {
         "key": "qwen4",
