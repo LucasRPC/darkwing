@@ -128,7 +128,7 @@ def test_read_archive_transcript_mode_and_agent_evidence_gate(tmp_path: Path, mo
 
     agent = DarkwingAgent(
         model="test-local",
-        base_url="http://127.0.0.1:8085/v1",
+        base_url="https://api.example.invalid/v1",
         cwd=str(tmp_path),
         home=tmp_path / "home",
         client=fake_client,
@@ -205,7 +205,7 @@ def test_web_search_privacy_routing_parsing_and_schema_promotion(
     # 4. Registry promotes web_search + web_fetch into active schemas ONLY when /web on and not local-only
     agent = DarkwingAgent(
         model="test-local",
-        base_url="http://127.0.0.1:8085/v1",
+        base_url="https://api.example.invalid/v1",
         cwd=str(tmp_path),
         home=tmp_path / "home",
         auto_init_project_md=False,
