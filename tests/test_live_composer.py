@@ -293,3 +293,32 @@ def test_agy_style_checklist_bg_pill_and_toolbar_status(tmp_path):
     ui.end_turn_display()
 
 
+def test_settings_persistence_and_verbose_paragraph_reasoning(tmp_path):
+    from darkwing.config import load_config, update_config_feature, update_config_model_setting
+
+    dw_home = tmp_path / "dw_home"
+    update_config_feature("verbose_tools", True, home=dw_home)
+    update_config_feature("auto_verify", True, home=dw_home)
+    update_config_model_setting("thinking_effort", "xhigh", home=dw_home)
+
+    cfg = load_config(home=dw_home)
+    assert cfg["features"]["verbose_tools"] is True
+    assert cfg["features"]["auto_verify"] is True
+    assert cfg["model"]["thinking_effort"] == "xhigh"
+
+    # Verbose mode flushes reasoning as readable wrapped paragraphs in scrollback
+    buf = io.StringIO()
+    ui = DarkwingUI(history_path=tmp_path / "history", verbose_tools=True)
+    ui.console = Console(file=buf, force_terminal=False, width=100, height=25)
+    ui.start_turn_display(typeahead=False)
+    ui.on_reasoning("Line one of thought.\nLine two of same paragraph.\n\nSecond paragraph reasoning.")
+    ui.show_tool_call("read_file", {"path": "app.py"})
+    ui.show_tool_result("read_file", '{"content": "ok"}')
+    ui.finish_turn({"final_response": "All done."}, ctx_limit=32000)
+    out = buf.getvalue()
+    assert "Thinking" in out
+    assert "Line one of thought. Line two of same paragraph." in out
+    assert "Second paragraph reasoning." in out
+
+
+

@@ -1228,17 +1228,22 @@ class DarkwingUI:
 
             if self._reasoning_buf:
                 r_text = tail_from_parts(self._reasoning_buf, 1600).strip()
-                max_r_lines = 3 if self.verbose_tools else 1
-                r_lines = [ln.strip() for ln in r_text.splitlines() if ln.strip()][-max_r_lines:]
-                if r_lines:
-                    max_r_cols = max(24, self.console.width - 6)
-                    thought = Text()
-                    thought.append("  ┄ ", style="#7c3aed")
-                    thought.append(
-                        "\n  ┄ ".join(ln[:max_r_cols] for ln in r_lines),
-                        style="italic dim #c4b5fd",
-                    )
-                    body.add_row(thought)
+                if self.verbose_tools:
+                    # Clean wrapped paragraph tail in verbose mode (like Code Puppy / agy thinking)
+                    para = " ".join(ln.strip() for ln in r_text.splitlines() if ln.strip())
+                    if para:
+                        clip_chars = max(120, (self.console.width - 8) * 4)
+                        view_para = ("…" + para[-clip_chars:]) if len(para) > clip_chars else para
+                        thought = Text("  ┄ ", style="#7c3aed")
+                        thought.append(view_para, style="italic dim #c4b5fd")
+                        body.add_row(thought)
+                else:
+                    r_lines = [ln.strip() for ln in r_text.splitlines() if ln.strip()][-1:]
+                    if r_lines:
+                        max_r_cols = max(24, self.console.width - 6)
+                        thought = Text("  ┄ ", style="#7c3aed")
+                        thought.append(r_lines[0][:max_r_cols], style="italic dim #c4b5fd")
+                        body.add_row(thought)
 
             for row in self._checklist_rows():
                 body.add_row(row)
@@ -1380,6 +1385,25 @@ class DarkwingUI:
         one_line = " ".join((raw or "").replace("\r", " ").replace("\n", " ↵ ").split())
         return (one_line[: limit - 1] + "…") if len(one_line) > limit else one_line
 
+    def _flush_verbose_reasoning_locked(self) -> None:
+        """Archive reasoning and, in verbose mode, print it cleanly wrapped in scrollback."""
+        if not self._reasoning_buf:
+            return
+        r_full = "".join(self._reasoning_buf).strip()
+        self._reasoning_buf = []
+        if not r_full:
+            return
+        self.last_reasoning = (
+            (self.last_reasoning + "\n\n" if self.last_reasoning else "") + r_full
+        ).strip()
+        if self.verbose_tools:
+            self.stop_live()
+            shown = r_full if len(r_full) <= 2400 else (r_full[:1800].rstrip() + "\n… (/thoughts for full trace)")
+            self.console.print(Text("  ┄ Thinking", style="bold #a78bfa"))
+            for para in [p.strip() for p in shown.split("\n\n") if p.strip()]:
+                clean_p = " ".join(ln.strip() for ln in para.splitlines() if ln.strip())
+                self.console.print(Text("    " + clean_p, style="italic dim #c4b5fd"))
+
     def show_tool_call(self, name: str, args: dict[str, Any]) -> None:
         note = self.flush_assistant_block(before_tool=True) if self._stream_buf else ""
         self._phase = "tools"
@@ -1425,6 +1449,7 @@ class DarkwingUI:
         with self._live_lock:
             self._pause_stream_timer()
             if self.verbose_tools:
+                self._flush_verbose_reasoning_locked()
                 self.stop_live()
                 line = Text("  ")
                 line.append("● ", style=f"bold {color}")
@@ -1517,10 +1542,14 @@ class DarkwingUI:
         undo_depth: int = 0,
     ) -> None:
         streamed_text = "".join(self._stream_buf)
-        if self._reasoning_buf:
-            self.last_reasoning = (
-                (self.last_reasoning + "\n\n" if self.last_reasoning else "") + "".join(self._reasoning_buf)
-            ).strip()
+        with self._live_lock:
+            if self.verbose_tools:
+                self._flush_verbose_reasoning_locked()
+            elif self._reasoning_buf:
+                self.last_reasoning = (
+                    (self.last_reasoning + "\n\n" if self.last_reasoning else "") + "".join(self._reasoning_buf)
+                ).strip()
+                self._reasoning_buf = []
         self.last_tool_steps = list(self._tool_steps)
         self.last_turn_meta = dict(res)
 

@@ -18,7 +18,14 @@ import threading
 import time
 from typing import TYPE_CHECKING, Callable, Optional
 
-from darkwing.config import env_flag, get_darkwing_home, load_config, save_default_config_if_missing
+from darkwing.config import (
+    env_flag,
+    get_darkwing_home,
+    load_config,
+    save_default_config_if_missing,
+    update_config_feature,
+    update_config_model_setting,
+)
 from darkwing.core.prompt_sharpen import sharpen_prompt
 from darkwing.tools.command_guard import get_permission_mode
 from darkwing.tools.file_safety import get_read_block_error, redact_secrets
@@ -740,12 +747,14 @@ def _run_repl(
     if auto_attach_live and cached_engine_key:
         spec = ENGINE_SPECS[cached_engine_key]
         ctrl = hub.controller(cached_engine_key)
+        saved_eff = str(getattr(agent.settings, "thinking_effort", "") or "").strip().lower()
+        attach_eff = None if (reasoning_override is not None or saved_eff) else spec.get("thinking_effort")
         agent.switch_backend(
             base_url=f"http://127.0.0.1:{ctrl.port}/v1",
             model=str(spec["model"]),
             context_length=int(spec["context_length"]),
             max_output_tokens=int(spec["max_output_tokens"]),
-            thinking_effort=spec.get("thinking_effort") if reasoning_override is None else None,
+            thinking_effort=attach_eff,
         )
 
     def _draw_banner(sts: Optional[dict[str, dict]] = None) -> None:
@@ -774,21 +783,43 @@ def _run_repl(
             engine_catalog=cur_catalog,
         )
 
-    def _set_thinking_effort(mode: str) -> str:
+    def _persist_feature(key: str, value: object) -> None:
+        home = getattr(agent, "home", None)
+        if home is None:
+            return
+        try:
+            update_config_feature(key, value, home=home)
+        except OSError:
+            pass
+
+    def _persist_model_setting(key: str, value: object) -> None:
+        home = getattr(agent, "home", None)
+        if home is None:
+            return
+        try:
+            update_config_model_setting(key, value, home=home)
+        except OSError:
+            pass
+
+    def _set_thinking_effort(mode: str, *, persist: bool = True) -> str:
         norm = normalize_thinking_effort(mode)
         agent.settings.thinking_effort = norm
         agent.settings.enable_thinking = norm in ("low", "high", "xhigh")
+        if persist:
+            _persist_model_setting("thinking_effort", norm)
+            _persist_model_setting("enable_thinking", agent.settings.enable_thinking)
         return norm
 
     # Wire live Flight Deck keyboard shortcuts
     def _kb_toggle_think() -> str:
         cur = str(getattr(agent.settings, "thinking_effort", "auto") or "auto")
         nxt = _set_thinking_effort(next_thinking_effort(cur))
-        return f"Thinking: {nxt.upper()}"
+        return f"Thinking: {nxt.upper()} (saved)"
 
     def _kb_toggle_verbose() -> str:
         ui.verbose_tools = not ui.verbose_tools
-        return "Tools: VERBOSE" if ui.verbose_tools else "Tools: COMPACT"
+        _persist_feature("verbose_tools", ui.verbose_tools)
+        return "Tools: VERBOSE (saved)" if ui.verbose_tools else "Tools: COMPACT (saved)"
 
     def _kb_inspect_trace() -> None:
         ui.console.print()
@@ -1299,11 +1330,13 @@ def _run_repl(
                 rest = line[7:].strip().lower()
                 if rest == "auto on":
                     os.environ["DARKWING_AUTO_VERIFY"] = "1"
-                    ui.success("Automatic fresh-context /verify enabled after code edits.")
+                    _persist_feature("auto_verify", True)
+                    ui.success("Automatic fresh-context /verify enabled & saved.")
                     continue
                 if rest == "auto off":
                     os.environ["DARKWING_AUTO_VERIFY"] = "0"
-                    ui.warn("Automatic fresh-context /verify disabled.")
+                    _persist_feature("auto_verify", False)
+                    ui.warn("Automatic fresh-context /verify disabled & saved.")
                     continue
                 ui.info("Running fresh-context verifier against on-disk diff & evidence...", "#fbbf24")
                 v = agent.verify_last_turn()
@@ -1348,22 +1381,26 @@ def _run_repl(
                 rest = line[8:].strip().lower()
                 if rest == "on":
                     ui.verbose_tools = True
-                    ui.success("Verbose tool logging enabled (F2 to toggle).")
+                    _persist_feature("verbose_tools", True)
+                    ui.success("Verbose mode enabled & saved (F2 to toggle).")
                 elif rest == "off":
                     ui.verbose_tools = False
-                    ui.success("Compact rolling cockpit drawer enabled (F2 to toggle).")
+                    _persist_feature("verbose_tools", False)
+                    ui.success("Compact mode enabled & saved (F2 to toggle).")
                 else:
-                    ui.info(f"Verbose tools: {'ON' if ui.verbose_tools else 'OFF (compact)'}. Use /verbose on or /verbose off (or F2).")
+                    ui.info(f"Verbose mode: {'ON' if ui.verbose_tools else 'OFF (compact)'}. Use /verbose on or /verbose off (or F2).")
                 continue
 
             if low.startswith("/hybrid"):
                 rest = line[7:].strip().lower()
                 if rest == "on":
                     os.environ["DARKWING_HYBRID_ROUTER"] = "1"
-                    ui.success("Hybrid cloud escalation router enabled (still respects [local-only]).")
+                    _persist_feature("hybrid_router", True)
+                    ui.success("Hybrid cloud escalation router enabled & saved (still respects [local-only]).")
                 elif rest == "off":
                     os.environ["DARKWING_HYBRID_ROUTER"] = "0"
-                    ui.info("Hybrid router disabled (100% local execution).", "dim #94a3b8")
+                    _persist_feature("hybrid_router", False)
+                    ui.info("Hybrid router disabled & saved (100% local execution).", "dim #94a3b8")
                 else:
                     ui.info(f"Hybrid router is currently {'ON' if _env_on('DARKWING_HYBRID_ROUTER') else 'OFF'}. Use /hybrid on or /hybrid off.")
                 continue
@@ -1387,16 +1424,17 @@ def _run_repl(
                 rest = line[4:].strip().lower()
                 if rest == "on":
                     os.environ["DARKWING_WEB_FETCH"] = "1"
-                    ui.success("Opt-in web_fetch enabled (still blocked under [local-only] or DARKWING_LOCAL_ONLY=1).")
+                    _persist_feature("web_fetch", True)
+                    ui.success("Opt-in web_fetch enabled & saved (still blocked under [local-only] or DARKWING_LOCAL_ONLY=1).")
                 elif rest == "off":
                     os.environ["DARKWING_WEB_FETCH"] = "0"
-                    ui.warn("web_fetch disabled (air-gapped local mode).")
+                    _persist_feature("web_fetch", False)
+                    ui.warn("web_fetch disabled & saved (air-gapped local mode).")
                 else:
                     ui.info(f"web_fetch is currently {'ON' if _env_on('DARKWING_WEB_FETCH') else 'OFF'}. Use /web on or /web off.")
                 continue
 
             if low == "/permissions" or low.startswith("/permissions ") or low == "/perm" or low.startswith("/perm "):
-                from darkwing.config import update_config_feature
                 from darkwing.tools.command_guard import normalize_permission_mode, set_permission_mode
 
                 tokens = line.split()[1:]
@@ -1577,11 +1615,13 @@ def _run_repl(
                 rest = line[8:].strip()
                 if rest.lower() == "on":
                     sharpen_on = True
-                    ui.success("Auto-sharpen enabled.")
+                    _persist_feature("auto_sharpen", True)
+                    ui.success("Auto-sharpen enabled & saved.")
                     continue
                 if rest.lower() == "off":
                     sharpen_on = False
-                    ui.warn("Auto-sharpen disabled.")
+                    _persist_feature("auto_sharpen", False)
+                    ui.warn("Auto-sharpen disabled & saved.")
                     continue
                 if rest:
                     line = sharpen_prompt(rest, cwd=agent.cwd, force=True)
@@ -2143,8 +2183,17 @@ def _run_cli_session(
 
     from darkwing.cli.ui import DarkwingUI
 
+    feats_cfg = cfg.get("features") or {}
+    if feats_cfg.get("web_fetch") and "DARKWING_WEB_FETCH" not in os.environ:
+        os.environ["DARKWING_WEB_FETCH"] = "1"
+    if feats_cfg.get("hybrid_router") and "DARKWING_HYBRID_ROUTER" not in os.environ:
+        os.environ["DARKWING_HYBRID_ROUTER"] = "1"
+    if feats_cfg.get("auto_verify") and "DARKWING_AUTO_VERIFY" not in os.environ:
+        os.environ["DARKWING_AUTO_VERIFY"] = "1"
+
     ui = DarkwingUI(
         history_path=get_darkwing_home() / "history.txt",
+        verbose_tools=bool(feats_cfg.get("verbose_tools", False)),
         cwd_getter=lambda: agent.cwd,
     )
     pause_watch = threading.Event()

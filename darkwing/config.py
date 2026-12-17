@@ -114,6 +114,7 @@ def default_config() -> dict[str, Any]:
             "auto_verify": False,    # Opt-in fresh-context post-turn rubric check
             "auto_init_md": True,    # Smart DARKWING.md scaffold in interactive project roots
             "web_fetch": False,      # Strictly opt-in for local privacy
+            "verbose_tools": False,  # Persist /verbose on|off (F2) across launches
             "permissions_mode": "ask",  # ask | auto | deny (destructive shell guard)
         },
         "deferred_tools": [
@@ -175,6 +176,7 @@ def save_default_config_if_missing(home: Path | None = None) -> Path:
 def update_config_feature(key: str, value: Any, home: Path | None = None) -> Path:
     """Persist a single ``features.<key>`` setting to ``config.yaml`` atomically."""
     h = home or get_darkwing_home()
+    h.mkdir(parents=True, exist_ok=True)
     cfg_path = h / "config.yaml"
     data: dict[str, Any] = {}
     if cfg_path.is_file():
@@ -191,6 +193,32 @@ def update_config_feature(key: str, value: Any, home: Path | None = None) -> Pat
         feats = {}
         data["features"] = feats
     feats[key] = value
+    tmp = cfg_path.with_suffix(".yaml.tmp")
+    tmp.write_text(_dump_yaml_text(data), encoding="utf-8")
+    os.replace(tmp, cfg_path)
+    return cfg_path
+
+
+def update_config_model_setting(key: str, value: Any, home: Path | None = None) -> Path:
+    """Persist a single ``model.<key>`` setting to ``config.yaml`` atomically."""
+    h = home or get_darkwing_home()
+    h.mkdir(parents=True, exist_ok=True)
+    cfg_path = h / "config.yaml"
+    data: dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            loaded = _load_yaml_text(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+    if not data:
+        data = default_config()
+    m_cfg = data.get("model")
+    if not isinstance(m_cfg, dict):
+        m_cfg = {}
+        data["model"] = m_cfg
+    m_cfg[key] = value
     tmp = cfg_path.with_suffix(".yaml.tmp")
     tmp.write_text(_dump_yaml_text(data), encoding="utf-8")
     os.replace(tmp, cfg_path)
