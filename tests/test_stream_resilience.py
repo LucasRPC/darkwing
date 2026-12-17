@@ -807,5 +807,73 @@ def test_qwen4_high_context_escalates_to_strike2_escape_hatch_with_identical_kv_
     assert seen_100k[0]["extra_body"]["min_p"] == 0.0
 
 
+def test_detect_reasoning_loop_catches_short_mantra_stutter_and_strike3_bypasses_think(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from darkwing.core import agent as core
+
+    mantra = (
+        "Let me do it.\nOK.\nLet me read the strings.\nI'll do it.\nLet me run it.\n"
+        "Let me do it.\nOK.\nLet me read the strings.\nI'll do it.\nLet me run it.\n"
+        "Let me do it.\nOK.\nLet me read the strings.\nI'll do it.\n"
+    )
+    assert detect_reasoning_loop(mantra) is True
+
+    monkeypatch.setenv("DARKWING_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("DARKWING_EXACT_LOCAL_ADMISSION", "0")
+    monkeypatch.setattr(core, "is_loopback_listening", lambda *a, **kw: True)
+    monkeypatch.setattr(core, "wait_for_slot_idle", lambda *a, **kw: True)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    seen_calls: list[dict] = []
+
+    def fake_create(**kwargs):
+        seen_calls.append(dict(kwargs))
+        if len(seen_calls) <= 3:
+            # First 3 thinking calls all hit </think>-collapse mantra stutter
+            chunks = [mantra[i : i + 40] for i in range(0, len(mantra), 40)] * 2
+            return iter([
+                SimpleNamespace(
+                    usage=None,
+                    choices=[SimpleNamespace(finish_reason=None, delta=SimpleNamespace(reasoning_content=c, content=None, tool_calls=None))],
+                )
+                for c in chunks
+            ])
+        # Strike 3 forces enable_thinking=False -> skips <think> and succeeds immediately
+        return iter([
+            SimpleNamespace(
+                usage=SimpleNamespace(prompt_tokens=156000, completion_tokens=18),
+                choices=[SimpleNamespace(finish_reason="stop", delta=SimpleNamespace(reasoning_content=None, content="Executed cleanly via no-think escape.", tool_calls=None))],
+            )
+        ])
+
+    agent = DarkwingAgent(
+        cwd=str(ws),
+        base_url="http://127.0.0.1:8084/v1",
+        api_key="local-only",
+        model="swift-qwen4-35b-a3b-heretic-ud-iq4_xs",
+        on_token=lambda _t: None,
+    )
+    agent.settings.thinking_effort = "xhigh"
+    agent.settings.enable_thinking = True
+    agent._last_actual_prompt_tokens = 156000
+    monkeypatch.setattr(agent._client.chat.completions, "create", fake_create)
+    try:
+        res = agent.run("Run the string read now.")
+    finally:
+        agent.close()
+
+    assert res["final_response"] == "Executed cleanly via no-think escape."
+    assert res["reasoning_loop_aborts"] == 3
+    assert len(seen_calls) == 4
+    # Strike 3 forces reasoning_effort="off" (no-think) while keeping full_messages byte-identical for 3-token KV extend
+    ctk3 = seen_calls[3]["extra_body"]["chat_template_kwargs"]
+    assert ctk3.get("enable_thinking") is False or ctk3.get("reasoning_effort") in ("off", "none")
+    assert seen_calls[3]["messages"] == seen_calls[0]["messages"]
+
+
+
 
 

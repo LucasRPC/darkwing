@@ -1250,8 +1250,8 @@ class DarkwingAgent:
                             and not tc_acc
                             and not tok
                             and not incoming_tcs
-                            and (reas_chars >= 1500 or (reas_chars >= 384 and "=" in rtok))
-                            and (reas_chars - last_loop_check >= 256)
+                            and (reas_chars >= 320 or (reas_chars >= 384 and "=" in rtok))
+                            and (reas_chars - last_loop_check >= 192)
                         ):
                             last_loop_check = reas_chars
                             if detect_reasoning_loop(tail_from_parts(reasoning_parts, 9000)):
@@ -1583,7 +1583,7 @@ class DarkwingAgent:
                     return msgs_out
 
                 steered_restart = False
-                while parse_retry < 4:
+                while parse_retry < 5:
                     try:
                         call_kw: dict[str, Any] = {
                             "full_messages": full_messages,
@@ -1631,9 +1631,9 @@ class DarkwingAgent:
                             cancelled=self._cancel_event.is_set(),
                             session_switched=self._session_epoch != turn_epoch,
                             parse_retry=parse_retry,
-                            max_parse_retries=3 if q4_high_ctx else 2,
+                            max_parse_retries=4 if q4_high_ctx else 2,
                             reasoning_loop_retries=reasoning_loop_retries,
-                            max_reasoning_loop_retries=2 if q4_high_ctx else 1,
+                            max_reasoning_loop_retries=3 if q4_high_ctx else 1,
                             transient_attempt=transient_attempt,
                             transient_waits=transient_waits,
                             has_image_parts=_messages_have_image_parts(turn_msgs),
@@ -1652,12 +1652,15 @@ class DarkwingAgent:
                                 or self.settings.thinking_effort
                             )
                             clamped_max_tokens = min(cur_cap, 4096)
-                            # On large local Qwen4 contexts (>=16K tok), keep full_messages, recall excerpts,
-                            # and reasoning_effort byte-for-byte identical so Seppia/Strata reuse the parked
-                            # GDN/KV checkpoint (~0.001s) instead of re-prefilling 180K+ tokens (~22s!).
-                            # Break the loop via escalating anti_rut sampling (strike 1: 0.6/0.6, strike 2: 1.0/1.0/min_p=0).
+                            # On large local Qwen4 contexts (>=16K tok), keep full_messages and recall excerpts
+                            # byte-for-byte identical so Seppia/Strata reuse the parked GDN/KV checkpoint (~0.001s):
+                            # - Strike 1-2: escalate anti_rut sampling (0.6/0.6 -> 1.0/1.0/min_p=0) at same effort.
+                            # - Strike 3: force reasoning_effort="off" (<think>\n\n</think>\n = 3-token KV extend)
+                            #   to guarantee escape from Qwen4 </think>-collapse traps without crashing the turn!
                             if q4_high_ctx:
-                                if cur_eff and cur_eff != "auto":
+                                if reasoning_loop_retries >= 3:
+                                    call_recovery_effort = "off"
+                                elif cur_eff and cur_eff != "auto":
                                     call_recovery_effort = cur_eff
                                 continue
                             call_recovery_effort = step_down_effort(

@@ -67,11 +67,31 @@ def detect_reasoning_loop(reas_tail: str) -> bool:
     - Paragraph-level loop (period 150-2,000 chars): any 128-char slice (>= 80 non-ws) repeats >= 4 times
       in the last 9,000 chars.
     """
-    if not reas_tail or len(reas_tail) < 384:
+    if not reas_tail or len(reas_tail) < 120:
         return False
     win = reas_tail[-3000:]
     if stalled_calculation(win):
         return True
+    # Short-line mantra/stutter collapse (e.g. "Let me do it. / OK. / Let me run it. / I'll do it."
+    # when Qwen4 fails to emit </think> at 100K+ context). Exclude any partial trailing line mid-stream.
+    mantra_win = win[-1800:]
+    raw_lines = mantra_win.splitlines()
+    if raw_lines and not mantra_win.endswith(("\n", "\r")):
+        raw_lines = raw_lines[:-1]
+    recent_lines = [
+        re.sub(r"\s+", " ", ln).strip().lower()
+        for ln in raw_lines
+        if ln.strip() and not ln.strip().startswith(("|", "```"))
+    ][-20:]
+    if (
+        len(recent_lines) >= 12
+        and max(len(ln) for ln in recent_lines) <= 80
+        and sum(len(ln) for ln in recent_lines) >= 60
+        and len(set(recent_lines)) <= max(5, (len(recent_lines) * 2) // 5)
+    ):
+        return True
+    if len(reas_tail) < 384:
+        return False
     if len(win) >= 1500:
         tail_bytes = win[-1500:].encode("utf-8", "ignore")
         if len(tail_bytes) >= 1500:
