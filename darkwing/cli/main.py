@@ -250,6 +250,7 @@ class _TurnInputController:
         *,
         on_cancel: Callable[[], None],
         on_background: Optional[Callable[[], str]] = None,
+        on_slash_command: Optional[Callable[[str], Optional[str]]] = None,
         on_ui_update: Optional[Callable[[str, list[str], int, str], None]] = None,
         paste_image_fn: Optional[Callable[[], Optional[Path]]] = None,
         paste_text_fn: Optional[Callable[[], Optional[str]]] = None,
@@ -260,6 +261,7 @@ class _TurnInputController:
         self._lock = threading.Lock()
         self._on_cancel = on_cancel
         self._on_background = on_background
+        self._on_slash_command = on_slash_command
         self._on_ui_update = on_ui_update
         self._paste_image_fn = paste_image_fn
         self._paste_text_fn = paste_text_fn
@@ -267,6 +269,7 @@ class _TurnInputController:
         self._draft: list[str] = []
         self._draft_images: list[Path] = []
         self._queue: deque[tuple[str, list[str]]] = deque()
+        self._post_turn_commands: deque[tuple[str, list[str]]] = deque()
         self._in_bracketed_paste = False
         self._bracketed_paste_buf: list[str] = []
         self._bracketed_paste_tail = ""
@@ -279,7 +282,7 @@ class _TurnInputController:
             draft_s = "".join(self._draft)
             q_previews = [
                 (txt if txt else f"[{len(imgs)} image(s)]")
-                for txt, imgs in self._queue
+                for txt, imgs in (*self._queue, *self._post_turn_commands)
             ]
             n_img = len(self._draft_images)
         self._on_ui_update(draft_s, q_previews, n_img, notice)
@@ -410,16 +413,31 @@ class _TurnInputController:
             self._attach_image_or_notice(fallback_text=True)
             return
 
-        if ch in ("\r", "\n"):  # Enter commits draft into queued follow-up / mid-turn steering
+        if ch in ("\r", "\n"):  # Enter commits draft into queued follow-up / mid-turn steering (or executes live slash commands)
+            slash_cmd: Optional[str] = None
             with self._lock:
                 raw_text = "".join(self._draft).strip()
                 text = self._paste_store.expand(raw_text, clear_after=True).strip() if raw_text else ""
                 imgs = [str(p) for p in self._draft_images]
                 if not text and not imgs:
                     return
-                self._queue.append((text, imgs))
                 self._draft.clear()
                 self._draft_images.clear()
+                if text.startswith("/") and not imgs:
+                    from darkwing.cli.ui import resolve_slash_prefix
+                    resolved = resolve_slash_prefix(text)
+                    slash_cmd = resolved or text
+                else:
+                    self._queue.append((text, imgs))
+            if slash_cmd is not None:
+                handled_note = self._on_slash_command(slash_cmd) if self._on_slash_command is not None else None
+                if handled_note is not None:
+                    self._emit_ui(handled_note)
+                else:
+                    with self._lock:
+                        self._post_turn_commands.append((slash_cmd, []))
+                    self._emit_ui(f"Queued `{slash_cmd}` for right after this turn (Esc to stop turn now)")
+                return
             self._emit_ui("Sent — steers immediately while thinking, or after current tool")
             return
 
@@ -462,7 +480,14 @@ class _TurnInputController:
 
         if ch == "\t":
             with self._lock:
-                self._draft.append(" ")
+                cur = "".join(self._draft)
+                if cur.lstrip().startswith("/"):
+                    from darkwing.cli.ui import match_slash_commands
+                    matches = match_slash_commands(cur, limit=1)
+                    if matches:
+                        self._draft = [matches[0][0]]
+                else:
+                    self._draft.append(" ")
             self._emit_ui()
             return
 
@@ -485,8 +510,9 @@ class _TurnInputController:
 
     def drain_remaining(self) -> tuple[list[tuple[str, list[str]]], str, list[Path]]:
         with self._lock:
-            rem_q = list(self._queue)
+            rem_q = [*self._queue, *self._post_turn_commands]
             self._queue.clear()
+            self._post_turn_commands.clear()
             rem_draft = "".join(self._draft)
             self._draft.clear()
             rem_imgs = list(self._draft_images)
@@ -518,9 +544,68 @@ def _run_with_cancel_keys(
     def _sigint_handler(_signum: int, _frame: object) -> None:
         _trigger_cancel()
 
+    def _handle_live_slash(cmd_line: str) -> Optional[str]:
+        low_c = cmd_line.strip().lower()
+        if low_c.startswith("/verbose"):
+            rest = low_c[8:].strip()
+            if rest == "on":
+                ui.verbose_tools = True
+            elif rest == "off":
+                ui.verbose_tools = False
+            else:
+                ui.verbose_tools = not ui.verbose_tools
+            try:
+                update_config_feature("verbose_tools", ui.verbose_tools, home=agent.home)
+            except OSError:
+                pass
+            return f"Verbose: {'ON' if ui.verbose_tools else 'OFF (compact)'} (saved)"
+        if low_c.startswith("/think"):
+            rest = low_c[6:].strip()
+            if rest in ("auto", "adaptive", "off", "none", "0", "low", "high", "on", "deep", "xhigh", "max"):
+                norm = normalize_thinking_effort(rest)
+                agent.settings.thinking_effort = norm
+                agent.settings.enable_thinking = norm in ("low", "high", "xhigh")
+                try:
+                    update_config_model_setting("thinking_effort", norm, home=agent.home)
+                    update_config_model_setting("enable_thinking", agent.settings.enable_thinking, home=agent.home)
+                except OSError:
+                    pass
+                return f"Thinking: {norm.upper()} (saved)"
+            cur = str(getattr(agent.settings, "thinking_effort", "auto") or "auto").upper()
+            return f"Thinking is {cur} (/think auto|off|low|high|xhigh)"
+        if low_c == "/permissions" or low_c.startswith("/permissions ") or low_c == "/perm" or low_c.startswith("/perm "):
+            from darkwing.tools.command_guard import normalize_permission_mode, set_permission_mode
+            toks = [t for t in cmd_line.split()[1:] if t.lower() not in ("--save", "-s", "save", "default")]
+            if toks:
+                target_m = normalize_permission_mode(toks[0])
+                if target_m is not None:
+                    set_permission_mode(target_m)
+                    if any(t.lower() in ("--save", "-s", "save", "default") for t in cmd_line.split()[1:]):
+                        try:
+                            update_config_feature("permissions_mode", target_m, home=agent.home)
+                        except OSError:
+                            pass
+                    return f"Permissions: {target_m.upper()}"
+            return f"Permissions: {get_permission_mode().upper()} (/permissions ask|auto|deny)"
+        if low_c == "/bg" or low_c.startswith("/bg "):
+            tmgr = getattr(agent, "terminal_mgr", None)
+            if tmgr is None:
+                return "No background jobs"
+            parts = cmd_line.split()
+            if len(parts) >= 3 and parts[1].lower() in ("kill", "stop"):
+                res_bg = json.loads(tmgr.manage_process("kill", job_id=parts[2]))
+                return f"Stopped {parts[2]}" if res_bg.get("stopped") else str(res_bg.get("error") or "Unknown job")
+            running = tmgr.list_running_jobs(agent.settings.session_id)
+            if not running:
+                return "No running background jobs"
+            summary = ", ".join(f"{j['job_id']} ({j['elapsed_s']}s)" for j in running[:3])
+            return f"Running bg: {summary}"
+        return None
+
     ctrl = _TurnInputController(
         on_cancel=_trigger_cancel,
         on_background=agent.request_background_active,
+        on_slash_command=_handle_live_slash,
         on_ui_update=lambda d, q, n_img, note: ui.update_typeahead(
             draft=d, queued=q, draft_images=n_img, notice=note
         ),

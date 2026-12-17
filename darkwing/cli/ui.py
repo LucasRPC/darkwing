@@ -115,6 +115,24 @@ _EXACT_SLASH_COMMANDS = frozenset(cmd.lower() for cmd, _ in SLASH_COMMANDS) | fr
 _SLASH_NEEDS_ARG = frozenset({"/skill", "/image", "/connect", "/use", "/profile use", "/profile save", "/profile delete"})
 
 
+def match_slash_commands(prefix: str, *, limit: int = 5) -> list[tuple[str, str]]:
+    """Return top matching ``(command, description)`` pairs for a live ``/...`` draft."""
+    s = (prefix or "").strip()
+    if not s.startswith("/"):
+        return []
+    needle = s.lower()
+    starts = [(cmd, desc) for cmd, desc in SLASH_COMMANDS if cmd.lower().startswith(needle)]
+    if len(starts) < limit:
+        seen = {c for c, _ in starts}
+        contains = [
+            (cmd, desc)
+            for cmd, desc in SLASH_COMMANDS
+            if cmd not in seen and (needle in cmd.lower() or (len(needle) >= 2 and needle[1:] in desc.lower()))
+        ]
+        starts.extend(contains)
+    return starts[:limit]
+
+
 def resolve_slash_prefix(raw: str) -> Optional[str]:
     """Expand an unambiguous slash-command prefix (e.g. ``/lear`` -> ``/learn``) when not already exact."""
     s = (raw or "").strip()
@@ -1094,6 +1112,16 @@ class DarkwingUI:
                 bg_row.truncate(width, overflow="ellipsis")
                 rows.append(bg_row)
 
+        if self._typeahead_draft.lstrip().startswith("/"):
+            matches = match_slash_commands(self._typeahead_draft, limit=5)
+            for idx, (cmd, desc) in enumerate(matches):
+                row = Text("  ▸ " if idx == 0 else "    ", style="bold #5eead4" if idx == 0 else "#475569", no_wrap=True)
+                row.append(f"{cmd:<18}", style="bold #5eead4" if idx == 0 else "#cbd5e1")
+                if width >= 34:
+                    row.append(" " + desc, style="#94a3b8")
+                row.truncate(width, overflow="ellipsis")
+                rows.append(row)
+
         if width >= 12:
             rows.append(Text("─" * width, style="#334155", no_wrap=True))
 
@@ -1113,6 +1141,13 @@ class DarkwingUI:
             field.append("Type a follow-up here" if width >= 28 else "Type here", style="#e2e8f0")
         field.truncate(width, pad=True)
         rows.append(field)
+
+        if self._typeahead_draft.lstrip().startswith("/"):
+            keys = Text("  Tab complete  Enter run" if width >= 28 else " Tab/Enter", style="#cbd5e1")
+            keys.append("  Esc clear")
+            keys.truncate(width)
+            rows.append(keys)
+            return rows
 
         if self._phase == "bg_wait":
             enter_lbl = "Enter ask now"

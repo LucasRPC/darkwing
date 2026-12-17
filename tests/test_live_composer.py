@@ -372,6 +372,54 @@ def test_compact_mode_displays_interim_status_live_without_flooding_scrollback(t
         ui.end_turn_display()
 
 
+def test_live_composer_slash_menu_tab_complete_and_safe_midturn_execution(tmp_path):
+    from darkwing.cli.main import _TurnInputController
+
+    ui = DarkwingUI(history_path=tmp_path / "history", verbose_tools=False)
+    ui.console = Console(file=io.StringIO(), force_terminal=False, width=100, height=25)
+    ui._typeahead_enabled = True
+
+    # 1. Typing '/' opens live slash suggestions right above the composer while preserving [-2] field & [-1] hints
+    ui.update_typeahead(draft="/ver", queued=[])
+    rows = ui._build_typeahead_rows()
+    assert any("/verbose" in r.plain for r in rows[:-2])
+    assert "/ver▌" in rows[-2].plain
+    assert "Tab complete" in rows[-1].plain
+
+    # 2. Tab completes top match; live-handled slash commands execute immediately without polluting LLM steer queue;
+    # non-live slash commands queue for post-turn REPL execution (NEVER injected as raw LLM prompt!)
+    handled: list[str] = []
+    notices: list[str] = []
+
+    def _on_slash(cmd: str):
+        if cmd.startswith("/verbose"):
+            handled.append(cmd)
+            return "Verbose toggled"
+        return None
+
+    ctrl = _TurnInputController(
+        on_cancel=lambda: None,
+        on_slash_command=_on_slash,
+        on_ui_update=lambda _d, _q, _n, note: notices.append(note),
+    )
+    for ch in "/ver":
+        ctrl.feed_char(ch)
+    ctrl.feed_char("\t")
+    assert "".join(ctrl._draft).startswith("/ver")
+    ctrl.feed_char("\r")
+    assert handled == ["/verbose on"] or handled == ["/verify"]
+    assert ctrl.pop_queued() is None  # Never sent to LLM!
+
+    for ch in "/lear":
+        ctrl.feed_char(ch)
+    ctrl.feed_char("\r")
+    assert ctrl.pop_queued() is None  # Held for post-turn REPL, NEVER steered into LLM!
+    rem_q, _, _ = ctrl.drain_remaining()
+    assert rem_q == [("/learn", [])]
+    ui.end_turn_display()
+
+
+
 
 
 
