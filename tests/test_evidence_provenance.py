@@ -246,3 +246,35 @@ class EvidenceProvenanceTests(TestCase):
         entries, count = a._get_transcript_snapshot()
         self.assertEqual(count, 0)
         self.assertEqual([(e["role"], e["text"]) for e in entries], [("user", "Real question"), ("assistant", "Real answer")])
+
+    def test_bench_progress_no_user_or_model_text(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        err, out = StringIO(), StringIO()
+        with patch.dict(os.environ, {"DARKWING_BENCH_PROGRESS": "1"}), redirect_stderr(err), redirect_stdout(out):
+            result, visible = self.replay("I ran grep on DRAFT_CANARY.", "FINAL_CANARY", prompt="USER_CANARY")
+        self.assertEqual(visible, "FINAL_CANARY")
+        self.assertEqual(result["final_response"], visible)
+        self.assertNotIn("[dw-bench]", out.getvalue())
+        lines = [s for s in err.getvalue().splitlines() if s.startswith("[dw-bench]")]
+        events = " ".join(lines)
+        self.assertNotIn("CANARY", events)
+        self.assertEqual(events.count("stage=evidence_retry "), 1)
+        self.assertEqual(events.count("stage=stream_active "), 2)
+        self.assertIn("stage=finished api_calls=2", events)
+
+    def test_bench_progress_off_preserves_output(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        err = StringIO()
+        with patch.dict(os.environ, {"DARKWING_BENCH_PROGRESS": "0"}), redirect_stderr(err):
+            _, visible = self.replay("Plain reply.")
+        self.assertEqual(visible, "Plain reply.")
+        self.assertNotIn("[dw-bench]", err.getvalue())
+
+    def test_bench_progress_closed_pipe(self):
+        from darkwing.core.agent import _bench_event
+        with patch.dict(os.environ, {"DARKWING_BENCH_PROGRESS": "1"}), patch("sys.stderr") as err:
+            err.write.side_effect = BrokenPipeError()
+            _bench_event("finished", api_calls=2)
+            err.write.assert_called()

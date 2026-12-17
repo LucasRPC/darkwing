@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import random
 import sqlite3
+import sys
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -118,6 +119,19 @@ from darkwing.tools.turn_undo import TurnUndoManager
 
 _READ_ONLY_TOOLS = frozenset({"read_file", "search_files", "read_archive", "tool_search", "view_image"})
 _WRITE_TOOLS = frozenset({"write_file", "patch"})
+
+
+def _bench_event(stage: str, **counts: int) -> None:
+    """Opt-in timing only. Never send the model prompt, replies, arguments or tool output."""
+    if not env_flag("DARKWING_BENCH_PROGRESS", False):
+        return
+    try:
+        # Emit one short line to stderr, leaving headless stdout machine-readable.
+        fields = " ".join(f"{key}={value}" for key, value in counts.items())
+        print(f"[dw-bench] t={time.monotonic():.2f} stage={stage} {fields}".rstrip(),
+              file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass  # A closed stderr should not change the outcome of a run.
 
 
 class _ReasoningLoopAbort(RuntimeError):
@@ -1208,6 +1222,7 @@ class DarkwingAgent:
         if isinstance(api_kwargs.get("messages"), list):
             api_kwargs["messages"] = canonicalize_messages_for_kv(api_kwargs["messages"])
 
+        _bench_event("request", iteration=iteration, stream=int(stream_mode))
         try:
             if not stream_mode:
                 resp = active_client.chat.completions.create(**api_kwargs)
@@ -1244,6 +1259,10 @@ class DarkwingAgent:
             cancel_event = self._cancel_event
             stream = active_client.chat.completions.create(**api_kwargs)
             self._active_stream = stream
+            monitor_stream = env_flag("DARKWING_BENCH_PROGRESS", False)
+            next_progress = 0.0
+            chunk_count = 0
+            _bench_event("stream_open", iteration=iteration)
             content_parts: list[str] = []
             reasoning_parts: list[str] = []
             tc_acc: dict[int, dict[str, Any]] = {}
@@ -1286,6 +1305,11 @@ class DarkwingAgent:
                         if stream_first_tok_ts <= 0.0:
                             stream_first_tok_ts = now_tok
                         stream_last_tok_ts = now_tok
+                        if monitor_stream:
+                            chunk_count += 1
+                            if now_tok >= next_progress:
+                                _bench_event("stream_active", iteration=iteration, chunks=chunk_count)
+                                next_progress = now_tok + 5.0
                     if rtok:
                         reasoning_parts.append(rtok)
                         reas_chars += len(rtok)
@@ -1606,6 +1630,7 @@ class DarkwingAgent:
                 if ready_bg:
                     turn_msgs.append({"role": "user", "content": _format_bg_notifications(ready_bg)})
 
+                _bench_event("context", iteration=iteration)
                 if inline_prompt is not None:
                     self._apply_context_hygiene(tools, stats, messages=turn_msgs, system_prompt=inline_prompt)
                 else:
@@ -1660,7 +1685,9 @@ class DarkwingAgent:
                             call_kw["anti_rut"] = 2
                         elif reasoning_loop_retries == 1 or consecutive_loop_guards > 0:
                             call_kw["anti_rut"] = 1
+                        _bench_event("model_start", iteration=iteration, retry=parse_retry)
                         assistant_msg, usage = self._call_model(**call_kw)
+                        _bench_event("model_return", iteration=iteration)
                         if effort_sink:
                             turn_pinned_effort = effort_sink[-1]
                         break
@@ -1676,6 +1703,7 @@ class DarkwingAgent:
                         parse_retry += 1
                         continue
                     except Exception as exc:
+                        _bench_event("call_interrupted", iteration=iteration)
                         if isinstance(exc, _ReasoningLoopAbort):
                             stats["reasoning_loop_aborts"] += 1
                             stats["api_calls"] += 1
@@ -1951,6 +1979,7 @@ class DarkwingAgent:
                                 if effective_has_queued is not None and effective_has_queued():
                                     user_woke_wait = True
                                     break
+                                _bench_event("waiting_for_job", iteration=iteration)
                                 events = self.terminal_mgr.wait_for_next_notification(
                                     timeout=60.0,
                                     session_id=turn_session_id,
@@ -2011,6 +2040,7 @@ class DarkwingAgent:
                     retry_allowed = limit_iters <= 0 or iteration < limit_iters
                     if tracker.strict_evidence or (retry_allowed and not scope):
                         tracker.session_compactions = self._session_compactions
+                        _bench_event("evidence_check", iteration=iteration, strict=int(tracker.strict_evidence))
                         already_retried = tracker.evidence_claim_gate_fired
                         claim_nudge = check_fabricated_evidence_claim(
                             str(assistant_msg.get("content") or ""), tracker, prior_turns=prior_turns,
@@ -2018,9 +2048,11 @@ class DarkwingAgent:
                         if claim_nudge:
                             stats["evidence_claim_gate_triggered"] = True
                             if retry_allowed and not already_retried:
+                                _bench_event("evidence_retry", iteration=iteration)
                                 turn_msgs.append({"role": "user", "content": claim_nudge})
                                 continue
                             # Strict mode never spends an unbounded number of model calls.
+                            _bench_event("evidence_withheld", iteration=iteration)
                             stats["evidence_claim_withheld"] = True
                             assistant_msg["content"] = (
                                 "Darkwing withheld this draft because a claim about a tool, "
@@ -2179,6 +2211,7 @@ class DarkwingAgent:
                         parsed_args = {}
                     prepared.append((tc, tname, raw_args, parsed_args if isinstance(parsed_args, dict) else {}))
 
+                _bench_event("tool_batch", iteration=iteration, count=len(prepared))
                 all_read_only = len(prepared) > 1 and all(tname in _READ_ONLY_TOOLS for _, tname, _, _ in prepared)
                 def stopped() -> bool:
                     return self._cancel_event.is_set() or self._session_epoch != turn_epoch
@@ -2446,6 +2479,7 @@ class DarkwingAgent:
                         if vrec.get("ok") and vpath and Path(vpath).is_file():
                             pending_vision_shots.append((str(vrec.get("label") or Path(vpath).name), vpath))
                             pending_vision_sources.add("view_image")
+                _bench_event("tool_batch_return", iteration=iteration)
                 if cancelled_mid_batch:
                     _flush_trajectory_checkpoint()
                     break
@@ -2484,6 +2518,7 @@ class DarkwingAgent:
                             if effective_has_queued is not None and effective_has_queued():
                                 user_woke_bg = True
                                 break
+                            _bench_event("waiting_after_sleep", iteration=iteration)
                             events_bg = self.terminal_mgr.wait_for_next_notification(
                                 timeout=60.0,
                                 session_id=turn_session_id,
@@ -2648,6 +2683,7 @@ class DarkwingAgent:
             ):
                 stats["verification"] = self.verify_last_turn()
 
+        _bench_event("finalizing", api_calls=stats["api_calls"])
         open_pages = tracker.pages.open_keys()
         if still_same_session:
             self._open_pages = open_pages
@@ -2692,6 +2728,9 @@ class DarkwingAgent:
         stats["session_id"] = turn_session_id
         if error_msg:
             stats["error"] = error_msg
+        _bench_event("finished", api_calls=stats["api_calls"], tools=len(stats["tools_used"]),
+                     cancelled=int(bool(stats["cancelled"])), error=int(bool(error_msg)),
+                     iteration_limit=int(bool(stats["max_iterations_reached"])))
         return stats
 
     def close(self) -> None:
