@@ -1044,24 +1044,27 @@ class DarkwingAgent:
             api_kwargs["extra_body"] = eb
             anti_rut_lvl = int(anti_rut) if not isinstance(anti_rut, bool) else (1 if anti_rut else 0)
             if thinking_decision.enable_thinking:
+                est_prompt_tokens = max(self._last_actual_prompt_tokens, _estimate_tokens(full_messages, tools))
                 if anti_rut_lvl >= 2:
                     # Strike-2 escape hatch (0.001s KV-checkpoint reuse on Seppia): KindlingAI 0/48-loop settings.
                     api_kwargs["temperature"] = 1.0
                     api_kwargs["top_p"] = 0.95
-                    api_kwargs["presence_penalty"] = 1.0
+                    api_kwargs["presence_penalty"] = 1.2 if est_prompt_tokens >= 100000 else 1.0
                 elif anti_rut_lvl == 1:
                     # Break out of deterministic repetition ruts after a loop abort or stuck-tool warning.
-                    api_kwargs["temperature"] = 0.6
+                    api_kwargs["temperature"] = 1.0 if est_prompt_tokens >= 100000 else 0.6
+                    api_kwargs["top_p"] = 0.95
+                    api_kwargs["presence_penalty"] = 1.0 if est_prompt_tokens >= 100000 else 0.6
+                elif est_prompt_tokens >= 100000:
+                    # Empirically proven on live 150K-186K Qwen4 sessions: temp=0.3/0.6 loop repeatedly above 100K
+                    # while KindlingAI's temp=1.0, top_p=0.95, min_p=0.0 exits cleanly at 305-355 tok/s.
+                    api_kwargs["temperature"] = 1.0
                     api_kwargs["top_p"] = 0.95
                     api_kwargs["presence_penalty"] = 0.6
                 else:
                     api_kwargs["temperature"] = 0.3
                     api_kwargs["top_p"] = 0.90
-                    est_prompt_tokens = max(self._last_actual_prompt_tokens, _estimate_tokens(full_messages, tools))
-                    if est_prompt_tokens >= 100000:
-                        # Ultra-long 100K+ sessions need slightly firmer presence penalty to avoid self-doubt ruts.
-                        api_kwargs["presence_penalty"] = 0.4
-                    elif est_prompt_tokens >= 32768:
+                    if est_prompt_tokens >= 32768:
                         # Suppress long-context self-doubt rumination loops without hurting short-context Pareto speed.
                         api_kwargs["presence_penalty"] = 0.25
             else:

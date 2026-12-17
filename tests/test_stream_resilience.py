@@ -773,5 +773,39 @@ def test_qwen4_high_context_escalates_to_strike2_escape_hatch_with_identical_kv_
     assert seen_calls[2]["temperature"] == 1.0 and seen_calls[2]["presence_penalty"] == 1.0
     assert seen_calls[2]["top_p"] == 0.95 and seen_calls[2]["max_tokens"] <= 4096
 
+    # Above 100K actual prompt tokens, Qwen4 Thinking starts straight at KindlingAI anti-loop temp=1.0/top_p=0.95/pp=0.6
+    seen_100k: list[dict] = []
+
+    def fake_create_100k(**kwargs):
+        seen_100k.append(dict(kwargs))
+        return iter([
+            SimpleNamespace(
+                usage=SimpleNamespace(prompt_tokens=156000, completion_tokens=15),
+                choices=[SimpleNamespace(finish_reason="stop", delta=SimpleNamespace(reasoning_content="Clean.", content="OK.", tool_calls=None))],
+            )
+        ])
+
+    agent2 = DarkwingAgent(
+        cwd=str(ws),
+        base_url="http://127.0.0.1:8084/v1",
+        api_key="local-only",
+        model="swift-qwen4-35b-a3b-heretic-ud-iq4_xs",
+        on_token=lambda _t: None,
+    )
+    agent2.settings.thinking_effort = "xhigh"
+    agent2.settings.enable_thinking = True
+    agent2._last_actual_prompt_tokens = 153000
+    monkeypatch.setattr(agent2._client.chat.completions, "create", fake_create_100k)
+    try:
+        r2 = agent2.run("Continue the 153K audit.")
+    finally:
+        agent2.close()
+    assert r2["final_response"] == "OK."
+    assert seen_100k[0]["temperature"] == 1.0
+    assert seen_100k[0]["top_p"] == 0.95
+    assert seen_100k[0]["presence_penalty"] == 0.6
+    assert seen_100k[0]["extra_body"]["min_p"] == 0.0
+
+
 
 
