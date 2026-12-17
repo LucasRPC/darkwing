@@ -16,6 +16,7 @@ import psutil
 
 from darkwing.config import get_darkwing_home
 from darkwing.core.epoch_archive import EpochArchiveStore
+from darkwing.runtime.stream_resilience import sanitize_utf8_text
 from darkwing.core.evidence import SessionEvidence
 from darkwing.core.micro_compact import _tool_call_index
 from darkwing.core.receipts import decode_tool_receipt
@@ -552,7 +553,7 @@ class SessionStore:
                 append_from = 0
             conn.executemany(
                 "INSERT INTO messages (session_id, seq, payload) VALUES (?, ?, ?)",
-                [(session_id, i, json.dumps(m, ensure_ascii=False))
+                [(session_id, i, sanitize_utf8_text(json.dumps(m, ensure_ascii=False)))
                  for i, m in enumerate(to_save[append_from:], start=append_from)],
             )
             digest_summary, digest_files = extract_session_digest(
@@ -560,6 +561,7 @@ class SessionStore:
                 title=resolved_title[:160],
                 cwd=cwd,
             )
+            digest_summary = sanitize_utf8_text(digest_summary)
             digest_local_only = 1 if (local_only or _transcript_is_local_only(to_save)) else 0
             if digest_summary:
                 conn.execute(

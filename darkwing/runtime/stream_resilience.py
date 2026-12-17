@@ -249,16 +249,65 @@ def strata_prefix_length(messages: list[dict[str, Any]]) -> int:
     return len(messages) - 2
 
 
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def sanitize_utf8_text(text: str) -> str:
+    """Replace lone UTF-16 surrogates (`\\ud800-\\udfff`) so UTF-8 HTTP/SQLite encoding can never crash."""
+    if not text or not _SURROGATE_RE.search(text):
+        return text
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def sanitize_utf8_obj(obj: Any) -> Any:
+    """Recursively sanitize lone UTF-16 surrogates in nested JSON-like objects (zero-copy fast path when clean)."""
+    if isinstance(obj, str):
+        return sanitize_utf8_text(obj)
+    if isinstance(obj, list):
+        changed = False
+        out_list = None
+        for idx, item in enumerate(obj):
+            clean = sanitize_utf8_obj(item)
+            if clean is not item:
+                if not changed:
+                    out_list = list(obj)
+                    changed = True
+                out_list[idx] = clean
+        return out_list if changed else obj
+    if isinstance(obj, dict):
+        changed = False
+        out_dict = None
+        for k, v in obj.items():
+            ck = sanitize_utf8_text(k) if isinstance(k, str) else k
+            cv = sanitize_utf8_obj(v)
+            if ck is not k or cv is not v:
+                if not changed:
+                    out_dict = dict(obj)
+                    changed = True
+                if ck is not k and k in out_dict:
+                    del out_dict[k]
+                out_dict[ck] = cv
+        return out_dict if changed else obj
+    return obj
+
+
 def canonicalize_messages_for_kv(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Stabilize historical assistant tool_call argument JSON for KV prefix cache reuse.
+    """Stabilize historical assistant tool_call argument JSON for KV prefix cache reuse
+    and strip any lone UTF-16 surrogates that would crash strict UTF-8 HTTP serialization.
 
     Does not mutate input message dicts; returns a shallow-copied list with any
-    normalized assistant messages replaced only when their JSON formatting changes.
+    normalized messages replaced only when their JSON formatting or UTF-8 safety changes.
     """
     if not messages:
         return messages
     out: Optional[list[dict[str, Any]]] = None
     for i, msg in enumerate(messages):
+        clean_msg = sanitize_utf8_obj(msg)
+        if clean_msg is not msg:
+            if out is None:
+                out = list(messages)
+            out[i] = clean_msg
+            msg = clean_msg
         if not isinstance(msg, dict) or msg.get("role") != "assistant":
             continue
         tcs = msg.get("tool_calls")

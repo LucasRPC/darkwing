@@ -874,6 +874,29 @@ def test_detect_reasoning_loop_catches_short_mantra_stutter_and_strike3_bypasses
     assert seen_calls[3]["messages"] == seen_calls[0]["messages"]
 
 
+def test_canonicalize_messages_strips_lone_utf16_surrogates_without_copying_clean_msgs() -> None:
+    import json
+    from darkwing.runtime.stream_resilience import canonicalize_messages_for_kv, sanitize_utf8_text
+
+    # Clean messages keep exact object identity (zero KV churn / zero copy)
+    clean_msgs = [
+        {"role": "system", "content": "Hello 🚀"},
+        {"role": "user", "content": "Inspect UTF-8"},
+    ]
+    assert canonicalize_messages_for_kv(clean_msgs) is clean_msgs
+    assert sanitize_utf8_text("valid emoji 🚀") == "valid emoji 🚀"
+
+    # Poisoned tool output / assistant message with lone UTF-16 surrogate (\ud83d) encodes cleanly to UTF-8
+    poisoned = [
+        {"role": "user", "content": "scan binary"},
+        {"role": "tool", "tool_call_id": "tc_1", "name": "terminal", "content": "bad\ud83dsurrogate\udc00end"},
+    ]
+    fixed = canonicalize_messages_for_kv(poisoned)
+    encoded = json.dumps(fixed, ensure_ascii=False).encode("utf-8")
+    assert b"bad" in encoded and b"surrogate" in encoded and b"end" in encoded
+
+
+
 
 
 

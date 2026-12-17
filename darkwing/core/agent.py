@@ -101,6 +101,7 @@ from darkwing.runtime.stream_resilience import (
     extract_available_reply_tokens,
     is_context_overflow_error,
     rescue_leaked_xml_tool_calls,
+    sanitize_utf8_text,
     strata_prefix_length,
     tail_from_parts,
 )
@@ -1308,14 +1309,15 @@ class DarkwingAgent:
             if loop_aborted:
                 raise _ReasoningLoopAbort("runaway reasoning repetition detected mid-stream")
 
-            msg_dict = {"role": "assistant", "content": "".join(content_parts)}
+            msg_dict = {"role": "assistant", "content": sanitize_utf8_text("".join(content_parts))}
             if reasoning_parts:
-                msg_dict["reasoning_content"] = "".join(reasoning_parts)
+                msg_dict["reasoning_content"] = sanitize_utf8_text("".join(reasoning_parts))
             # Never emit half-streamed tool_calls on mid-stream cancel (protects message history integrity!)
             if tc_acc and not cancelled_mid_stream and not cancel_event.is_set():
                 msg_dict["tool_calls"] = [
                     {"id": slot["id"], "type": "function", "function": {
-                        "name": "".join(slot["name"]), "arguments": "".join(slot["arguments"]),
+                        "name": sanitize_utf8_text("".join(slot["name"])),
+                        "arguments": sanitize_utf8_text("".join(slot["arguments"])),
                     }}
                     for _, slot in sorted(tc_acc.items())
                 ]
@@ -2107,12 +2109,12 @@ class DarkwingAgent:
 
                 def _safe_dispatch(tool_name: str, tool_raw_args: Any) -> str:
                     try:
-                        return self.registry.dispatch(tool_name, tool_raw_args)
+                        return sanitize_utf8_text(self.registry.dispatch(tool_name, tool_raw_args))
                     except Exception as exc:
-                        return json.dumps(
+                        return sanitize_utf8_text(json.dumps(
                             {"error": f"Tool `{tool_name}` failed ({type(exc).__name__}): {exc}"},
                             ensure_ascii=False,
-                        )
+                        ))
 
                 def read_if_active(item):
                     return None if stopped() else _safe_dispatch(item[1], item[2])
