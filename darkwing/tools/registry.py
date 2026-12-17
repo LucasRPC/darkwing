@@ -772,10 +772,18 @@ class ToolRegistry:
             )
 
         if name == "save_skill":
+            sk_content = str(args.get("content") or args.get("body") or args.get("rule") or "")
+            sk_desc = str(args.get("description") or args.get("summary") or args.get("title") or "").strip()
+            if not sk_desc and sk_content.strip():
+                first_ln = next(
+                    (ln.strip().lstrip("#-*• ").strip() for ln in sk_content.splitlines() if ln.strip().lstrip("#-*• ").strip()),
+                    "",
+                )
+                sk_desc = first_ln[:140]
             out = save_skill_tool(
                 name=str(args.get("name") or ""),
-                description=str(args.get("description") or ""),
-                content=str(args.get("content") or ""),
+                description=sk_desc,
+                content=sk_content,
                 scope=str(args.get("scope") or "global"),
                 cwd=self.cwd,
                 home=self.home,

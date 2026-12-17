@@ -109,6 +109,35 @@ _WORKSPACE_COMMANDS = (
 )
 
 SLASH_COMMANDS = _MODELS_COMMANDS + _ACTIVITY_COMMANDS + _ROUTING_COMMANDS + _WORKSPACE_COMMANDS
+_EXACT_SLASH_COMMANDS = frozenset(cmd.lower() for cmd, _ in SLASH_COMMANDS) | frozenset(
+    cmd.split()[0].lower() for cmd, _ in SLASH_COMMANDS
+) | frozenset({"/quit", "/perm", "/qwen", "/qwen4", "/strata"})
+_SLASH_NEEDS_ARG = frozenset({"/skill", "/image", "/connect", "/use", "/profile use", "/profile save", "/profile delete"})
+
+
+def resolve_slash_prefix(raw: str) -> Optional[str]:
+    """Expand an unambiguous slash-command prefix (e.g. ``/lear`` -> ``/learn``) when not already exact."""
+    s = (raw or "").strip()
+    if not s.startswith("/") or len(s) < 2:
+        return None
+    low = s.lower()
+    head = low.split()[0]
+    if low in _EXACT_SLASH_COMMANDS or (" " in low and head in _EXACT_SLASH_COMMANDS):
+        return None
+    matches = [cmd for cmd, _ in SLASH_COMMANDS if cmd.lower().startswith(low)]
+    if len(matches) == 1:
+        return matches[0]
+    # Also handle unique base-command prefix (e.g. `/verb` -> `/verbose`, `/verb on` -> `/verbose on`, `/lear topic` -> `/learn topic`)
+    if matches and " " not in low:
+        bases = {m.split()[0] for m in matches}
+        if len(bases) == 1:
+            return next(iter(bases))
+    if " " in s:
+        first, rest = s.split(None, 1)
+        head_matches = {cmd.split()[0] for cmd, _ in SLASH_COMMANDS if cmd.split()[0].lower().startswith(first.lower())}
+        if len(head_matches) == 1:
+            return f"{next(iter(head_matches))} {rest}"
+    return None
 
 _TOOL_ICONS = {
     "write_file": ("+", "#5eead4"),
@@ -664,6 +693,60 @@ class DarkwingUI:
         @kb.add("escape", "enter")
         def _newline(event) -> None:
             event.current_buffer.insert_text("\n")
+
+        def _should_accept_completion_on_enter() -> bool:
+            try:
+                from prompt_toolkit.application.current import get_app
+                buf = get_app().current_buffer
+                st = buf.complete_state
+                if st is not None and st.current_completion is not None:
+                    return True
+                txt = buf.text.strip()
+                if txt.startswith("/"):
+                    if st is not None and st.completions and txt.lower() not in _EXACT_SLASH_COMMANDS:
+                        return True
+                    if resolve_slash_prefix(txt) is not None:
+                        return True
+                return False
+            except Exception:
+                return False
+
+        @kb.add("enter", filter=Condition(_should_accept_completion_on_enter))
+        def _enter_accept_completion(event) -> None:
+            buf = event.current_buffer
+            st = buf.complete_state
+            raw_txt = buf.text.strip()
+            if st is not None and st.current_completion is not None:
+                comp = st.current_completion
+                buf.apply_completion(comp)
+                new_txt = buf.text.strip()
+                if raw_txt.startswith("/"):
+                    if new_txt.lower() in _SLASH_NEEDS_ARG:
+                        buf.insert_text(" ")
+                    else:
+                        buf.validate_and_handle()
+                return
+            if raw_txt.startswith("/"):
+                resolved = resolve_slash_prefix(raw_txt)
+                if resolved is not None:
+                    buf.text = resolved
+                    buf.cursor_position = len(resolved)
+                    buf.cancel_completion()
+                    if resolved.lower() in _SLASH_NEEDS_ARG:
+                        buf.insert_text(" ")
+                    else:
+                        buf.validate_and_handle()
+                    return
+                if st is not None and st.completions:
+                    comp = st.completions[0]
+                    buf.apply_completion(comp)
+                    new_txt = buf.text.strip()
+                    if new_txt.lower() in _SLASH_NEEDS_ARG:
+                        buf.insert_text(" ")
+                    else:
+                        buf.validate_and_handle()
+                    return
+            buf.validate_and_handle()
 
         @kb.add(Keys.BracketedPaste)
         def _bracketed_paste(event) -> None:
@@ -1414,7 +1497,16 @@ class DarkwingUI:
             iargs = args.get("arguments")
             if not isinstance(iargs, dict):
                 iargs = {}
-            b = str(iargs.get("path") or iargs.get("command") or iargs.get("digest") or iargs.get("url") or "")
+            b = str(
+                iargs.get("path")
+                or iargs.get("command")
+                or iargs.get("name")
+                or iargs.get("job_id")
+                or iargs.get("action")
+                or iargs.get("digest")
+                or iargs.get("url")
+                or ""
+            )
             raw_brief = f"{inner}({b})"
         elif "path" in args:
             raw_brief = str(args["path"])

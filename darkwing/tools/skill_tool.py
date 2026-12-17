@@ -100,16 +100,21 @@ def save_skill_tool(
     })
 
 
-def build_learn_prompt(topic: str = "") -> str:
+def build_learn_prompt(topic: str = "", *, has_project_md: bool = True) -> str:
     """Build a crisp self-learning prompt for `/learn [topic]`."""
     focus = f" Focus specifically on: {topic.strip()}." if topic.strip() else ""
+    step3 = (
+        "3. For repo-specific facts (offsets, build quirks, project layout), update `DARKWING.md` (`scope='project'` or `patch`).\n"
+        if has_project_md
+        else "3. No `DARKWING.md` exists in this directory — do NOT use `scope='project'`; store reusable workflows via `scope='global'` or short personal facts via `memory`.\n"
+    )
     return (
         "Distill the hard-won lessons, verified API signatures, gotchas, and working checklist from this session "
         f"so these mistakes NEVER happen again.{focus}\n"
         "1. For any concrete bug pattern that should be caught automatically on future code diffs ('incidents as evals'), "
         "call `save_skill(name='...', description='...', content='...', scope='check', file_exts=['.py'], patterns=['...'], severity='BUG')` "
         "to add a diff-filtered reliability check.\n"
-        "2. For a reusable multi-step playbook/workflow across future projects, call `save_skill(..., scope='global')` to save a concise `SKILL.md`.\n"
-        "3. For repo-specific facts (offsets, build quirks, project layout), update `DARKWING.md` (`scope='project'` or `patch`).\n"
-        "4. Keep everything tight, actionable, and grounded strictly in verified facts — no generic style fluff."
+        "2. For a reusable multi-step playbook/workflow across future projects, call `save_skill(name='...', description='...', content='...', scope='global')` to save a concise `SKILL.md`.\n"
+        f"{step3}"
+        "4. Always pass `name`, `description` (1-sentence summary), and `content`. Keep everything tight, actionable, and grounded strictly in verified facts — no generic style fluff."
     )

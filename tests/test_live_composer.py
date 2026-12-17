@@ -321,4 +321,19 @@ def test_settings_persistence_and_verbose_paragraph_reasoning(tmp_path):
     assert "Second paragraph reasoning." in out
 
 
+def test_slash_prefix_completion_expands_unambiguous_commands():
+    from darkwing.cli.ui import resolve_slash_prefix
+
+    assert resolve_slash_prefix("/lear") == "/learn"
+    assert resolve_slash_prefix("/thou") == "/thoughts"
+    assert resolve_slash_prefix("/verb") == "/verbose"
+    assert resolve_slash_prefix("/verb on") == "/verbose on"
+    # Exact commands and commands with args stay untouched (never rewritten)
+    assert resolve_slash_prefix("/learn") is None
+    assert resolve_slash_prefix("/bg") is None
+    assert resolve_slash_prefix("/load qwen4") is None
+    assert resolve_slash_prefix("hello world") is None
+
+
+
 

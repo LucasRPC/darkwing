@@ -920,6 +920,11 @@ def _run_repl(
             pre_attached_images = [*queued_images, *composer_images]
 
             line = raw.strip()
+            if line.startswith("/"):
+                from darkwing.cli.ui import resolve_slash_prefix
+                expanded_slash = resolve_slash_prefix(line)
+                if expanded_slash is not None:
+                    line = expanded_slash
             if not line and not pre_attached_images:
                 tmgr = getattr(agent, "terminal_mgr", None)
                 if tmgr is not None and tmgr.ready_notification_count(agent.settings.session_id) > 0:
@@ -1551,8 +1556,9 @@ def _run_repl(
             if low.startswith("/learn"):
                 from darkwing.tools.skill_tool import build_learn_prompt
                 topic = line[6:].strip()
-                line = build_learn_prompt(topic)
-                ui.info("Crystallizing session lessons into reusable skill / DARKWING.md...", "#38bdf8")
+                has_proj = (Path(agent.cwd) / "DARKWING.md").is_file()
+                line = build_learn_prompt(topic, has_project_md=has_proj)
+                ui.info("Crystallizing session lessons into reusable skill / memory...", "#38bdf8")
 
             if low.startswith("/refine"):
                 from darkwing.core.trace_refiner import (
