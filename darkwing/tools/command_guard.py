@@ -27,6 +27,17 @@ _MODE_ALIASES: dict[str, str] = {
     "block": "deny",
 }
 
+# Host-critical commands NEVER auto-approve under `/permissions auto` (must be explicitly confirmed
+# or run by the user themselves — prevents surprise reboots to BIOS, disk wipes, or boot-config edits).
+_HOST_CRITICAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:shutdown|reboot|restart-computer|stop-computer)\b", re.IGNORECASE),
+     "System shutdown/reboot command (requires explicit confirmation even in AUTO mode)"),
+    (re.compile(r"\b(?:format\s+[a-z]:|diskpart\b|mkfs\b|dd\s+if=)", re.IGNORECASE),
+     "Disk/filesystem formatting command (requires explicit confirmation even in AUTO mode)"),
+    (re.compile(r"\bbcdedit\b[^\n]*/(?:set|delete|deletevalue|import|default|bootsequence|timeout|create|copy)\b", re.IGNORECASE),
+     "Windows boot configuration modification (requires explicit confirmation even in AUTO mode)"),
+)
+
 _DESTRUCTIVE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r|\brm\s+--recursive\b", re.IGNORECASE),
      "Recursive force delete (`rm -rf`)"),
@@ -59,6 +70,7 @@ _DESTRUCTIVE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 class CommandRisk:
     is_destructive: bool
     reason: str = ""
+    host_critical: bool = False
 
 
 def command_guard_enabled() -> bool:
@@ -101,13 +113,16 @@ def set_permission_mode(mode: str) -> str:
 
 
 def inspect_command_risk(command: str) -> CommandRisk:
-    """Inspect a shell command and return whether it matches a destructive pattern."""
+    """Inspect a shell command and return whether it matches a host-critical or destructive pattern."""
     cmd = (command or "").strip()
     if not cmd:
         return CommandRisk(False)
+    for rx, reason in _HOST_CRITICAL_PATTERNS:
+        if rx.search(cmd):
+            return CommandRisk(True, reason, host_critical=True)
     for rx, reason in _DESTRUCTIVE_PATTERNS:
         if rx.search(cmd):
-            return CommandRisk(True, reason)
+            return CommandRisk(True, reason, host_critical=False)
     return CommandRisk(False)
 
 
@@ -117,11 +132,15 @@ def authorize_command(
     confirm_fn: Optional[ApprovalCallback] = None,
 ) -> tuple[bool, str]:
     """Check destructive guardrails. Returns ``(allowed, reason_if_blocked)``."""
-    mode = get_permission_mode()
-    if mode == "auto":
-        return True, ""
     risk = inspect_command_risk(command)
     if not risk.is_destructive:
+        return True, ""
+    mode = get_permission_mode()
+    if mode == "auto" and not risk.host_critical:
+        return True, ""
+    # Even when /permissions auto is active, host-critical commands (shutdown/reboot, diskpart/format, bcdedit /set)
+    # require explicit confirmation unless DARKWING_COMMAND_GUARD=0 is explicitly set for headless CI.
+    if not command_guard_enabled():
         return True, ""
     if mode == "deny":
         return (
@@ -139,5 +158,5 @@ def authorize_command(
     return (
         False,
         f"Blocked destructive command ({risk.reason}) because no interactive approval was granted. "
-        "Ask the user to confirm or run with an explicit approval callback / DARKWING_AUTO_APPROVE=1.",
+        "Ask the user to confirm or run with an explicit approval callback.",
     )

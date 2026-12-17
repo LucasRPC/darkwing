@@ -498,13 +498,16 @@ def test_alternating_two_step_tool_cycle_triggers_loop_guard_without_false_posit
 
 def test_custom_listening_server_auto_demotes_notify_on_elastic_detach_and_background(tmp_path: Path) -> None:
     import time
-    from darkwing.tools.terminal_tool import _is_test_runner_command
+    from darkwing.tools.terminal_tool import _is_explicit_script_server_command, _is_test_runner_command
 
     assert _is_test_runner_command("pytest -q") is True
     assert _is_test_runner_command("uv run pytest tests/") is True
     assert _is_test_runner_command("python.exe -m pytest -q") is True
     assert _is_test_runner_command("python test_fixture.py") is True
     assert _is_test_runner_command("python cloudsrv.py") is False
+    assert _is_explicit_script_server_command("python cloudsrv.py") is True
+    assert _is_explicit_script_server_command("cdb.exe -cf cdb_cmds.txt target.exe") is False
+    assert _is_explicit_script_server_command("python debug_trace.py") is False
 
     srv_script = tmp_path / "cloudsrv.py"
     srv_script.write_text(
@@ -554,6 +557,26 @@ def test_custom_listening_server_auto_demotes_notify_on_elastic_detach_and_backg
                 assert not st_end.get("listening_ports")
                 break
             time.sleep(0.05)
+
+        # 3. Non-server script (e.g. debugger/trace wrapper whose child opens an IPC LISTEN socket)
+        # MUST keep notify=True and deliver its completion notification when it finishes!
+        trace_script = tmp_path / "trace_runner.py"
+        trace_script.write_text(
+            "import socket, time\n"
+            "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "s.bind(('127.0.0.1', 0))\n"
+            "s.listen(1)\n"
+            "time.sleep(1.8)\n"
+            "s.close()\n"
+            "print('TRACE_FINISHED_OK', flush=True)\n",
+            encoding="utf-8",
+        )
+        res3 = json.loads(mgr.run_command(f'"{sys.executable}" "{trace_script}"', timeout=15, elastic_detach_s=0.4))
+        assert res3["status"] == "running"
+        assert res3.get("notify") is True
+        assert not res3.get("detected_server")
+        events3 = mgr.wait_for_next_notification(timeout=6.0, session_id="s_srv")
+        assert len(events3) == 1 and "TRACE_FINISHED_OK" in events3[0]["output"]
     finally:
         mgr.cleanup(kill_persistent=True)
 

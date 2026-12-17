@@ -305,6 +305,8 @@ def _starts_with_sleep_delay(cmd: str) -> bool:
 
 _PERSISTENT_SERVICE_RE = None
 _TEST_RUNNER_RE = None
+_SCRIPT_SERVER_RE = None
+_DEBUGGER_CMD_RE = None
 
 
 def _is_test_runner_command(cmd: str) -> bool:
@@ -324,8 +326,29 @@ def _is_test_runner_command(cmd: str) -> bool:
     return bool(_TEST_RUNNER_RE.search(cmd or ""))
 
 
-def _process_tree_listen_ports(pid: int, *, max_procs: int = 24) -> list[int]:
-    """Return sorted TCP listening ports bound by ``pid`` or any live descendant process (bounded & fault-isolated)."""
+def _is_explicit_script_server_command(cmd: str) -> bool:
+    """True only when a command explicitly launches an interpreter server script (e.g. `python cloudsrv.py`),
+    NEVER for debuggers (cdb/windbg/gdb), shell harnesses, or GUI apps whose children happen to open IPC sockets."""
+    global _SCRIPT_SERVER_RE, _DEBUGGER_CMD_RE
+    if _DEBUGGER_CMD_RE is None:
+        import re as _re
+        _DEBUGGER_CMD_RE = _re.compile(r"\b(?:cdb|windbg|ntsd|kd|gdb|lldb|x64dbg|procdump)(?:\.exe)?\b", _re.IGNORECASE)
+    if _SCRIPT_SERVER_RE is None:
+        import re as _re
+        _SCRIPT_SERVER_RE = _re.compile(
+            r"^\s*(?:[\"']?(?:[^\s\"']*[/\\])?(?:python(?:\d+(?:\.\d+)?)?|node|deno|bun|ruby|go)(?:\.exe)?[\"']?\s+)"
+            r"(?:-[a-zA-Z0-9]+\s+)*"
+            r"[\"']?(?:[^\s\"']*[/\\])?[A-Za-z0-9._-]*(?:server|serve|srv|daemon|proxy|listener|webhook)[A-Za-z0-9._-]*\.(?:py|js|mjs|cjs|ts|rb|go)[\"']?(?:\s|$)",
+            _re.IGNORECASE,
+        )
+    s = (cmd or "").strip()
+    if not s or _is_test_runner_command(s) or _DEBUGGER_CMD_RE.search(s):
+        return False
+    return bool(_SCRIPT_SERVER_RE.match(s))
+
+
+def _process_tree_listen_ports(pid: int, *, max_procs: int = 24, include_children: bool = True) -> list[int]:
+    """Return sorted TCP listening ports bound by ``pid`` (and optionally live descendants, bounded & fault-isolated)."""
     try:
         import psutil
     except ImportError:
@@ -335,10 +358,11 @@ def _process_tree_listen_ports(pid: int, *, max_procs: int = 24) -> list[int]:
     except (psutil.Error, OSError, PermissionError):
         return []
     procs = [root]
-    try:
-        procs.extend(root.children(recursive=True)[: max(0, max_procs - 1)])
-    except (psutil.Error, OSError, PermissionError):
-        pass
+    if include_children:
+        try:
+            procs.extend(root.children(recursive=True)[: max(0, max_procs - 1)])
+        except (psutil.Error, OSError, PermissionError):
+            pass
     ports: set[int] = set()
     for proc in procs:
         try:
@@ -634,7 +658,7 @@ class TerminalManager:
         existing_reader: Optional[threading.Thread] = None,
     ) -> None:
         proc = job.proc
-        is_test_cmd = _is_test_runner_command(job.command)
+        can_auto_demote_server = _is_explicit_script_server_command(job.command)
         if not job._orig_notify and job.notify:
             job._orig_notify = True
         if job._orig_deadline is None and job.deadline is not None:
@@ -654,8 +678,8 @@ class TerminalManager:
                     with self._lock:
                         _cap_service_log_if_needed(job)
                 if (
-                    not job.persist_on_exit
-                    and not is_test_cmd
+                    can_auto_demote_server
+                    and not job.persist_on_exit
                     and (job.notify or job.listening_ports)
                     and time.monotonic() >= next_server_probe
                 ):
@@ -999,7 +1023,7 @@ class TerminalManager:
             jid = f"bg_{uuid.uuid4().hex[:8]}"
             elapsed_now = round(time.monotonic() - t0, 2)
             listen_ports: list[int] = []
-            if not is_persistent and not _is_test_runner_command(cmd):
+            if not is_persistent and _is_explicit_script_server_command(cmd):
                 try:
                     listen_ports = _process_tree_listen_ports(proc.pid)
                 except Exception:

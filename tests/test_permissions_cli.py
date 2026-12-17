@@ -38,12 +38,20 @@ def test_permission_mode_transitions_and_aliases():
     ok, _ = authorize_command("rm -rf build", confirm_fn=lambda cmd, _r: (called.append(cmd), True)[1])
     assert ok is True and called == ["rm -rf build"]
 
-    # auto mode skips confirm_fn completely
+    # auto mode skips confirm_fn for regular destructive commands,
+    # EXCEPT host-critical commands (shutdown/reboot, diskpart/format, bcdedit /set) ALWAYS require confirmation!
     called.clear()
     assert set_permission_mode("yolo") == "auto"
     assert get_permission_mode() == "auto"
     ok, _ = authorize_command("git reset --hard", confirm_fn=lambda cmd, _r: (called.append(cmd), False)[1])
     assert ok is True and called == []
+    ok_rb, reason_rb = authorize_command('cmd.exe /c "shutdown /r /fw /t 8 /f"', confirm_fn=lambda cmd, _r: (called.append(cmd), False)[1])
+    assert ok_rb is False and "shutdown" in reason_rb.lower() and len(called) == 1
+    ok_bcd_set, _ = authorize_command('bcdedit /set "{current}" nx OptIn', confirm_fn=lambda cmd, _r: (called.append(cmd), False)[1])
+    assert ok_bcd_set is False and len(called) == 2
+    # Read-only bcdedit /enum is NOT host-critical under auto
+    ok_bcd_enum, _ = authorize_command('bcdedit /enum "{current}"', confirm_fn=lambda cmd, _r: (called.append(cmd), False)[1])
+    assert ok_bcd_enum is True and len(called) == 2
 
     # deny mode blocks even if confirm_fn would approve
     called.clear()
