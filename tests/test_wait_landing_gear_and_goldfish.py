@@ -435,3 +435,28 @@ def test_reactive_wait_wakes_on_user_message_and_ctrl_b_returns_to_prompt(tmp_pa
         agent.close()
 
 
+def test_redundant_sleep_is_blocked_while_notifying_bg_job_runs(tmp_path: Path) -> None:
+    from darkwing.tools.terminal_tool import _starts_with_sleep_delay
+
+    assert _starts_with_sleep_delay('powershell -NoProfile -Command "Start-Sleep 40; Get-Date"') is True
+    assert _starts_with_sleep_delay('bash -c "sleep 20 && echo hi"') is True
+    assert _starts_with_sleep_delay("pytest -q") is False
+
+    mgr = TerminalManager(tmp_path, session_id="s_nosleep")
+    try:
+        # Start a notifying background job
+        cmd = f'"{sys.executable}" -c "import time; time.sleep(2); print(\'DONE_REAL\')"'
+        started = json.loads(mgr.run_command(cmd, timeout=15, background=True, notify=True))
+        assert started["status"] == "running"
+
+        # Reflexive Start-Sleep command MUST be blocked in 0ms without spawning a second bg job
+        blocked = json.loads(
+            mgr.run_command('powershell -NoProfile -Command "Start-Sleep 30; Get-Date"', timeout=60)
+        )
+        assert blocked.get("blocked_redundant_sleep") is True
+        assert mgr.active_background_count("s_nosleep") == 1
+    finally:
+        mgr.cleanup(kill_persistent=True)
+
+
+

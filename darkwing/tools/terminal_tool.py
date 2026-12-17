@@ -269,6 +269,7 @@ def _default_interactive_detach_s() -> float:
 
 
 _SLEEP_ONLY_RE = None
+_LEADING_SLEEP_RE = None
 
 
 def _is_sleep_only_command(cmd: str) -> bool:
@@ -283,6 +284,23 @@ def _is_sleep_only_command(cmd: str) -> bool:
             _re.IGNORECASE,
         )
     return bool(_SLEEP_ONLY_RE.match((cmd or "").strip()))
+
+
+def _starts_with_sleep_delay(cmd: str) -> bool:
+    """True when a command begins with a sleep/Start-Sleep delay (including inside powershell -Command / bash -c)."""
+    global _LEADING_SLEEP_RE
+    if _LEADING_SLEEP_RE is None:
+        import re as _re
+
+        _LEADING_SLEEP_RE = _re.compile(
+            r"^\s*(?:"
+            r"(?:(?:powershell|pwsh)(?:\.exe)?\s+(?:-[a-z]+\s+\S+\s+|-[a-z]+\s+)*-(?:c|cmd|command)\s+['\"]?)"
+            r"|(?:(?:bash|sh)(?:\.exe)?\s+-[a-z]*c\s+['\"]?)"
+            r"|(?:cmd(?:\.exe)?\s+(?:/[a-z]\s+)*/c\s+['\"]?)"
+            r")?\s*(?:start-sleep\b|sleep\s+\d|timeout\s+/t\s+\d)",
+            _re.IGNORECASE,
+        )
+    return bool(_LEADING_SLEEP_RE.match((cmd or "").strip()))
 
 
 _PERSISTENT_SERVICE_RE = None
@@ -705,6 +723,17 @@ class TerminalManager:
         allowed, block_reason = authorize_command(cmd, confirm_fn=self.confirm_destructive)
         if not allowed:
             return json.dumps({"error": block_reason, "blocked": True, "exit_code": 126})
+        if not background and _starts_with_sleep_delay(cmd) and self.has_pending_notifying_jobs(owner):
+            running_jobs = self.list_running_jobs(owner)
+            ids = ", ".join(str(j.get("job_id") or "") for j in running_jobs[:4])
+            return json.dumps({
+                "blocked_redundant_sleep": True,
+                "running_background_jobs": running_jobs,
+                "note": (
+                    f"Blocked redundant sleep/Start-Sleep command because notifying background job(s) "
+                    f"are already running ({ids}). Do NOT spawn sleep loops — waiting automatically for completion."
+                ),
+            }, ensure_ascii=False)
         run_cwd = str((Path(cwd) / workdir).resolve()) if workdir else cwd
         if not os.path.isdir(run_cwd):
             return json.dumps({"error": f"Working directory not found: {run_cwd}"})

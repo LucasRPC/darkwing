@@ -2106,6 +2106,7 @@ class DarkwingAgent:
 
                 last_idx = len(prepared) - 1
                 cancelled_mid_batch = False
+                blocked_sleep_only = bool(prepared)
                 empty_thought_recoveries = 0
                 next_recovery_effort = None
                 pending_vision_shots: list[tuple[str, str]] = []
@@ -2326,7 +2327,10 @@ class DarkwingAgent:
                         "name": tname,
                         "content": content_out,
                     })
-                    if inner_name in ("terminal", "process_manage") and decode_tool_receipt(result_str).get("backgrounded_by_user"):
+                    t_rec = decode_tool_receipt(result_str) if inner_name in ("terminal", "process_manage") else {}
+                    if not t_rec.get("blocked_redundant_sleep"):
+                        blocked_sleep_only = False
+                    if inner_name in ("terminal", "process_manage") and t_rec.get("backgrounded_by_user"):
                         self._user_backgrounded_turn = True
                     if inner_name == "web_inspect" and self.settings.supports_vision:
                         insp = decode_tool_receipt(result_str)
@@ -2343,6 +2347,64 @@ class DarkwingAgent:
                 if cancelled_mid_batch:
                     _flush_trajectory_checkpoint()
                     break
+                # Deterministic guard: if the model reflexively issued only a redundant sleep/Start-Sleep
+                # while a notifying background job is already running, immediately enter non-blocking reactive wait
+                # instead of letting it stack more zombie sleep commands.
+                if (
+                    blocked_sleep_only
+                    and reactive_wakeup_enabled()
+                    and self.terminal_mgr.has_pending_notifying_jobs(turn_session_id)
+                ):
+                    iteration = max(0, iteration - 1)
+                    if on_bg_wait is not None:
+                        on_bg_wait(self.terminal_mgr.list_running_jobs(turn_session_id))
+                    events_bg: list[dict[str, Any]] = []
+                    detached_bg = False
+                    user_woke_bg = False
+
+                    def _should_wake_sleep_bg() -> bool:
+                        return self._bg_detach_requested.is_set() or (
+                            effective_has_queued is not None and effective_has_queued()
+                        )
+
+                    self._in_bg_reactive_wait = True
+                    try:
+                        while (
+                            not events_bg
+                            and self.terminal_mgr.has_pending_notifying_jobs(turn_session_id)
+                            and not self._cancel_event.is_set()
+                            and self._session_epoch == turn_epoch
+                        ):
+                            if self._bg_detach_requested.is_set():
+                                self._bg_detach_requested.clear()
+                                detached_bg = True
+                                break
+                            if effective_has_queued is not None and effective_has_queued():
+                                user_woke_bg = True
+                                break
+                            events_bg = self.terminal_mgr.wait_for_next_notification(
+                                timeout=60.0,
+                                session_id=turn_session_id,
+                                should_wake=_should_wake_sleep_bg,
+                            )
+                            if events_bg:
+                                break
+                    finally:
+                        self._in_bg_reactive_wait = False
+                    if self._cancel_event.is_set() or self._session_epoch != turn_epoch:
+                        stats["cancelled"] = True
+                        final_response = "[Cancelled by user]"
+                        break
+                    if user_woke_bg:
+                        _drain_steered_messages()
+                    elif events_bg:
+                        turn_msgs.append({"role": "user", "content": _format_bg_notifications(events_bg)})
+                    elif detached_bg:
+                        self._user_backgrounded_turn = True
+                        stats["background_detached_by_user"] = True
+                        final_response = "Background job(s) are running — ask anything or check `/bg`."
+                        break
+                    continue
                 # Wait-Without-Spinning: pure process_manage wait/status heartbeats do not burn work iterations (bounded by max_wait_credits).
                 if (
                     limit_iters > 0
