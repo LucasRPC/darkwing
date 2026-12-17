@@ -484,6 +484,47 @@ def test_live_composer_arrow_history_and_no_win32_scancode_leak(tmp_path):
     assert "".join(ctrl._draft) == "\xe0x"
 
 
+def test_live_composer_win32_alt_v_and_alt_x_image_paste(tmp_path):
+    from darkwing.cli.main import _TurnInputController
+
+    shot = tmp_path / "clip_test.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+    notices: list[str] = []
+    img_counts: list[int] = []
+
+    ctrl = _TurnInputController(
+        on_cancel=lambda: None,
+        on_ui_update=lambda _d, _q, n_img, note: (img_counts.append(n_img), notices.append(note)),
+        paste_image_fn=lambda: shot,
+    )
+
+    # 1. Win32 console Alt+V (\x00 + '/') attaches clipboard screenshot without leaking '/' into draft
+    ctrl.feed_char("\x00", peek_next=lambda: "/")
+    assert "".join(ctrl._draft) == ""
+    assert img_counts[-1] == 1
+    assert "clip_test.png" in notices[-1]
+
+    # 2. Split Win32 Alt+V (\x00 then '/') also attaches cleanly
+    ctrl.feed_char("\x00", peek_next=None)
+    ctrl.feed_char("/")
+    assert "".join(ctrl._draft) == ""
+    assert img_counts[-1] == 2
+
+    # 3. Win32 console Alt+X (\x00 + '-') clears attached draft images without leaking '-'
+    ctrl.feed_char("\x00", peek_next=lambda: "-")
+    assert "".join(ctrl._draft) == ""
+    assert img_counts[-1] == 0
+    assert "cleared" in notices[-1].lower()
+
+    # 4. Re-attach via Alt+V, add text, press Enter -> queued steer carries image path
+    ctrl.feed_char("\x00", peek_next=lambda: "/")
+    for ch in "check this":
+        ctrl.feed_char(ch)
+    ctrl.feed_char("\r")
+    assert ctrl.pop_queued() == ("check this", [str(shot)])
+
+
+
 
 
 

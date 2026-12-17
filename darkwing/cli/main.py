@@ -280,7 +280,7 @@ class _TurnInputController:
                 self._history.append(h_clean)
         self._history_idx: Optional[int] = None
         self._history_saved_draft: str = ""
-        self._pending_scan_prefix = False
+        self._pending_scan_prefix: Optional[str] = None
         self._in_bracketed_paste = False
         self._bracketed_paste_buf: list[str] = []
         self._bracketed_paste_tail = ""
@@ -337,13 +337,19 @@ class _TurnInputController:
         if changed:
             self._emit_ui()
 
-    def _handle_extended_scan_code(self, scan: Optional[str]) -> None:
+    def _handle_extended_scan_code(self, scan: Optional[str], *, prefix: str = "\xe0") -> None:
         if not scan:
             return
         if scan == "H":  # Up Arrow
             self._navigate_history(-1)
         elif scan == "P":  # Down Arrow
             self._navigate_history(+1)
+        elif prefix == "\x00" and scan == "/":  # Win32 console Alt+V (VK_V scan 0x2F)
+            self._attach_image_or_notice(fallback_text=False)
+        elif prefix == "\x00" and scan == "-":  # Win32 console Alt+X (VK_X scan 0x2D)
+            with self._lock:
+                self._draft_images.clear()
+            self._emit_ui("Cleared attached draft image(s)")
         # Other Win32 extended keys (K=Left, M=Right, G=Home, O=End, S=Del, I=PgUp, Q=PgDn, Fn)
         # are intentionally consumed here so their scan-code letters never leak into _draft.
 
@@ -402,7 +408,7 @@ class _TurnInputController:
         if not ch:
             return
         if ch == "\x03":  # Ctrl+C always cancels immediately
-            self._pending_scan_prefix = False
+            self._pending_scan_prefix = None
             self._in_bracketed_paste = False
             self._bracketed_paste_buf.clear()
             self._bracketed_paste_tail = ""
@@ -410,9 +416,10 @@ class _TurnInputController:
             self._on_cancel()
             return
 
-        if self._pending_scan_prefix:
-            self._pending_scan_prefix = False
-            self._handle_extended_scan_code(ch)
+        if self._pending_scan_prefix is not None:
+            pfx = self._pending_scan_prefix
+            self._pending_scan_prefix = None
+            self._handle_extended_scan_code(ch, prefix=pfx)
             return
 
         if self._in_bracketed_paste:
@@ -486,9 +493,9 @@ class _TurnInputController:
         if is_extended_prefix and ch in ("\x00", "\xe0"):  # Win32 console extended scan-code prefix
             scan = peek_next() if peek_next is not None else None
             if scan is not None:
-                self._handle_extended_scan_code(scan)
+                self._handle_extended_scan_code(scan, prefix=ch)
             else:
-                self._pending_scan_prefix = True
+                self._pending_scan_prefix = ch
             return
 
         if ch == "\x02":  # Ctrl+B moves active foreground command / wait to background
@@ -765,24 +772,31 @@ def _run_with_cancel_keys(
         _h_in = _k32.GetStdHandle(-10) if _k32 is not None else None
         _modifier_vks = {0x10, 0x11, 0x12, 0x14, 0x5B, 0x5C, 0x90, 0x91}
 
-        def _peek_win32_key_is_extended() -> Optional[bool]:
-            """Distinguish Win32 extended/function keys (UnicodeChar==0) from literal Unicode 'à' (0xE0)."""
+        def _peek_win32_key_info() -> tuple[Optional[bool], Optional[str]]:
+            """Inspect head Win32 KEY_EVENT for extended scan-code status and layout-independent Alt+V/Alt+X."""
             if _k32 is None or not _h_in:
-                return None
+                return None, None
             try:
                 buf = (_InputRecord * 64)()
                 n_read = wt.DWORD(0)
                 if not _k32.PeekConsoleInputW(_h_in, buf, 64, ctypes.byref(n_read)):
-                    return None
+                    return None, None
                 for i in range(n_read.value):
                     if buf[i].EventType == 1 and buf[i].Event.KeyEvent.bKeyDown:
                         ke = buf[i].Event.KeyEvent
                         if ke.wVirtualKeyCode in _modifier_vks:
                             continue
-                        return ke.UnicodeChar == "\x00"
+                        alt_held = bool(ke.dwControlKeyState & 0x0003) and not bool(ke.dwControlKeyState & 0x000C)
+                        alt_act: Optional[str] = None
+                        if alt_held:
+                            if ke.wVirtualKeyCode == 0x56:  # VK_V
+                                alt_act = "alt_v"
+                            elif ke.wVirtualKeyCode == 0x58:  # VK_X
+                                alt_act = "alt_x"
+                        return (ke.UnicodeChar == "\x00"), alt_act
             except Exception:
-                return None
-            return None
+                return None, None
+            return None, None
 
         def _peek_next() -> Optional[str]:
             deadline = time.monotonic() + 0.018
@@ -792,14 +806,26 @@ def _run_with_cancel_keys(
                 time.sleep(0.002)
             return None
 
-        def _feed_raw_key(raw_ch: str, is_ext: Optional[bool]) -> None:
+        def _feed_raw_key(raw_ch: str, is_ext: Optional[bool], alt_act: Optional[str] = None) -> None:
             # Windows UCRT bug: msvcrt.kbhit() does NOT check _getwch()'s internal wide pushback
             # buffer (wchbuf), so calling kbhit() after a '\x00'/'\xe0' extended-key prefix returns 0
-            # and leaks the scan code ('H'=Up, 'P'=Down, 'K'=Left, 'M'=Right) into the next keypress!
+            # and leaks the scan code ('H'=Up, 'P'=Down, '/'=Alt+V, '-'=Alt+X) into the next keypress!
             # Reading the scan code immediately via msvcrt.getwch() pops wchbuf in 0ms without blocking.
             if not ctrl._in_bracketed_paste and raw_ch in ("\x00", "\xe0") and (raw_ch == "\x00" or is_ext is not False):
                 scan = msvcrt.getwch()
+                if alt_act == "alt_v":
+                    ctrl.feed_char("\x1b", peek_next=lambda: "v")
+                    return
+                if alt_act == "alt_x":
+                    ctrl.feed_char("\x1b", peek_next=lambda: "x")
+                    return
                 ctrl.feed_char(raw_ch, peek_next=lambda _s=scan: _s, is_extended_prefix=True)
+                return
+            if not ctrl._in_bracketed_paste and alt_act == "alt_v":
+                ctrl.feed_char("\x1b", peek_next=lambda: "v")
+                return
+            if not ctrl._in_bracketed_paste and alt_act == "alt_x":
+                ctrl.feed_char("\x1b", peek_next=lambda: "x")
                 return
             ctrl.feed_char(raw_ch, peek_next=_peek_next, is_extended_prefix=(is_ext is not False))
 
@@ -809,11 +835,11 @@ def _run_with_cancel_keys(
                 continue
             try:
                 if msvcrt.kbhit():
-                    is_ext = _peek_win32_key_is_extended()
+                    is_ext, alt_act = _peek_win32_key_info()
                     ch = msvcrt.getwch()
                     # Exclude Win32 extended scan-code prefixes (\x00, \xe0) BEFORE isprintable()
                     # because "\xe0".isprintable() is True (Unicode 'à')!
-                    is_ext_prefix = ch in ("\x00", "\xe0") and (ch == "\x00" or is_ext is not False)
+                    is_ext_prefix = (ch in ("\x00", "\xe0") and (ch == "\x00" or is_ext is not False)) or bool(alt_act)
                     if (
                         not ctrl._in_bracketed_paste
                         and not is_ext_prefix
@@ -824,12 +850,14 @@ def _run_with_cancel_keys(
                         idle_deadline = time.monotonic() + 0.012
                         while len(burst) < 200_000 and not stop_watch.is_set():
                             if msvcrt.kbhit():
-                                nxt_ext = _peek_win32_key_is_extended()
+                                nxt_ext, nxt_alt = _peek_win32_key_info()
                                 nxt_c = msvcrt.getwch()
                                 if nxt_c == "\x03":
                                     ctrl.feed_char(nxt_c, peek_next=_peek_next)
                                     return
-                                nxt_is_ext_prefix = nxt_c in ("\x00", "\xe0") and (nxt_c == "\x00" or nxt_ext is not False)
+                                nxt_is_ext_prefix = (
+                                    nxt_c in ("\x00", "\xe0") and (nxt_c == "\x00" or nxt_ext is not False)
+                                ) or bool(nxt_alt)
                                 if not nxt_is_ext_prefix and (nxt_c.isprintable() or nxt_c in ("\r", "\n", "\t")):
                                     burst.append(nxt_c)
                                     idle_deadline = time.monotonic() + 0.012
@@ -840,7 +868,7 @@ def _run_with_cancel_keys(
                                     for bch in burst:
                                         ctrl.feed_char(bch, peek_next=_peek_next, is_extended_prefix=False)
                                 burst.clear()
-                                _feed_raw_key(nxt_c, nxt_ext)
+                                _feed_raw_key(nxt_c, nxt_ext, nxt_alt)
                                 break
                             if len(burst) >= 16 and time.monotonic() < idle_deadline:
                                 time.sleep(0.002)
@@ -858,7 +886,7 @@ def _run_with_cancel_keys(
                                 for bch in burst:
                                     ctrl.feed_char(bch, peek_next=_peek_next, is_extended_prefix=False)
                     else:
-                        _feed_raw_key(ch, is_ext)
+                        _feed_raw_key(ch, is_ext, alt_act)
                     if ctrl.cancelled:
                         return
                     continue

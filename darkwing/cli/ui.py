@@ -1134,7 +1134,7 @@ class DarkwingUI:
 
         active = bool(self._typeahead_draft or self._typeahead_images)
         notice, until = self._typeahead_notice
-        if not active and notice and time.monotonic() < until:
+        if notice and time.monotonic() < until:
             row = Text("  " + notice, style="#fbbf24")
             row.truncate(width, overflow="ellipsis")
             rows.append(row)
