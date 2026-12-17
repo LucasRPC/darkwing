@@ -11,6 +11,18 @@ from darkwing.config import get_darkwing_home
 from darkwing.core.reliability import add_reliability_check
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+_FRONTMATTER_RE = re.compile(r"\A---\s*\r?\n[\s\S]*?\r?\n---\s*(?:\r?\n)*")
+
+
+def _strip_leading_frontmatter(text: str) -> str:
+    """Remove any repeated leading YAML frontmatter blocks from skill body text."""
+    out = str(text or "").lstrip()
+    while True:
+        m = _FRONTMATTER_RE.match(out)
+        if not m:
+            break
+        out = out[m.end() :].lstrip()
+    return out.strip()
 
 
 def _slugify_skill_name(raw: str) -> str:
@@ -88,8 +100,9 @@ def save_skill_tool(
     skill_dir = base_dir / slug
     skill_dir.mkdir(parents=True, exist_ok=True)
     skill_path = skill_dir / "SKILL.md"
+    clean_body = _strip_leading_frontmatter(body) or body
     safe_desc = desc.replace('"', "'")
-    doc = f'---\nname: {slug}\ndescription: "{safe_desc}"\n---\n\n{body}\n'
+    doc = f'---\nname: {slug}\ndescription: "{safe_desc}"\n---\n\n{clean_body}\n'
     skill_path.write_text(doc, encoding="utf-8")
     return json.dumps({
         "saved": True,

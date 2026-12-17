@@ -104,3 +104,23 @@ def test_registry_active_schemas_includes_view_image(tmp_path):
     reg = ToolRegistry(cwd=str(tmp_path), terminal_mgr=TerminalManager(tmp_path), deferred_names=set())
     names = [s["function"]["name"] for s in reg.active_schemas()]
     assert "view_image" in names
+
+
+def test_save_skill_strips_duplicate_leading_frontmatter(tmp_path) -> None:
+    import json
+    from pathlib import Path
+    from darkwing.tools.skill_tool import save_skill_tool
+
+    raw = save_skill_tool(
+        name="demo-skill",
+        description="Reusable demo checklist.",
+        content="---\nname: demo-skill\ndescription: dup\n---\n\n# Real Heading\n- Step 1",
+        scope="darkwing",
+        home=tmp_path,
+    )
+    res = json.loads(raw)
+    assert res["saved"] is True
+    written = Path(res["path"]).read_text(encoding="utf-8")
+    assert written.count("---") == 2
+    assert "# Real Heading" in written
+
