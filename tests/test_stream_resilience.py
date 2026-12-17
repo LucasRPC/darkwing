@@ -706,3 +706,72 @@ def test_mid_reasoning_user_steer_interrupts_cleanly_without_cutting_final_answe
     assert queued == [("Follow-up after B", [])]
 
 
+def test_qwen4_high_context_escalates_to_strike2_escape_hatch_with_identical_kv_prefix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from darkwing.core import agent as core
+
+    monkeypatch.setenv("DARKWING_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("DARKWING_EXACT_LOCAL_ADMISSION", "0")
+    monkeypatch.setattr(core, "is_loopback_listening", lambda *a, **kw: True)
+    monkeypatch.setattr(core, "wait_for_slot_idle", lambda *a, **kw: True)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    seen_calls: list[dict] = []
+    paragraph = (
+        "Actually, let me double check the exact return path and inspect the disassembly table once more.\n"
+        "Wait, the register state at entry might differ if the caller skips the setup branch completely.\n"
+        "Let me reconsider the full chain before deciding which instruction should be updated.\n\n"
+    )
+
+    def fake_create(**kwargs):
+        seen_calls.append(dict(kwargs))
+        if len(seen_calls) <= 2:
+            chunks = [paragraph[i : i + 64] for i in range(0, len(paragraph), 64)] * 10
+            return iter([
+                SimpleNamespace(
+                    usage=None,
+                    choices=[SimpleNamespace(finish_reason=None, delta=SimpleNamespace(reasoning_content=c, content=None, tool_calls=None))],
+                )
+                for c in chunks
+            ])
+        return iter([
+            SimpleNamespace(
+                usage=SimpleNamespace(prompt_tokens=186000, completion_tokens=20),
+                choices=[SimpleNamespace(finish_reason="stop", delta=SimpleNamespace(reasoning_content="Broke out cleanly.", content="Recovered on strike 2.", tool_calls=None))],
+            )
+        ])
+
+    agent = DarkwingAgent(
+        cwd=str(ws),
+        base_url="http://127.0.0.1:8084/v1",
+        api_key="local-only",
+        model="swift-qwen4-35b-a3b-heretic-ud-iq4_xs",
+        on_token=lambda _t: None,
+    )
+    agent.settings.thinking_effort = "xhigh"
+    agent.settings.enable_thinking = True
+    big_prompt = "Audit this massive 45K context.\n" + ("context_block_data " * 9500)
+    monkeypatch.setattr(agent._client.chat.completions, "create", fake_create)
+    try:
+        res = agent.run(big_prompt)
+    finally:
+        agent.close()
+
+    assert res["final_response"] == "Recovered on strike 2."
+    assert res["reasoning_loop_aborts"] == 2
+    assert len(seen_calls) == 3
+    # All 3 calls keep min_p=0.0 and byte-identical messages for 0.001s KV checkpoint reuse!
+    assert all(c["extra_body"]["min_p"] == 0.0 for c in seen_calls)
+    assert seen_calls[1]["messages"] == seen_calls[0]["messages"]
+    assert seen_calls[2]["messages"] == seen_calls[0]["messages"]
+    # Escalating anti-rut ladder: 0.3 -> 0.6/0.6 -> 1.0/1.0 with top_p=0.95 & clamped max_tokens
+    assert seen_calls[0]["temperature"] == 0.3
+    assert seen_calls[1]["temperature"] == 0.6 and seen_calls[1]["presence_penalty"] == 0.6
+    assert seen_calls[2]["temperature"] == 1.0 and seen_calls[2]["presence_penalty"] == 1.0
+    assert seen_calls[2]["top_p"] == 0.95 and seen_calls[2]["max_tokens"] <= 4096
+
+
+

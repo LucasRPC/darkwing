@@ -975,7 +975,7 @@ class DarkwingAgent:
         pinned_effort: Optional[str] = None,
         effort_sink: Optional[list[str]] = None,
         recovery_effort_override: Optional[str] = None,
-        anti_rut: bool = False,
+        anti_rut: int | bool = 0,
         has_queued_message: Optional[Callable[[], bool]] = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         _non_llama_providers = frozenset({
@@ -1038,9 +1038,18 @@ class DarkwingAgent:
             # - Thinking OFF (off/fast_lane): temp=0.7, top_p=0.80, top_k=20, presence_penalty=1.5
             eb = dict(api_kwargs.get("extra_body") or {})
             eb.setdefault("top_k", 20)
-            api_kwargs["extra_body"] = eb
             if thinking_decision.enable_thinking:
-                if anti_rut:
+                # KindlingAI Qwen4-35B-A3B anti-loop escape hatch: min_p=0.0 prevents pruning the token that exits a loop.
+                eb.setdefault("min_p", 0.0)
+            api_kwargs["extra_body"] = eb
+            anti_rut_lvl = int(anti_rut) if not isinstance(anti_rut, bool) else (1 if anti_rut else 0)
+            if thinking_decision.enable_thinking:
+                if anti_rut_lvl >= 2:
+                    # Strike-2 escape hatch (0.001s KV-checkpoint reuse on Seppia): KindlingAI 0/48-loop settings.
+                    api_kwargs["temperature"] = 1.0
+                    api_kwargs["top_p"] = 0.95
+                    api_kwargs["presence_penalty"] = 1.0
+                elif anti_rut_lvl == 1:
                     # Break out of deterministic repetition ruts after a loop abort or stuck-tool warning.
                     api_kwargs["temperature"] = 0.6
                     api_kwargs["top_p"] = 0.95
@@ -1049,7 +1058,10 @@ class DarkwingAgent:
                     api_kwargs["temperature"] = 0.3
                     api_kwargs["top_p"] = 0.90
                     est_prompt_tokens = max(self._last_actual_prompt_tokens, _estimate_tokens(full_messages, tools))
-                    if est_prompt_tokens >= 32768:
+                    if est_prompt_tokens >= 100000:
+                        # Ultra-long 100K+ sessions need slightly firmer presence penalty to avoid self-doubt ruts.
+                        api_kwargs["presence_penalty"] = 0.4
+                    elif est_prompt_tokens >= 32768:
                         # Suppress long-context self-doubt rumination loops without hurting short-context Pareto speed.
                         api_kwargs["presence_penalty"] = 0.25
             else:
@@ -1122,7 +1134,9 @@ class DarkwingAgent:
                 cap = effective_max_tokens
                 if (thinking_decision.enable_thinking and cap and cap > 1 and (cap < 1024 or recovery_effort_override or anti_rut)
                         and not any(k in api_kwargs["extra_body"] for k in ("thinking_token_budget", "thinking_budget", "thinking_budget_tokens"))):
-                    api_kwargs["extra_body"]["reasoning_budget_tokens"] = min(2048 if anti_rut else 4096, cap // 2)
+                    _ar_lvl = int(anti_rut) if not isinstance(anti_rut, bool) else (1 if anti_rut else 0)
+                    _rb_cap = 1024 if _ar_lvl >= 2 else (2048 if _ar_lvl == 1 else 4096)
+                    api_kwargs["extra_body"]["reasoning_budget_tokens"] = min(_rb_cap, cap // 2)
             if is_loopback_listening(active_base_url, timeout=0.25) is False:
                 raise RuntimeError(
                     f"Local LLM endpoint {active_base_url} is not listening (connection refused). "
@@ -1553,7 +1567,7 @@ class DarkwingAgent:
                 assistant_msg = None
                 usage: dict[str, Any] = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
                 clamped_max_tokens: Optional[int] = None
-                reasoning_loop_retried = False
+                reasoning_loop_retries = 0
                 ephemeral_nudge: Optional[dict[str, Any]] = None
                 call_recovery_effort = next_recovery_effort
                 transient_attempt = 0
@@ -1566,7 +1580,7 @@ class DarkwingAgent:
                     return msgs_out
 
                 steered_restart = False
-                while parse_retry < 3:
+                while parse_retry < 4:
                     try:
                         call_kw: dict[str, Any] = {
                             "full_messages": full_messages,
@@ -1582,8 +1596,10 @@ class DarkwingAgent:
                         }
                         if effective_has_queued is not None:
                             call_kw["has_queued_message"] = effective_has_queued
-                        if reasoning_loop_retried or consecutive_loop_guards > 0:
-                            call_kw["anti_rut"] = True
+                        if reasoning_loop_retries >= 2:
+                            call_kw["anti_rut"] = 2
+                        elif reasoning_loop_retries == 1 or consecutive_loop_guards > 0:
+                            call_kw["anti_rut"] = 1
                         assistant_msg, usage = self._call_model(**call_kw)
                         if effort_sink:
                             turn_pinned_effort = effort_sink[-1]
@@ -1605,13 +1621,16 @@ class DarkwingAgent:
                             stats["api_calls"] += 1
                         exc_str = str(exc)
                         cur_cap = int(clamped_max_tokens or self.settings.max_output_tokens or 4096)
+                        est_prompt_tok = max(self._last_actual_prompt_tokens, _estimate_tokens(full_messages, tools))
+                        q4_high_ctx = is_qwen4_model(self.settings.model) and est_prompt_tok >= 16384
                         decision = decide_turn_recovery(
                             exc,
                             cancelled=self._cancel_event.is_set(),
                             session_switched=self._session_epoch != turn_epoch,
                             parse_retry=parse_retry,
-                            max_parse_retries=2,
-                            reasoning_loop_retried=reasoning_loop_retried,
+                            max_parse_retries=3 if q4_high_ctx else 2,
+                            reasoning_loop_retries=reasoning_loop_retries,
+                            max_reasoning_loop_retries=2 if q4_high_ctx else 1,
                             transient_attempt=transient_attempt,
                             transient_waits=transient_waits,
                             has_image_parts=_messages_have_image_parts(turn_msgs),
@@ -1621,9 +1640,8 @@ class DarkwingAgent:
                         if decision.action == "stop_cancelled":
                             break
                         if decision.action == "retry_reasoning_loop":
-                            reasoning_loop_retried = True
+                            reasoning_loop_retries += 1
                             parse_retry += 1
-                            est_prompt_tok = max(self._last_actual_prompt_tokens, _estimate_tokens(full_messages, tools))
                             cur_eff = (
                                 call_recovery_effort
                                 or (effort_sink[-1] if effort_sink else None)
@@ -1633,9 +1651,9 @@ class DarkwingAgent:
                             clamped_max_tokens = min(cur_cap, 4096)
                             # On large local Qwen4 contexts (>=16K tok), keep full_messages, recall excerpts,
                             # and reasoning_effort byte-for-byte identical so Seppia/Strata reuse the parked
-                            # GDN/KV checkpoint (~0.05s) instead of re-prefilling 140K+ tokens (~20s!).
-                            # Break the loop purely via anti_rut sampling + clamped_max_tokens.
-                            if is_qwen4_model(self.settings.model) and est_prompt_tok >= 16384:
+                            # GDN/KV checkpoint (~0.001s) instead of re-prefilling 180K+ tokens (~22s!).
+                            # Break the loop via escalating anti_rut sampling (strike 1: 0.6/0.6, strike 2: 1.0/1.0/min_p=0).
+                            if q4_high_ctx:
                                 if cur_eff and cur_eff != "auto":
                                     call_recovery_effort = cur_eff
                                 continue
@@ -2644,6 +2662,8 @@ def decide_turn_recovery(
     parse_retry: int = 0,
     max_parse_retries: int = 2,
     reasoning_loop_retried: bool = False,
+    reasoning_loop_retries: int = 0,
+    max_reasoning_loop_retries: int = 1,
     transient_attempt: int = 0,
     transient_waits: tuple[float, ...] = _TRANSIENT_RETRY_WAITS,
     has_image_parts: bool = False,
@@ -2665,7 +2685,11 @@ def decide_turn_recovery(
         return RecoveryDecision(action="stop_cancelled", reason="cancelled_or_session_switched")
 
     if isinstance(exc, _ReasoningLoopAbort):
-        if not reasoning_loop_retried and parse_retry < max_parse_retries:
+        if (
+            not reasoning_loop_retried
+            and reasoning_loop_retries < max(1, int(max_reasoning_loop_retries))
+            and parse_retry < max_parse_retries
+        ):
             return RecoveryDecision(action="retry_reasoning_loop", reason="reasoning_loop_abort")
         return RecoveryDecision(action="surface_error", reason="reasoning_loop_retry_exhausted")
 
