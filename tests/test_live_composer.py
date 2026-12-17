@@ -256,3 +256,40 @@ def test_turn_input_controller_ctrl_b_triggers_background_callback(tmp_path):
     assert calls == ["bg"]
     assert any("background" in n.lower() for n in notices)
 
+
+def test_agy_style_checklist_bg_pill_and_toolbar_status(tmp_path):
+    ui = DarkwingUI(history_path=tmp_path / "history", verbose_tools=False)
+    ui.console = Console(file=io.StringIO(), force_terminal=False, width=100, height=30)
+    ui._typeahead_enabled = True
+    ui._bg_jobs_getter = lambda: [{"job_id": "bg_1234", "command": "pytest -q", "elapsed_s": 12.0}]
+
+    # 1. todo tool updates live Flight Deck checklist (✓ done, ● in_progress, ○ pending)
+    ui.show_tool_call("todo", {"action": "write"})
+    ui.show_tool_result(
+        "todo",
+        '{"total": 3, "done": 1, "items": ['
+        '{"id": "1", "task": "Audit session", "status": "done"}, '
+        '{"id": "2", "task": "Patch UI", "status": "in_progress"}, '
+        '{"id": "3", "task": "Run tests", "status": "pending"}'
+        ']}',
+    )
+    cl_rows = [r.plain for r in ui._checklist_rows()]
+    assert any("✓ Audit session" in r for r in cl_rows)
+    assert any("● Patch UI" in r for r in cl_rows)
+    assert any("○ Run tests" in r for r in cl_rows)
+
+    # 2. Composer includes hairline divider + live background job pill while preserving field at [-2] and hints at [-1]
+    t_rows = ui._build_typeahead_rows()
+    assert any("bg_1234" in r.plain for r in t_rows)
+    assert any("────" in r.plain for r in t_rows)
+    assert "▌" in t_rows[-2].plain
+    assert "Enter" in t_rows[-1].plain
+
+    # 3. Idle bottom toolbar surfaces running & completed background jobs cleanly
+    tb_run = ui.build_toolbar(model="qwen4", bg_running=1, width=120)
+    assert any("1 bg running" in txt for _, txt in tb_run)
+    tb_done = ui.build_toolbar(model="qwen4", bg_ready=1, width=120)
+    assert any("1 bg done" in txt for _, txt in tb_done)
+    ui.end_turn_display()
+
+

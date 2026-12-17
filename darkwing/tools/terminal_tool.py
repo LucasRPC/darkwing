@@ -481,6 +481,11 @@ class TerminalManager:
         with self._lock:
             return sum(1 for j in self._jobs.values() if j.session_id == owner and not j.done)
 
+    def ready_notification_count(self, session_id: Optional[str] = None) -> int:
+        owner = self.session_id if session_id is None else session_id
+        with self._lock:
+            return sum(1 for j in self._jobs.values() if j.session_id == owner and j.notification is not None)
+
     def list_running_jobs(self, session_id: Optional[str] = None) -> list[dict[str, Any]]:
         owner = self.session_id if session_id is None else session_id
         now = time.time()

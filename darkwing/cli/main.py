@@ -6,6 +6,7 @@ import argparse
 from collections import deque
 import ctypes
 from datetime import datetime
+import json
 import os
 from pathlib import Path
 import re
@@ -808,12 +809,20 @@ def _run_repl(
     ui._on_clear_screen = _kb_clear
     ui._on_paste_image = lambda: grab_clipboard_image(agent.home)
     ui._on_paste_text = grab_clipboard_text
+    def _bg_running_jobs() -> list[dict]:
+        tmgr = getattr(agent, "terminal_mgr", None)
+        return tmgr.list_running_jobs(agent.settings.session_id) if tmgr is not None else []
+
+    ui._bg_jobs_getter = _bg_running_jobs
 
     _draw_banner(init_statuses)
 
     def _toolbar():
         # Strictly O(1) in-memory read — NEVER probe sockets/subprocesses on keystrokes!
         undo_depth = int(getattr(agent.undo_mgr, "turn_count", 0) or 0)
+        tmgr = getattr(agent, "terminal_mgr", None)
+        bg_running = tmgr.active_background_count(agent.settings.session_id) if tmgr is not None else 0
+        bg_ready = tmgr.ready_notification_count(agent.settings.session_id) if tmgr is not None else 0
         return ui.build_toolbar(
             model=agent.settings.model,
             qwen_ready=cached_engine_key is not None,
@@ -827,6 +836,8 @@ def _run_repl(
             hybrid_on=_env_on("DARKWING_HYBRID_ROUTER"),
             local_only=_env_on("DARKWING_LOCAL_ONLY") or bool(getattr(agent, "_force_local_only", False)),
             undo_depth=undo_depth,
+            bg_running=bg_running,
+            bg_ready=bg_ready,
             permissions_mode=get_permission_mode(),
         )
 
@@ -859,8 +870,14 @@ def _run_repl(
                 ui.info(f"dw > {raw or '[attached image]'}", "#5eead4")
             else:
                 try:
-                    if next_prompt_default:
+                    tmgr = getattr(agent, "terminal_mgr", None)
+                    bg_poll = 1.0 if (tmgr is not None and tmgr.active_background_count(agent.settings.session_id) > 0) else None
+                    if next_prompt_default and bg_poll is not None:
+                        raw = ui.prompt_user(_toolbar, default=next_prompt_default, refresh_interval=bg_poll)
+                    elif next_prompt_default:
                         raw = ui.prompt_user(_toolbar, default=next_prompt_default)
+                    elif bg_poll is not None:
+                        raw = ui.prompt_user(_toolbar, refresh_interval=bg_poll)
                     else:
                         raw = ui.prompt_user(_toolbar)
                 except (EOFError, KeyboardInterrupt):
@@ -873,7 +890,11 @@ def _run_repl(
 
             line = raw.strip()
             if not line and not pre_attached_images:
-                continue
+                tmgr = getattr(agent, "terminal_mgr", None)
+                if tmgr is not None and tmgr.ready_notification_count(agent.settings.session_id) > 0:
+                    line = "Review the completed background job output and report the result."
+                else:
+                    continue
 
             # Zero-token direct local shell escape: !<command>
             if line.startswith("!"):
@@ -929,6 +950,39 @@ def _run_repl(
 
             if low == "/trace":
                 ui.render_trace()
+                continue
+
+            if low == "/bg" or low.startswith("/bg "):
+                tmgr = getattr(agent, "terminal_mgr", None)
+                if tmgr is None:
+                    ui.info("No background jobs in this session.", "#94a3b8")
+                    continue
+                parts = line.split()
+                sub = parts[1].lower() if len(parts) > 1 else "list"
+                if sub in ("list", "ls"):
+                    data = json.loads(tmgr.manage_process("list"))
+                    jobs = data.get("jobs") or []
+                    if not jobs:
+                        ui.info("No background jobs in this session.", "#94a3b8")
+                    else:
+                        for j in jobs:
+                            state = f"done (exit={j.get('exit_code')})" if j.get("done") else "running"
+                            color = "#5eead4" if not j.get("done") else ("#94a3b8" if j.get("exit_code") == 0 else "#fbbf24")
+                            ui.info(f"  {j['job_id']}  [{state} · {j.get('elapsed_s', 0)}s]  {j.get('command', '')}", color)
+                elif sub in ("status", "output", "kill", "stop") and len(parts) >= 3:
+                    res_bg = json.loads(tmgr.manage_process(sub, job_id=parts[2]))
+                    if res_bg.get("error"):
+                        ui.error(str(res_bg["error"]))
+                    elif res_bg.get("stopped"):
+                        ui.success(f"Stopped background job {parts[2]}.")
+                    else:
+                        state = f"done (exit={res_bg.get('exit_code')})" if res_bg.get("done") else "running"
+                        ui.info(f"{parts[2]} [{state} · {res_bg.get('elapsed_s', 0)}s]", "#5eead4")
+                        out_tail = str(res_bg.get("output") or "").strip()
+                        if out_tail:
+                            ui.console.print(out_tail[-2000:])
+                else:
+                    ui.info("Usage: /bg | /bg status <job_id> | /bg kill <job_id>", "#94a3b8")
                 continue
 
             # Universal model discovery, cloud/local connect, and saved profiles
@@ -1390,6 +1444,7 @@ def _run_repl(
                 ui.last_reasoning = ""
                 ui.last_tool_steps = []
                 ui.last_turn_meta = {}
+                ui.clear_checklist()
                 ui.success(f"Started fresh session: {agent.settings.session_id}")
                 continue
 
@@ -1429,6 +1484,7 @@ def _run_repl(
                 ui.last_reasoning = ""
                 ui.last_tool_steps = []
                 ui.last_turn_meta = {}
+                ui.clear_checklist()
                 if pending_turns or next_prompt_default:
                     pending_turns.clear()
                     next_prompt_default = ""

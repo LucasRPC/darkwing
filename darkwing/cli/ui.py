@@ -60,6 +60,7 @@ _ACTIVITY_COMMANDS = (
     ("/status", "Inspect the model, workspace, GPU and session."),
     ("/thoughts", "Show the last reasoning trace."),
     ("/trace", "Inspect tool results, progress notes and timings."),
+    ("/bg", "List, inspect, or kill background jobs (/bg [status|kill <id>])."),
     ("/think auto", "Choose effort for the task."),
     ("/think off", "Request an answer without a reasoning phase."),
     ("/think low", "Request brief reasoning."),
@@ -555,6 +556,8 @@ class DarkwingUI:
         self._stream_buf: list[str] = []
         self._reasoning_buf: list[str] = []
         self._tool_steps: list[dict[str, Any]] = []
+        self._checklist_items: list[dict[str, str]] = []
+        self._bg_jobs_getter: Optional[Callable[[], list[dict[str, Any]]]] = None
         self._next_result = 0
         self._turn_start: float = 0.0
         self._first_tok_ts: float = 0.0
@@ -832,7 +835,13 @@ class DarkwingUI:
         self.console.print(rail)
         self.console.print()
 
-    def prompt_user(self, toolbar_fn: Callable[[], Any], *, default: str = "") -> str:
+    def prompt_user(
+        self,
+        toolbar_fn: Callable[[], Any],
+        *,
+        default: str = "",
+        refresh_interval: Optional[float] = None,
+    ) -> str:
         if self._ptk_session is not None:
             def _prompt_msg():
                 images = f" [{len(self.pending_images)} img]" if self.pending_images else ""
@@ -840,12 +849,16 @@ class DarkwingUI:
 
             if not default or "[Pasted text #" not in default:
                 self.paste_store.clear()
-            raw = self._ptk_session.prompt(
-                _prompt_msg,
-                placeholder="Describe a task, @file for context, / for commands",
-                bottom_toolbar=toolbar_fn,
-                default=default,
-            )
+            rule_w = max(12, self.console.width - 1)
+            self.console.print(Text("─" * rule_w, style="#334155"))
+            prompt_kw: dict[str, Any] = {
+                "placeholder": "Ask anything, @file for context, / for commands",
+                "bottom_toolbar": toolbar_fn,
+                "default": default,
+            }
+            if refresh_interval is not None and refresh_interval > 0:
+                prompt_kw["refresh_interval"] = float(refresh_interval)
+            raw = self._ptk_session.prompt(_prompt_msg, **prompt_kw)
             return self.expand_pasted_blocks(raw, clear_after=True)
         return input("  >  ")
 
@@ -864,6 +877,8 @@ class DarkwingUI:
         hybrid_on: bool = False,
         local_only: bool = False,
         undo_depth: int = 0,
+        bg_running: int = 0,
+        bg_ready: int = 0,
         permissions_mode: str = "ask",
         width: Optional[int] = None,
     ) -> Any:
@@ -912,6 +927,10 @@ class DarkwingUI:
             add(flash, "warn", clip=True)
         if self.pending_images:
             add(f"{len(self.pending_images)} img", "warn")
+        if bg_ready > 0:
+            add(f"{bg_ready} bg done · Enter", "ok")
+        elif bg_running > 0:
+            add(f"{bg_running} bg running · /bg", "q4")
         add(f"{max(0, 100 - pct)}% context left", "off" if pct >= 80 else "warn" if pct >= 58 else "key")
         add(eff, "dim")
         if sharpen_on:
@@ -967,6 +986,25 @@ class DarkwingUI:
             row = Text("  " + notice, style="#fbbf24")
             row.truncate(width, overflow="ellipsis")
             rows.append(row)
+
+        if self._bg_jobs_getter is not None and self._phase != "bg_wait":
+            try:
+                running_bg = self._bg_jobs_getter()
+            except Exception:
+                running_bg = []
+            if running_bg:
+                first_bg = running_bg[0]
+                if len(running_bg) == 1:
+                    bg_desc = self._clean_brief(str(first_bg.get("command") or first_bg.get("job_id") or "job"), 44)
+                    bg_txt = f"  ⚡ 1 bg running ({first_bg.get('job_id', 'bg')}: {bg_desc})"
+                else:
+                    bg_txt = f"  ⚡ {len(running_bg)} bg jobs running (/bg)"
+                bg_row = Text(bg_txt, style="#38bdf8", no_wrap=True)
+                bg_row.truncate(width, overflow="ellipsis")
+                rows.append(bg_row)
+
+        if width >= 12:
+            rows.append(Text("─" * width, style="#334155", no_wrap=True))
 
         field = Text("  ›  ", style="bold #f8fafc on #1e3347", no_wrap=True)
         field.stylize("#5eead4")
@@ -1056,6 +1094,10 @@ class DarkwingUI:
                 lbl = "Waiting on background job · ask anything below"
             self._render_activity_live(lbl)
 
+    def clear_checklist(self) -> None:
+        with self._live_lock:
+            self._checklist_items = []
+
     def end_turn_display(self) -> None:
         """Atomically disable typeahead and tear down Live so late watcher callbacks cannot recreate it."""
         with self._live_lock:
@@ -1090,8 +1132,7 @@ class DarkwingUI:
         el = max(0.0, time.monotonic() - self._turn_start)
         tps = self._live_tok_s()
         hdr = Text()
-        show_lbl = self.verbose_tools or self._phase == "bg_wait"
-        hdr.append(status_label if show_lbl else "Working", style="bold #5eead4")
+        hdr.append(status_label or "Working", style="bold #5eead4")
         hdr.append(f"   {el:.1f}s", style="#cbd5e1")
         if tps >= 5.0:
             hdr.append(f"   ~{tps:.0f} tok/s", style="#94a3b8")
@@ -1099,6 +1140,38 @@ class DarkwingUI:
             count = len(self._tool_steps)
             hdr.append(f"   {count} step{'s' if count != 1 else ''}", style="#94a3b8")
         return hdr
+
+    def _checklist_rows(self) -> list[Text]:
+        """Render a compact live step checklist (from the `todo` tool) right inside the Flight Deck."""
+        items = self._checklist_items
+        if not items:
+            return []
+        width = max(16, self.console.width - 2)
+        done_n = sum(1 for it in items if str(it.get("status", "")).lower() == "done")
+        rows: list[Text] = []
+        visible = items
+        if len(items) > 5:
+            hdr = Text(f"  Steps ({done_n}/{len(items)})", style="dim #94a3b8", no_wrap=True)
+            rows.append(hdr)
+            # Prioritize in_progress + pending/blocked items, plus the most recent completed step
+            active_items = [it for it in items if str(it.get("status", "")).lower() != "done"]
+            done_items = [it for it in items if str(it.get("status", "")).lower() == "done"]
+            visible = ([done_items[-1]] if done_items else []) + active_items[:4]
+        glyphs = {
+            "done": ("✓ ", "#5eead4", "dim #94a3b8"),
+            "in_progress": ("● ", "bold #38bdf8", "bold #e2e8f0"),
+            "blocked": ("✗ ", "bold #fbbf24", "#fde68a"),
+            "pending": ("○ ", "#64748b", "#94a3b8"),
+        }
+        for it in visible:
+            st = str(it.get("status") or "pending").lower()
+            sym, sym_style, txt_style = glyphs.get(st, glyphs["pending"])
+            row = Text("  ", no_wrap=True)
+            row.append(sym, style=sym_style)
+            row.append(self._clean_brief(str(it.get("task") or ""), max(12, width - 6)), style=txt_style)
+            row.truncate(width, overflow="ellipsis")
+            rows.append(row)
+        return rows
 
     def _action_rows(self, *, final: bool = False) -> list[Text]:
         """Share one compact timeline between tool activity, streaming and the final reply."""
@@ -1128,8 +1201,9 @@ class DarkwingUI:
             meta = step["meta"] or {"err": "failed", "run": "running"}.get(state, "")
             if repeat > 1:
                 meta = f"{meta}  ×{repeat}".strip()
-            color = "#fbbf24" if state == "err" else "#5eead4"
-            row = Text(f"  {label:<9} ", style=f"bold {color}", no_wrap=True, overflow="ellipsis")
+            color = "#fbbf24" if state == "err" else "#38bdf8" if state == "run" else "#5eead4"
+            glyph = "✗" if state == "err" else "●" if state == "run" else "✓"
+            row = Text(f"  {glyph} {label:<9} ", style=f"bold {color}", no_wrap=True, overflow="ellipsis")
             space = max(4, self.console.width - row.cell_len - cell_len(meta) - 3)
             target = Text(step["brief"], style="#d5dfeb")
             target.truncate(space, overflow="ellipsis")
@@ -1152,14 +1226,22 @@ class DarkwingUI:
             body = Table.grid(padding=(0, 0))
             body.add_row(Spinner("dots", text=self._phase_strip(status_label), style="#38bdf8"))
 
-            if self.verbose_tools and self._reasoning_buf:
+            if self._reasoning_buf:
                 r_text = tail_from_parts(self._reasoning_buf, 1600).strip()
-                r_lines = [ln.strip() for ln in r_text.splitlines() if ln.strip()][-3:]
+                max_r_lines = 3 if self.verbose_tools else 1
+                r_lines = [ln.strip() for ln in r_text.splitlines() if ln.strip()][-max_r_lines:]
                 if r_lines:
+                    max_r_cols = max(24, self.console.width - 6)
                     thought = Text()
                     thought.append("  ┄ ", style="#7c3aed")
-                    thought.append("\n  ┄ ".join(ln[:108] for ln in r_lines), style="italic dim #c4b5fd")
+                    thought.append(
+                        "\n  ┄ ".join(ln[:max_r_cols] for ln in r_lines),
+                        style="italic dim #c4b5fd",
+                    )
                     body.add_row(thought)
+
+            for row in self._checklist_rows():
+                body.add_row(row)
 
             for row in self._action_rows():
                 body.add_row(row)
@@ -1345,12 +1427,13 @@ class DarkwingUI:
             if self.verbose_tools:
                 self.stop_live()
                 line = Text("  ")
-                line.append(f"{icon} ", style=f"bold {color}")
+                line.append("● ", style=f"bold {color}")
                 line.append(f"{name}", style=f"bold {color}")
                 if brief:
                     line.append(f"  {brief}", style="#cbd5e1")
                 self.console.print(line)
-            self._render_activity_live(f"Running {name}")
+            run_lbl = f"Running {name} · {self._clean_brief(brief, 42)}" if brief else f"Running {name}"
+            self._render_activity_live(run_lbl)
 
     def show_tool_result(self, name: str, result_str: str) -> None:
         data = decode_tool_receipt(result_str, history=True)
@@ -1390,6 +1473,18 @@ class DarkwingUI:
                 st = str(data.get("status", ""))
                 status = "ok" if st == "passed" else "err"
                 meta = f"{st} (promoted={data.get('promoted')})"
+            elif (name == "todo" or (name == "tool_call" and isinstance(data.get("items"), list))) and isinstance(data.get("items"), list):
+                self._checklist_items = [
+                    {
+                        "id": str(it.get("id") or i),
+                        "task": str(it.get("task") or it.get("title") or ""),
+                        "status": str(it.get("status") or "pending"),
+                    }
+                    for i, it in enumerate(data["items"], 1)
+                    if isinstance(it, dict) and (it.get("task") or it.get("title"))
+                ]
+                done_n = sum(1 for it in self._checklist_items if it["status"].lower() == "done")
+                meta = f"{done_n}/{len(self._checklist_items)} done" if self._checklist_items else "cleared"
         if st_entry is not None:
             self._next_result += 1
             st_entry["status"] = status
@@ -1405,12 +1500,13 @@ class DarkwingUI:
                 self.stop_live()
                 dur = f" · {st_entry['elapsed_s']:.2f}s" if st_entry else ""
                 color = "#5eead4" if status == "ok" else "#fbbf24"
-                self.console.print(Text.assemble(("    " + (meta or status), color), (dur, "#94a3b8")))
+                glyph = "✓" if status == "ok" else "✗"
+                self.console.print(Text.assemble(("  └ ", "#475569"), (f"{glyph} {meta or status}", color), (dur, "#94a3b8")))
             if self._reasoning_buf:
                 self.last_reasoning = (self.last_reasoning + "\n\n" + "".join(self._reasoning_buf)).strip()
                 self._reasoning_buf = []
             self._phase = "reason"
-            self._render_activity_live("Synthesizing")
+            self._render_activity_live("Thinking")
 
     def finish_turn(
         self,
