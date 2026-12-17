@@ -912,9 +912,10 @@ class TerminalManager:
             elif used_interactive_detach:
                 note_txt = (
                     f"Command still running after {elapsed_now:.1f}s — automatically moved to background job `{jid}` "
-                    f"(pid={proc.pid}; timeout={eff_timeout}s). Do NOT call process_manage(action='wait') or poll — "
-                    f"either do independent work or briefly tell the user it is running in the background and end your reply; "
-                    f"you will be woken automatically when it finishes, and the user can ask questions while it runs."
+                    f"(pid={proc.pid}; timeout={eff_timeout}s). Do NOT call process_manage(action='wait'), poll, "
+                    f"or launch another sleep/Start-Sleep command — either do independent work or briefly tell the user "
+                    f"it is running in the background and end your reply now; you will be woken automatically when it finishes, "
+                    f"and the user can ask questions while it runs."
                 )
             else:
                 note_txt = (

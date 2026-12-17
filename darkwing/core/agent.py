@@ -2479,7 +2479,13 @@ class DarkwingAgent:
         if self.session_store is not None:
             try:
                 title = user_message.strip().splitlines()[0][:120] if user_message.strip() else "Session"
-                if turn_expected_rev and title.casefold().rstrip(".!") in ("continue", "go on", "keep going", "resume"):
+                if turn_expected_rev and (
+                    title.casefold().rstrip(".!") in ("continue", "go on", "keep going", "resume")
+                    or title.startswith((
+                        "Distill the hard-won lessons",
+                        "Review the completed background job output",
+                    ))
+                ):
                     title = None
                 merged_msgs, saved_revision = self.session_store.save_messages_with_revision(
                     turn_session_id,
