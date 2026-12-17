@@ -243,3 +243,23 @@ def test_bg_notification_label_and_read_archive_bg_job_id_hint(tmp_path: Path) -
     err = json.loads(read_archive_tool(store, mode="read", digest="bg_1971479c"))
     assert "process_manage" in err["error"] and "bg_1971479c" in err["error"]
 
+    # Registry dispatch accepts memory(action='search', query=...) alias and auto-routes read_archive(digest='bg_...')
+    ag = DarkwingAgent(
+        model="test-local",
+        base_url="https://api.example.invalid/v1",
+        cwd=str(tmp_path),
+        home=tmp_path / "home",
+        auto_init_project_md=False,
+    )
+    try:
+        ag.registry.dispatch("memory", {"action": "add", "target": "archive", "content": "VirtualAlloc rejects PAGE_WRITECOPY"})
+        sr = json.loads(ag.registry.dispatch("memory", {"action": "search", "query": "PAGE_WRITECOPY"}))
+        assert "error" not in sr
+        assert sr.get("results") or sr.get("matches") is not None
+
+        bg_res = json.loads(ag.registry.dispatch("read_archive", {"digest": "bg_deadbeef"}))
+        # Auto-routed to terminal_mgr.manage_process('output', job_id='bg_deadbeef') instead of archive digest error
+        assert "archive digest" not in str(bg_res.get("error") or "").lower()
+    finally:
+        ag.close()
+

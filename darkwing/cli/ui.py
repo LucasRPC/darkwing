@@ -1591,12 +1591,14 @@ class DarkwingUI:
             (self.last_reasoning + "\n\n" if self.last_reasoning else "") + r_full
         ).strip()
         if self.verbose_tools:
+            from rich.padding import Padding
+
             self.stop_live()
             shown = r_full if len(r_full) <= 2400 else (r_full[:1800].rstrip() + "\n… (/thoughts for full trace)")
             self.console.print(Text("  ┄ Thinking", style="bold #a78bfa"))
             for para in [p.strip() for p in shown.split("\n\n") if p.strip()]:
                 clean_p = " ".join(ln.strip() for ln in para.splitlines() if ln.strip())
-                self.console.print(Text("    " + clean_p, style="italic dim #c4b5fd"))
+                self.console.print(Padding(Text(clean_p, style="italic dim #c4b5fd"), (0, 0, 0, 4)))
 
     def show_tool_call(self, name: str, args: dict[str, Any]) -> None:
         note = self.flush_assistant_block(before_tool=True) if self._stream_buf else ""

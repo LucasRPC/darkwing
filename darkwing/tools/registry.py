@@ -697,23 +697,27 @@ class ToolRegistry:
         if name == "memory":
             act = str(args.get("action") or "read").strip().lower()
             default_tgt = "all" if act == "search" else "memory"
+            mem_content = str(args.get("content") or args.get("query") or args.get("q") or args.get("text") or "")
             return memory_tool(
                 self.memory_store,
                 action=act,
                 target=str(args.get("target") or default_tgt),
-                content=str(args.get("content") or ""),
+                content=mem_content,
                 old_text=str(args.get("old_text") or ""),
                 cwd=self.cwd,
                 include_local_only=bool(self.allow_local_only_memory or self.force_local_only),
             )
         if name == "read_archive":
+            dig = str(args.get("digest") or args.get("job_id") or "").strip()
+            if dig.lower().startswith("bg_") and self.terminal_mgr is not None:
+                return self.terminal_mgr.manage_process("output", job_id=dig)
             sl = args.get("start_line")
             ml = args.get("max_lines")
             return read_archive_tool(
                 self.archive_store,
                 mode=str(args.get("mode") or "read"),
                 before=args.get("before"),
-                digest=str(args.get("digest") or ""),
+                digest=dig,
                 query=str(args.get("query") or ""),
                 offset=self._safe_int(args.get("offset"), 0, minimum=0),
                 limit=self._safe_int(args.get("limit"), 4000, minimum=1),
