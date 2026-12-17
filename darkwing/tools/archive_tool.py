@@ -19,6 +19,13 @@ def _search_transcript(
     q = (query or "").strip()
     lim = max(1, min(int(limit or 20), 40))
     total = len(transcript_entries)
+    first = int(transcript_entries[0].get("turn", 1)) if total else 0
+    coverage = {
+        "first_retained_turn": first,
+        "clipped_turns": sum(bool(e.get("clipped")) for e in transcript_entries),
+    }
+    if first > 1 or compactions or coverage["clipped_turns"]:
+        coverage["warning"] = "History may be incomplete. Absence here cannot establish that a phrase was never said."
     if not q:
         recent = transcript_entries[-lim:]
         turns = [
@@ -34,6 +41,8 @@ def _search_transcript(
             "total_turns": total,
             "compactions": int(compactions),
             "turns": turns,
+            "coverage": coverage,
+            "has_more": total > lim,
         }
 
     q_low = q.lower()
@@ -55,15 +64,17 @@ def _search_transcript(
             "role": str(entry.get("role") or ""),
             "snippet": snippet,
         })
-        if len(matches) >= lim:
+        if len(matches) > lim:
             break
     return {
         "mode": "transcript",
         "query": q,
         "total_turns": total,
         "compactions": int(compactions),
-        "match_count": len(matches),
-        "matches": matches,
+        "match_count": min(lim, len(matches)),
+        "matches": matches[:lim],
+        "coverage": coverage,
+        "has_more": len(matches) > lim,
     }
 
 

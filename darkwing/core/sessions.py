@@ -45,16 +45,48 @@ def _extract_text_content(content: Any) -> str:
     return ""
 
 
+COMPACTION_HEADERS = (
+    "[Compacted session context]", "[Compacted earlier session context", "[Compacted conversation summary",
+)
+_GATE_HEADERS = ("[Evidence Verification Gate]", "[Pre-Finish Verification Gate]")
+_INTERNAL_PREFIXES = _GATE_HEADERS + (
+    "[system_nudge:", "[System recovery:", "[Background job", "[Background Job",
+    "[Background process finished]", "[Harness System Event", "[Pre-Finish", "[Fresh-Context", "[Host Provenance",
+)
+
+
+def history_text(msg: dict[str, Any]) -> str:
+    """Filter known synthetic user messages and appended prompt material on restore."""
+    text = _extract_text_content(msg.get("content")).strip()
+    if msg.get("role") == "user":
+        if text.startswith(_INTERNAL_PREFIXES):
+            return ""
+        text = text.split("\n\n<workspace_files ", 1)[0].split("\n\n<workspace_overview ", 1)[0].split(
+            "\n\n[Execution Protocol — Lean Spec-First Build]", 1
+        )[0].strip()
+    return text
+
+
+def is_rejected_draft(messages: list[dict[str, Any]], index: int) -> bool:
+    """Old sessions store a rejected draft directly before its verifier nudge."""
+    if index + 1 >= len(messages) or messages[index].get("role") != "assistant":
+        return False
+    following = messages[index + 1]
+    return (isinstance(following, dict) and following.get("role") == "user"
+            and _extract_text_content(following.get("content")).startswith(_GATE_HEADERS))
+
+
 def latest_exchange(messages: list[dict[str, Any]]) -> tuple[str, str]:
     """Find the last human request and its reply without replaying tool traffic."""
     reply = ""
-    for msg in reversed(messages):
+    for idx in range(len(messages) - 1, -1, -1):
+        msg = messages[idx]
         if msg.get("role") == "assistant" and not msg.get("tool_calls") and not reply:
-            reply = _extract_text_content(msg.get("content")).strip()
+            if not is_rejected_draft(messages, idx):
+                reply = history_text(msg)
         elif msg.get("role") == "user":
-            text = _extract_text_content(msg.get("content")).strip()
-            if text.startswith(("[system_nudge:", "[Background job", "[Pre-Finish", "[Fresh-Context",
-                                "[Host Provenance", "[Compacted session context]")):
+            text = history_text(msg)
+            if not text or text.startswith(COMPACTION_HEADERS):
                 continue
             return text.split("<workspace_files", 1)[0].split("[Execution Protocol", 1)[0].strip(), reply
     return "", reply
@@ -74,15 +106,12 @@ def extract_session_digest(
     evidence = evidence or SessionEvidence(cwd=cwd)
     calls: dict = {}
 
-    for m in messages:
-        if not isinstance(m, dict):
+    for idx, m in enumerate(messages):
+        if not isinstance(m, dict) or is_rejected_draft(messages, idx):
             continue
         role = m.get("role")
-        txt = _extract_text_content(m.get("content")).strip()
+        txt = history_text(m)
         if role == "user" and txt:
-            # Skip internal system nudges, background notifications, and ambient repo maps
-            if txt.startswith(("[system_nudge:", "[Background job", "[Pre-Finish", "[Fresh-Context", "[Host Provenance")):
-                continue
             clean = txt.split("<workspace_files", 1)[0].split("[Execution Protocol", 1)[0].strip()
             if clean.startswith("[Compacted session context]"):
                 clean = clean[len("[Compacted session context]"):].strip()

@@ -26,7 +26,7 @@ from darkwing.runtime.adaptive_thinking import build_auxiliary_thinking_kwargs, 
 from darkwing.tools.file_safety import resolve_safe_path, walk_workspace_files
 from darkwing.tools.impact_tool import find_tests_for_modified_files
 from darkwing.tools.turn_undo import TurnUndoManager
-from darkwing.core.receipts import check_key, command_cutoff, decode_tool_receipt, edited_paths
+from darkwing.core.receipts import check_key, command_cutoff, decode_tool_receipt, edited_paths, failed as receipt_failed
 
 _CODE_EXTS = frozenset({
     ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
@@ -941,9 +941,12 @@ class TurnEvidenceTracker:
     goal_note: str = ""
     _browser_repeats: dict[tuple, int] = field(default_factory=dict)
     tool_calls_run: set[str] = field(default_factory=set)
+    # Record evidence classes only. Never copy raw tool data into verifier state.
+    evidence_kinds: set[str] = field(default_factory=set, init=False)
     session_compactions: int = 0
     gate_fired: bool = False
     evidence_claim_gate_fired: bool = False
+    strict_evidence: bool = field(default=False, init=False)
 
     reply_constraint: ReplyConstraint | None = field(default=None, init=False)
     reply_status: str = field(default="", init=False)
@@ -1444,6 +1447,8 @@ class TurnEvidenceTracker:
         self._strategy_note_key = ""
         self.goal_note = ""
         data = decode_tool_receipt(result_str)
+        if tool_name in _EVIDENCE_TOOL_NAMES:
+            self.evidence_kinds.update(_receipt_kinds(tool_name, args, data))
 
         if tool_name == "patch" and data.get("status") == "rejected" and data.get("candidate"):
             # Count attempts without attributing an edit or check to the live workspace.
@@ -1899,6 +1904,96 @@ _EVIDENCE_TOOL_NAMES = frozenset({
     "forensic_audit",
     "process_manage",
 })
+
+
+def _receipt_kinds(name: str, args: dict[str, Any], data: dict[str, Any]) -> set[str]:
+    """What was inspected, not whether a claim about the result is true."""
+    if not data or data.get("errors") or data.get("blocked"):
+        return set()
+    # An executed command can truthfully be reported as run even if tests failed.
+    if name == "terminal":
+        if type(data.get("exit_code")) is not int or data.get("error"):
+            return set()
+        command = str(args.get("command") or data.get("command") or "")
+        kinds = {"terminal"}
+        for segment in _checked_shell_segments(command):
+            exe = Path(segment[0].replace("\\", "/")).stem.lower()
+            if exe in {"grep", "rg", "ripgrep", "select-string"}:
+                kinds.add("grep")
+            if exe in {"jest", "vitest", "ctest"} or segment[1:3] == ["-m", "unittest"]:
+                kinds.add("test")
+        checks = classify_command(command)["deliverables"]
+        if "pytest" in checks:
+            kinds.add("pytest")
+        if any(label.endswith("test") for label in checks):
+            kinds.add("test")
+        return kinds
+    if receipt_failed(data):
+        return set()
+    if name == "read_archive" and data.get("mode") == "transcript":
+        if isinstance(data.get("matches"), list) or isinstance(data.get("turns"), list):
+            return {"transcript"}
+        return set()
+    if name == "web_fetch":
+        if not str(data.get("content") or "").strip():
+            return set()
+        kinds = {"web_fetch"}
+        if re.match(r"^https?://(?:learn|msdn)\.microsoft\.com(?:/|$)", str(data.get("url")), re.I):
+            kinds.add("ms_learn")
+        return kinds
+    if name == "web_search":
+        if not isinstance(data.get("results"), list):
+            return set()
+        return {"web_search", "ms_search"} if "ms_learn" in (data.get("sources") or []) else {"web_search"}
+    if name == "read_file" and "files" in data:
+        files = data.get("files")
+        if not isinstance(files, list) or not any(
+            isinstance(f, dict) and "content" in f and not receipt_failed(f) for f in files
+        ):
+            return set()
+    if name == "code_mode":
+        kinds = {name}
+        if data.get("files_read"):
+            kinds.add("read_file")
+        runs = data.get("commands_run")
+        for run in runs if isinstance(runs, list) else []:
+            if isinstance(run, dict):
+                kinds.update(_receipt_kinds("terminal", run, run))
+        return kinds
+    return {name}
+
+
+def _claim_supported(claim: str, kinds: set[str]) -> bool:
+    """Require a matching receipt class for common unambiguous action claims."""
+    text = claim.lower()
+    if re.match(r"(?:grep|rg|ripgrep)\b", text.lstrip(" #*\t")):
+        return "grep" in kinds
+    if re.search(r"\b(?:transcript|conversation|chat\s+history)\b", text):
+        return "transcript" in kinds or ("grepped" in text and "grep" in kinds)
+    if re.search(r"\b(?:microsoft\s+learn|msdn)\b", text):
+        return "ms_learn" in kinds or ("searched" in text and "ms_search" in kinds)
+    if re.search(r"\bweb_fetch\b", text):
+        return "web_fetch" in kinds
+    if re.search(r"\bweb_search\b", text):
+        return "web_search" in kinds
+    if re.search(r"\b(?:docs?|documentation)\b", text):
+        sources = {"web_fetch", "read_file", "web_inspect"}
+        if "searched" in text:
+            sources.update({"search_files", "web_search", "grep"})
+        return bool(kinds & sources)
+    if "pytest" in text:
+        return "pytest" in kinds
+    if re.search(r"\btests?\b", text):
+        return "test" in kinds
+    if re.search(r"\b(?:grepped|grep|ripgrep|rg)\b", text):
+        return bool(kinds & {"grep", "search_files"})
+    if re.search(r"\b(?:command|shell|terminal|powershell|git|python|script)\b", text):
+        return "terminal" in kinds or ("script" in text and "code_mode" in kinds)
+    if re.search(r"\b(?:files?|repo|codebase|source)\b", text):
+        return bool(kinds & {"read_file", "search_files", "code_mode", "terminal"})
+    return bool(kinds)
+
+
 _FENCED_BLOCK_RE = re.compile(r"```[\s\S]*?```")
 _BLOCKQUOTE_LINE_RE = re.compile(r"(?m)^\s*>.*$")
 _NEGATION_PREFIX_RE = re.compile(
@@ -1909,8 +2004,10 @@ _NEGATION_PREFIX_RE = re.compile(
 )
 _FABRICATED_EXEC_RE = re.compile(
     r"(?:"
-    r"\bi(?:'ve|’ve|\s+have)?\s+(?:just\s+)?(?:"
-    r"grepped|"
+    r"(?m:^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*)?(?:grep|rg|ripgrep)\s+"
+    r"(?:results?|output|(?:of|across)\s+[^:\n]{1,80})\s*:)|"
+    r"\bi(?:'ve|’ve|\s+have)?\s+(?:(?:just|actually)\s+)?(?:"
+    r"grepped(?:\s+(?:the\s+)?(?:transcript|conversation|chat\s+history))?|"
     r"(?:ran|executed)\s+(?:a\s+|the\s+|an\s+)?(?:grep|rg|ripgrep|search|command|script|test|pytest|probe|check|query|shell|powershell|python|git)|"
     r"(?:searched|checked|inspected|queried|read|fetched)\s+(?:the\s+|your\s+|my\s+)?(?:logs?|transcript|conversation|chat\s+history|files?|codebase|source|repo|docs?|documentation|output|microsoft\s+learn|msdn)|"
     r"verified\s+(?:this\s+|it\s+)?(?:by\s+running|via\s+(?:grep|terminal|shell|code|probe|web_fetch|web_search|docs?)|with\s+(?:a\s+)?(?:grep|command|probe|test|script))"
@@ -1928,15 +2025,43 @@ _FALSE_TRUNCATION_RE = re.compile(
     r")\b",
     re.I,
 )
-_TRUNCATION_NEGATION_RE = re.compile(
-    r"\b(?:no|not|never|wasn['’]t|was\s+not|hasn['’]t|has\s+not|without|zero)\s+(?:context\s+)?(?:truncation|compaction|truncated|compacted)\b",
-    re.I,
+_ATTRIBUTION_RE = re.compile(
+    r"\b(?P<speaker>you|your|I|my)\s+(?:"
+    r"(?P<when>earlier|previously|first|originally|previous|original)\s+"
+    r"(?:said|wrote|asked|stated|correction|message|reply|question|words)(?:\s+was)?"
+    r"|(?:said|wrote|asked|stated)\s+(?P<after>earlier|previously|first|originally))"
+    r"\s*[:,]?\s*[\"“](?P<quote>[^\"”\n]{3,500})[\"”]", re.I,
 )
 
 
-def check_fabricated_evidence_claim(reply_text: str, tracker: TurnEvidenceTracker) -> Optional[str]:
-    """One-shot pre-finish guard catching fabricated tool executions or unsupported compaction excuses."""
-    if not prefinish_gate_enabled() or tracker.evidence_claim_gate_fired:
+def _quote_issue(prose: str, prior_turns: tuple[dict[str, Any], ...], compactions: int) -> str:
+    """Recognize explicit historical attributions. A retained occurrence does not prove authorship."""
+    for match in _ATTRIBUTION_RE.finditer(prose):
+        role = "user" if match["speaker"].lower() in {"you", "your"} else "assistant"
+        phrase = match["quote"]
+        first = (match["when"] or match["after"]).lower() in {"first", "originally", "original"}
+        if first and (compactions or (prior_turns and prior_turns[0].get("turn", 1) > 1)):
+            return "The retained history may be incomplete. Avoid claiming who used the phrase first."
+        for entry in prior_turns:
+            if phrase in entry.get("text", ""):
+                if entry.get("role") == role:
+                    break
+                if first:
+                    return "The earliest retained occurrence is from the other speaker. Check the original turn."
+            if first and entry.get("clipped"):
+                return "A prior message is clipped. Avoid attributing the first use of this phrase."
+        else:
+            return ("The attributed quotation is missing from that speaker's retained earlier turns. "
+                    "Check the speaker or remove the quotation. An incomplete history cannot prove absence.")
+    return ""
+
+
+def check_fabricated_evidence_claim(
+    reply_text: str, tracker: TurnEvidenceTracker, *,
+    prior_turns: tuple[dict[str, Any], ...] = (),
+) -> Optional[str]:
+    """Default to one nudge. Strict callers recheck and own the retry limit."""
+    if not prefinish_gate_enabled() or (tracker.evidence_claim_gate_fired and not tracker.strict_evidence):
         return None
     raw = (reply_text or "").strip()
     if not raw:
@@ -1948,27 +2073,38 @@ def check_fabricated_evidence_claim(reply_text: str, tracker: TurnEvidenceTracke
 
     reasons: list[str] = []
 
-    if not (tracker.tool_calls_run & _EVIDENCE_TOOL_NAMES):
-        for m in _FABRICATED_EXEC_RE.finditer(prose):
-            prefix = prose[max(0, m.start() - 40) : m.start()]
-            if _NEGATION_PREFIX_RE.search(prefix):
+    # Avoid treating the content of a historical quotation as a new action claim.
+    actions = _ATTRIBUTION_RE.sub("", prose) if tracker.strict_evidence else prose
+    for m in _FABRICATED_EXEC_RE.finditer(actions):
+        prefix = actions[max(0, m.start() - 40) : m.start()]
+        if _NEGATION_PREFIX_RE.search(prefix) or _claim_supported(m.group(0), tracker.evidence_kinds):
+            continue
+        detail = ("no matching tool result was recorded"
+                  if tracker.tool_calls_run & _EVIDENCE_TOOL_NAMES
+                  else "ZERO inspection/search/command tools were executed")
+        reasons.append(
+            f"Your draft states {m.group(0)!r}, but {detail} in this turn. "
+            "Check the relevant source if permitted, describe any failed attempt accurately, "
+            "or retract the unsupported claim. Do not infer success from an unrelated tool."
+        )
+        break
+
+    if tracker.strict_evidence:
+        issue = _quote_issue(prose, prior_turns, tracker.session_compactions)
+        if issue:
+            reasons.append(issue)
+
+    if int(tracker.session_compactions or 0) == 0:
+        for tm in _FALSE_TRUNCATION_RE.finditer(actions):
+            prefix = actions[max(0, tm.start() - 40) : tm.start()]
+            if _NEGATION_PREFIX_RE.search(prefix) or re.search(r"\b(?:no|not|zero|without)\s+$", prefix, re.I):
                 continue
             reasons.append(
-                f"Your draft states {m.group(0)!r}, but ZERO inspection/search/command tools were executed in this turn. "
-                "Either invoke the real tool now to verify, or retract the claim and clearly label what is unverified memory vs. observed evidence."
+                f"Your draft cites {tm.group(0)!r}, but Darkwing recorded `compacted=0`. "
+                "This count tracks session compaction only. Use `read_archive(mode='transcript', query=...)` "
+                "to check earlier wording, or retract the unsupported explanation."
             )
             break
-
-    if int(tracker.session_compactions or 0) == 0 and not _TRUNCATION_NEGATION_RE.search(prose):
-        tm = _FALSE_TRUNCATION_RE.search(prose)
-        if tm is not None:
-            prefix = prose[max(0, tm.start() - 32) : tm.start()]
-            if not _NEGATION_PREFIX_RE.search(prefix):
-                reasons.append(
-                    f"Your draft blames context truncation/compaction ({tm.group(0)!r}), but `compacted=0` in this session "
-                    "(no conversation compaction has occurred). Use `read_archive(mode='transcript', query=...)` to verify exact earlier quotes, "
-                    "or retract the unsupported truncation diagnosis."
-                )
 
     if not reasons:
         return None

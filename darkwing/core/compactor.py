@@ -36,8 +36,11 @@ _INTERNAL_USER_PREFIXES = (
     "[Host Provenance Contract Audit",
     "[Fresh-Context Bug Audit",
     "[Pre-finish check:",
+    "[Pre-Finish Verification Gate]",
+    "[Evidence Verification Gate]",
     "[Background process finished]",
     "[Background job completed]",
+    "[Harness System Event",
 )
 
 

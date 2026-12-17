@@ -48,7 +48,7 @@ from darkwing.core.prompt_builder import (
     luna_handoff_prompt,
     qwen_handoff_prompt,
 )
-from darkwing.core.sessions import SessionConflictError, SessionStore
+from darkwing.core.sessions import COMPACTION_HEADERS, SessionConflictError, SessionStore, history_text, is_rejected_draft
 from darkwing.core.skills import discover_skills
 from darkwing.core.verifier import (
     SPEC_FIRST_PROTOCOL_BLOCK,
@@ -60,6 +60,7 @@ from darkwing.core.verifier import (
     format_wall_clock_footer,
     is_greenfield_build,
     missing_prompt_deliverables,
+    prefinish_gate_enabled,
     run_fresh_verifier,
     should_run_fresh_audit,
 )
@@ -484,7 +485,8 @@ class DarkwingAgent:
         if not clean:
             return
         self._verbatim_turns.append({
-            "turn": len(self._verbatim_turns) + 1,
+            "turn": self._verbatim_turns[-1]["turn"] + 1 if self._verbatim_turns else 1,
+            "clipped": len(clean) > 8000,
             "role": role,
             "text": clean[:8000],
         })
@@ -494,33 +496,17 @@ class DarkwingAgent:
     def _hydrate_verbatim_from_messages(self, msgs: list[dict[str, Any]]) -> None:
         self._verbatim_turns = []
         compacted_markers = 0
-        for m in msgs:
-            if not isinstance(m, dict):
+        for idx, m in enumerate(msgs):
+            if not isinstance(m, dict) or m.get("role") not in ("user", "assistant"):
                 continue
-            role = str(m.get("role") or "")
-            raw_c = m.get("content")
-            if isinstance(raw_c, list):
-                txt = "\n".join(
-                    str(p.get("text") or "")
-                    for p in raw_c
-                    if isinstance(p, dict) and p.get("type") == "text"
-                ).strip()
-            else:
-                txt = str(raw_c or "").strip()
-            if not txt:
+            if m.get("tool_calls") or is_rejected_draft(msgs, idx):
                 continue
-            if "[Compacted earlier session context" in txt or "[Compacted conversation summary" in txt:
+            txt = history_text(m)
+            if m["role"] == "user" and txt.startswith(COMPACTION_HEADERS):
                 compacted_markers += 1
                 continue
-            if role in ("user", "assistant") and not txt.startswith((
-                "[system_nudge:",
-                "[Pre-Finish",
-                "[Evidence Verification",
-                "[Background Job",
-                "[Background job",
-                "[Harness System Event",
-            )):
-                self._record_verbatim_turn(role, txt)
+            if txt:
+                self._record_verbatim_turn(m["role"], txt)
         self._session_compactions = compacted_markers
 
     def _get_transcript_snapshot(self) -> tuple[list[dict[str, Any]], int]:
@@ -1274,7 +1260,9 @@ class DarkwingAgent:
             # Don't stream an unsupported completion before the evidence gate
             # has reviewed it. Tool activity and reasoning still stream live.
             tracker = self._last_turn_tracker
-            hold_reply = bool(tracker and (tracker.reply_constraint or tracker.reply_gap() or tracker.pages.findings))
+            hold_reply = bool(tracker and (
+                tracker.strict_evidence or tracker.reply_constraint or tracker.reply_gap() or tracker.pages.findings
+            ))
             try:
                 for chunk in stream:
                     if cancel_event.is_set():
@@ -1451,6 +1439,9 @@ class DarkwingAgent:
             session_compactions=self._session_compactions,
         )
         tracker.pages.prior = self._open_pages.copy()
+        tracker.strict_evidence = prefinish_gate_enabled() and env_flag("DARKWING_STRICT_EVIDENCE", False)
+        # Freeze references before the question itself can supply a purported earlier quote.
+        prior_turns = tuple(self._verbatim_turns) if tracker.strict_evidence else ()
         self._record_verbatim_turn("user", user_message)
         adaptive_tools = (
             env_flag("DARKWING_INLINE_ANSWERS", False) and is_loopback_primary
@@ -1844,7 +1835,7 @@ class DarkwingAgent:
                     # User switched to a new/different session mid-reply: keep this reply ONLY in its original session!
                     stats["cancelled"] = True
                     stats["session_switched"] = True
-                    partial = tracker.checked_reply(str(assistant_msg.get("content") or "").strip(), complete=False)
+                    partial = "" if tracker.strict_evidence else tracker.checked_reply(str(assistant_msg.get("content") or "").strip(), complete=False)
                     if usage.get("held_reply") and partial and self.on_token is not None:
                         self.on_token(partial)
                     final_response = partial or "[Cancelled by session switch]"
@@ -1853,7 +1844,7 @@ class DarkwingAgent:
 
                 if self._cancel_event.is_set():
                     stats["cancelled"] = True
-                    partial = tracker.checked_reply(str(assistant_msg.get("content") or "").strip(), complete=False)
+                    partial = "" if tracker.strict_evidence else tracker.checked_reply(str(assistant_msg.get("content") or "").strip(), complete=False)
                     if usage.get("held_reply") and partial and self.on_token is not None:
                         self.on_token(partial)
                     final_response = (partial + "\n[Cancelled by user]").strip()
@@ -2017,16 +2008,25 @@ class DarkwingAgent:
                                 verifying = True
                             turn_msgs.append({"role": "user", "content": gate_nudge})
                             continue
-                        if not scope:
-                            tracker.session_compactions = self._session_compactions
-                            claim_nudge = check_fabricated_evidence_claim(
-                                str(assistant_msg.get("content") or ""),
-                                tracker,
-                            )
-                            if claim_nudge:
-                                stats["evidence_claim_gate_triggered"] = True
+                    retry_allowed = limit_iters <= 0 or iteration < limit_iters
+                    if tracker.strict_evidence or (retry_allowed and not scope):
+                        tracker.session_compactions = self._session_compactions
+                        already_retried = tracker.evidence_claim_gate_fired
+                        claim_nudge = check_fabricated_evidence_claim(
+                            str(assistant_msg.get("content") or ""), tracker, prior_turns=prior_turns,
+                        )
+                        if claim_nudge:
+                            stats["evidence_claim_gate_triggered"] = True
+                            if retry_allowed and not already_retried:
                                 turn_msgs.append({"role": "user", "content": claim_nudge})
                                 continue
+                            # Strict mode never spends an unbounded number of model calls.
+                            stats["evidence_claim_withheld"] = True
+                            assistant_msg["content"] = (
+                                "Darkwing withheld this draft because a claim about a tool, "
+                                "quotation or context history could not be verified."
+                            )
+                            last_turn_text = assistant_msg["content"]
                     # Epistemic Auto-Trigger (Exp I): fire 1 contract audit ONLY if unresolved host-provenance warnings remain
                     if (
                         self._host_provenance_active()
@@ -2162,7 +2162,7 @@ class DarkwingAgent:
                     verifying = False
 
                 # Surface any 1-sentence interim status note emitted alongside tool calls even when hold_reply is active
-                if usage.get("held_reply") and self.on_token is not None and not self._cancel_event.is_set():
+                if not tracker.strict_evidence and usage.get("held_reply") and self.on_token is not None and not self._cancel_event.is_set():
                     interim_txt = str(assistant_msg.get("content") or "").strip()
                     if interim_txt:
                         self.on_token(interim_txt)
@@ -2580,7 +2580,7 @@ class DarkwingAgent:
             else:
                 stats["max_iterations_reached"] = True
                 note = f"[Stopped after reaching max_iterations={limit_iters}. Send another message to continue or adjust strategy.]"
-                last_turn_text = tracker.checked_reply(last_turn_text, complete=False)
+                last_turn_text = "" if tracker.strict_evidence else tracker.checked_reply(last_turn_text, complete=False)
                 final_response = f"{last_turn_text}\n\n{note}" if last_turn_text else note
         except Exception as exc:
             error_msg = str(exc)
