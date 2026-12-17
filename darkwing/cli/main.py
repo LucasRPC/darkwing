@@ -1694,13 +1694,13 @@ def _run_repl(
                 if rest == "on":
                     os.environ["DARKWING_WEB_FETCH"] = "1"
                     _persist_feature("web_fetch", True)
-                    ui.success("Opt-in web_fetch enabled & saved (still blocked under [local-only] or DARKWING_LOCAL_ONLY=1).")
+                    ui.success("Opt-in web_search + web_fetch enabled & saved (still blocked under [local-only] or DARKWING_LOCAL_ONLY=1).")
                 elif rest == "off":
                     os.environ["DARKWING_WEB_FETCH"] = "0"
                     _persist_feature("web_fetch", False)
-                    ui.warn("web_fetch disabled & saved (air-gapped local mode).")
+                    ui.warn("web_search + web_fetch disabled & saved (air-gapped local mode).")
                 else:
-                    ui.info(f"web_fetch is currently {'ON' if _env_on('DARKWING_WEB_FETCH') else 'OFF'}. Use /web on or /web off.")
+                    ui.info(f"web_search + web_fetch is currently {'ON' if _env_on('DARKWING_WEB_FETCH') else 'OFF'}. Use /web on or /web off.")
                 continue
 
             if low == "/permissions" or low.startswith("/permissions ") or low == "/perm" or low.startswith("/perm "):

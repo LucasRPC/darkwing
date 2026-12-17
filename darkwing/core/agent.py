@@ -54,6 +54,7 @@ from darkwing.core.verifier import (
     SPEC_FIRST_PROTOCOL_BLOCK,
     TurnEvidenceTracker,
     auto_verify_enabled,
+    check_fabricated_evidence_claim,
     check_pre_finish_gate,
     format_live_hud_footer,
     format_wall_clock_footer,
@@ -452,6 +453,7 @@ class DarkwingAgent:
             mmu=self.mmu,
             forensic_runner=_run_forensic,
             llm_query_fn=_run_rlm_subquery,
+            transcript_getter=self._get_transcript_snapshot,
         )
         if self.mmu is not None:
             self.mmu.hydrate_blobs_into(self.registry.code_kernel._ns)
@@ -474,6 +476,48 @@ class DarkwingAgent:
         self._last_user_prompt: str = ""
         self._last_reply: str = ""
         self._tainted_local_only: bool = False
+        self._session_compactions: int = 0
+        self._verbatim_turns: list[dict[str, Any]] = []
+
+    def _record_verbatim_turn(self, role: str, text: str) -> None:
+        clean = (text or "").strip()
+        if not clean:
+            return
+        self._verbatim_turns.append({
+            "turn": len(self._verbatim_turns) + 1,
+            "role": role,
+            "text": clean[:8000],
+        })
+        if len(self._verbatim_turns) > 500:
+            self._verbatim_turns = self._verbatim_turns[-500:]
+
+    def _hydrate_verbatim_from_messages(self, msgs: list[dict[str, Any]]) -> None:
+        self._verbatim_turns = []
+        compacted_markers = 0
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role") or "")
+            raw_c = m.get("content")
+            if isinstance(raw_c, list):
+                txt = "\n".join(
+                    str(p.get("text") or "")
+                    for p in raw_c
+                    if isinstance(p, dict) and p.get("type") == "text"
+                ).strip()
+            else:
+                txt = str(raw_c or "").strip()
+            if not txt:
+                continue
+            if "[Compacted earlier session context" in txt or "[Compacted conversation summary" in txt:
+                compacted_markers += 1
+                continue
+            if role in ("user", "assistant") and not txt.startswith(("[system_nudge:", "[Pre-Finish", "[Evidence Verification", "[Background Job")):
+                self._record_verbatim_turn(role, txt)
+        self._session_compactions = compacted_markers
+
+    def _get_transcript_snapshot(self) -> tuple[list[dict[str, Any]], int]:
+        return list(self._verbatim_turns), int(self._session_compactions)
 
     def switch_backend(
         self,
@@ -697,6 +741,8 @@ class DarkwingAgent:
         self.settings.session_id = f"dw_{uuid.uuid4().hex[:12]}"
         self._session_revision = 0
         self._session_base_len = 0
+        self._session_compactions = 0
+        self._verbatim_turns = []
         self._reset_turn_context()
         self._switch_archive_store(self.settings.session_id)
         if self.mmu is not None:
@@ -738,6 +784,7 @@ class DarkwingAgent:
         self.messages = msgs
         self._session_revision = rev
         self._session_base_len = len(self.messages)
+        self._hydrate_verbatim_from_messages(self.messages)
         self._reset_turn_context()
         self._open_pages = open_pages
         if saved_cwd:
@@ -849,6 +896,7 @@ class DarkwingAgent:
         )
         if res.compacted:
             self.messages = res.messages
+            self._session_compactions += 1
         out = {
             "compacted": res.compacted,
             "removed_count": res.removed_count,
@@ -961,6 +1009,9 @@ class DarkwingAgent:
                     msgs[:] = res.messages
                     self._last_actual_prompt_tokens = 0
                     stats["compactions"] += 1
+                    self._session_compactions += 1
+                    if self._last_turn_tracker is not None:
+                        self._last_turn_tracker.session_compactions = self._session_compactions
         return msgs
 
     def _call_model(
@@ -1387,8 +1438,13 @@ class DarkwingAgent:
             )
             and is_greenfield_build(self.cwd, user_message)
         )
-        tracker = TurnEvidenceTracker(cwd=self.cwd, user_prompt=user_message)
+        tracker = TurnEvidenceTracker(
+            cwd=self.cwd,
+            user_prompt=user_message,
+            session_compactions=self._session_compactions,
+        )
         tracker.pages.prior = self._open_pages.copy()
+        self._record_verbatim_turn("user", user_message)
         adaptive_tools = (
             env_flag("DARKWING_INLINE_ANSWERS", False) and is_loopback_primary
             and is_qwen4_model(self.settings.model) and not hybrid_router_enabled()
@@ -1506,6 +1562,7 @@ class DarkwingAgent:
                 injected += 1
                 stats["steered_messages"] = int(stats.get("steered_messages") or 0) + 1
                 tracker.steer(steer_text)
+                self._record_verbatim_turn("user", steer_text)
                 if scope:
                     scope = inline_prompt = None
                     tools = self.registry.active_schemas()
@@ -1712,6 +1769,8 @@ class DarkwingAgent:
                                 self._last_actual_prompt_tokens = 0
                                 clamped_max_tokens = None
                                 stats["compactions"] += 1
+                                self._session_compactions += 1
+                                tracker.session_compactions = self._session_compactions
                                 full_messages = _rebuild_full_messages()
                                 continue
                             raise
@@ -1951,6 +2010,16 @@ class DarkwingAgent:
                                 verifying = True
                             turn_msgs.append({"role": "user", "content": gate_nudge})
                             continue
+                        if not scope:
+                            tracker.session_compactions = self._session_compactions
+                            claim_nudge = check_fabricated_evidence_claim(
+                                str(assistant_msg.get("content") or ""),
+                                tracker,
+                            )
+                            if claim_nudge:
+                                stats["evidence_claim_gate_triggered"] = True
+                                turn_msgs.append({"role": "user", "content": claim_nudge})
+                                continue
                     # Epistemic Auto-Trigger (Exp I): fire 1 contract audit ONLY if unresolved host-provenance warnings remain
                     if (
                         self._host_provenance_active()
@@ -2552,6 +2621,8 @@ class DarkwingAgent:
             stats["verification_gap"] = gap
         if still_same_session:
             self._last_reply = final_response
+            if final_response and not stats["cancelled"] and not error_msg:
+                self._record_verbatim_turn("assistant", final_response)
             if (
                 not error_msg
                 and not stats["cancelled"]

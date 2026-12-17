@@ -940,7 +940,10 @@ class TurnEvidenceTracker:
     previous_cancelled: bool = False
     goal_note: str = ""
     _browser_repeats: dict[tuple, int] = field(default_factory=dict)
+    tool_calls_run: set[str] = field(default_factory=set)
+    session_compactions: int = 0
     gate_fired: bool = False
+    evidence_claim_gate_fired: bool = False
 
     reply_constraint: ReplyConstraint | None = field(default=None, init=False)
     reply_status: str = field(default="", init=False)
@@ -1433,6 +1436,8 @@ class TurnEvidenceTracker:
 
     def record_tool_result(self, tool_name: str, args: dict[str, Any], result_str: str) -> Optional[str]:
         """Update evidence state and return an optional semantic loop-breaker warning."""
+        if tool_name:
+            self.tool_calls_run.add(tool_name)
         self.last_write_paths.clear()
         self._progress_note = ""
         self.strategy_note = ""
@@ -1765,6 +1770,7 @@ def format_live_hud_footer(
         kv_pct = int(round((cached_tokens / prompt_tokens) * 100.0))
         parts.append(f"kv={kv_pct}%")
     parts.append(f"iter={iteration}/{max_iterations}" if max_iterations > 0 else f"iter={iteration}")
+    parts.append(f"compacted={max(0, int(tracker.session_compactions))}")
     if tracker.edited_files:
         shown = ",".join(tracker.edited_files[-4:])
         parts.append(f"edited={shown}")
@@ -1873,6 +1879,97 @@ def check_pre_finish_gate(tracker: TurnEvidenceTracker) -> Optional[str]:
 
     tracker.gate_fired = True
     return "[Pre-Finish Verification Gate]\n" + "\n".join(f"- {r}" for r in reasons)
+
+
+_EVIDENCE_TOOL_NAMES = frozenset({
+    "terminal",
+    "search_files",
+    "read_file",
+    "code_mode",
+    "read_archive",
+    "web_fetch",
+    "web_search",
+    "web_inspect",
+    "view_image",
+    "forensic_audit",
+    "process_manage",
+})
+_FENCED_BLOCK_RE = re.compile(r"```[\s\S]*?```")
+_BLOCKQUOTE_LINE_RE = re.compile(r"(?m)^\s*>.*$")
+_NEGATION_PREFIX_RE = re.compile(
+    r"\b(?:did\s+not|didn['’]t|have\s+not|haven['’]t|never|cannot|can['’]t|"
+    r"would(?:n['’]t)?|could(?:n['’]t)?|should(?:n['’]t)?|will|won['’]t|"
+    r"let\s+me|going\s+to|without|before\s+i|if\s+i|instead\s+of|not\s+yet)\s+$",
+    re.I,
+)
+_FABRICATED_EXEC_RE = re.compile(
+    r"(?:"
+    r"\bi(?:'ve|’ve|\s+have)?\s+(?:just\s+)?(?:"
+    r"grepped|"
+    r"(?:ran|executed)\s+(?:a\s+|the\s+|an\s+)?(?:grep|rg|ripgrep|search|command|script|test|pytest|probe|check|query|shell|powershell|python|git)|"
+    r"(?:searched|checked|inspected|queried|read|fetched)\s+(?:the\s+|your\s+|my\s+)?(?:logs?|transcript|conversation|chat\s+history|files?|codebase|source|repo|docs?|documentation|output|microsoft\s+learn|msdn)|"
+    r"verified\s+(?:this\s+|it\s+)?(?:by\s+running|via\s+(?:grep|terminal|shell|code|probe|web_fetch|web_search|docs?)|with\s+(?:a\s+)?(?:grep|command|probe|test|script))"
+    r")|"
+    r"\bmy\s+(?:grep|ripgrep|search|command|probe|check|test\s+run)\s+(?:returned|showed|found|confirmed|matched|printed|output)\b"
+    r")",
+    re.I,
+)
+_FALSE_TRUNCATION_RE = re.compile(
+    r"\b(?:"
+    r"(?:my\s+|the\s+)?context\s+(?:was|got|has\s+been)\s+(?:truncated|compacted|cut\s+off|pruned|dropped)|"
+    r"context\s+(?:truncation|compaction)\s+(?:occurred|happened|dropped|removed|cut|wiped|stripped)|"
+    r"(?:lost|dropped|missing)\s+(?:that|those|earlier|previous)\s+(?:messages?|quotes?|turns?|lines?|context)\s+(?:due\s+to|from|to)\s+(?:context\s+)?(?:truncation|compaction)|"
+    r"(?:was|got)\s+(?:truncated|compacted)\s+(?:out\s+of|from)\s+(?:my\s+|the\s+)?context"
+    r")\b",
+    re.I,
+)
+_TRUNCATION_NEGATION_RE = re.compile(
+    r"\b(?:no|not|never|wasn['’]t|was\s+not|hasn['’]t|has\s+not|without|zero)\s+(?:context\s+)?(?:truncation|compaction|truncated|compacted)\b",
+    re.I,
+)
+
+
+def check_fabricated_evidence_claim(reply_text: str, tracker: TurnEvidenceTracker) -> Optional[str]:
+    """One-shot pre-finish guard catching fabricated tool executions or unsupported compaction excuses."""
+    if not prefinish_gate_enabled() or tracker.evidence_claim_gate_fired:
+        return None
+    raw = (reply_text or "").strip()
+    if not raw:
+        return None
+
+    prose = _BLOCKQUOTE_LINE_RE.sub("", _FENCED_BLOCK_RE.sub("", raw))
+    if not prose.strip():
+        return None
+
+    reasons: list[str] = []
+
+    if not (tracker.tool_calls_run & _EVIDENCE_TOOL_NAMES):
+        for m in _FABRICATED_EXEC_RE.finditer(prose):
+            prefix = prose[max(0, m.start() - 40) : m.start()]
+            if _NEGATION_PREFIX_RE.search(prefix):
+                continue
+            reasons.append(
+                f"Your draft states {m.group(0)!r}, but ZERO inspection/search/command tools were executed in this turn. "
+                "Either invoke the real tool now to verify, or retract the claim and clearly label what is unverified memory vs. observed evidence."
+            )
+            break
+
+    if int(tracker.session_compactions or 0) == 0 and not _TRUNCATION_NEGATION_RE.search(prose):
+        tm = _FALSE_TRUNCATION_RE.search(prose)
+        if tm is not None:
+            prefix = prose[max(0, tm.start() - 32) : tm.start()]
+            if not _NEGATION_PREFIX_RE.search(prefix):
+                reasons.append(
+                    f"Your draft blames context truncation/compaction ({tm.group(0)!r}), but `compacted=0` in this session "
+                    "(no conversation compaction has occurred). Use `read_archive(mode='transcript', query=...)` to verify exact earlier quotes, "
+                    "or retract the unsupported truncation diagnosis."
+                )
+
+    if not reasons:
+        return None
+
+    tracker.evidence_claim_gate_fired = True
+    return "[Evidence Verification Gate]\n" + "\n".join(f"- {r}" for r in reasons)
 
 
 def read_immutable_review_rubric(cwd: str) -> tuple[str, str]:

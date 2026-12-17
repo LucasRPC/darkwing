@@ -3,9 +3,68 @@
 from __future__ import annotations
 
 import json
-from typing import Optional
+from typing import Any, Callable, Optional
 
 from darkwing.core.epoch_archive import EpochArchiveStore
+
+
+def _search_transcript(
+    transcript_entries: list[dict[str, Any]],
+    *,
+    query: str = "",
+    limit: int = 20,
+    compactions: int = 0,
+) -> dict[str, Any]:
+    """Search or list verbatim user/assistant turns from the current session."""
+    q = (query or "").strip()
+    lim = max(1, min(int(limit or 20), 40))
+    total = len(transcript_entries)
+    if not q:
+        recent = transcript_entries[-lim:]
+        turns = [
+            {
+                "turn": int(e.get("turn", idx + 1)),
+                "role": str(e.get("role") or ""),
+                "preview": str(e.get("text") or "")[:300],
+            }
+            for idx, e in enumerate(recent, start=max(0, total - len(recent)))
+        ]
+        return {
+            "mode": "transcript",
+            "total_turns": total,
+            "compactions": int(compactions),
+            "turns": turns,
+        }
+
+    q_low = q.lower()
+    matches: list[dict[str, Any]] = []
+    for idx, entry in enumerate(transcript_entries):
+        text = str(entry.get("text") or "")
+        pos = text.lower().find(q_low)
+        if pos < 0:
+            continue
+        start = max(0, pos - 140)
+        end = min(len(text), pos + len(q) + 220)
+        snippet = text[start:end]
+        if start > 0:
+            snippet = "…" + snippet
+        if end < len(text):
+            snippet = snippet + "…"
+        matches.append({
+            "turn": int(entry.get("turn", idx + 1)),
+            "role": str(entry.get("role") or ""),
+            "snippet": snippet,
+        })
+        if len(matches) >= lim:
+            break
+    return {
+        "mode": "transcript",
+        "query": q,
+        "total_turns": total,
+        "compactions": int(compactions),
+        "match_count": len(matches),
+        "matches": matches,
+    }
 
 
 def read_archive_tool(
@@ -19,10 +78,21 @@ def read_archive_tool(
     start_line: Optional[int] = None,
     max_lines: Optional[int] = None,
     before: Optional[int] = None,
+    transcript_getter: Optional[Callable[[], tuple[list[dict[str, Any]], int]]] = None,
 ) -> str:
+    m = (mode or "read").strip().lower()
+    if m == "transcript":
+        if transcript_getter is None:
+            return json.dumps({"error": "Session transcript lookup is not available in this context."})
+        entries, compactions = transcript_getter()
+        # Default read_archive limit is 4000 (chars); cap transcript hits sensibly.
+        t_limit = 20 if int(limit or 0) >= 200 else max(1, int(limit or 20))
+        return json.dumps(
+            _search_transcript(entries, query=query, limit=t_limit, compactions=compactions),
+            ensure_ascii=False,
+        )
     if store is None:
         return json.dumps({"error": "Session archive is not initialized"})
-    m = (mode or "read").strip().lower()
     if m == "locate":
         if digest:
             return json.dumps({"error": "Use mode='search' to restrict the lookup to the supplied digest."})

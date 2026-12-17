@@ -28,7 +28,7 @@ from darkwing.tools.terminal_tool import TerminalManager
 from darkwing.tools.todo_tool import TodoTracker
 from darkwing.tools.turn_undo import TurnUndoManager
 from darkwing.tools.view_image import view_image_tool
-from darkwing.tools.web_fetch import web_fetch_tool
+from darkwing.tools.web_fetch import web_fetch_enabled, web_fetch_tool, web_search_tool
 from darkwing.tools.web_inspect import web_inspect_tool
 
 
@@ -181,11 +181,11 @@ ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     ),
     "read_archive": _tool_def(
         "read_archive",
-        "Find archived outputs in the current session by literal text with mode='locate' when the digest is unknown. Read (by 1-indexed start_line/max_lines or char offset/limit) or search a known digest.",
+        "Find archived outputs in the current session by literal text with mode='locate' when the digest is unknown, search verbatim earlier conversation turns/quotes with mode='transcript', or read/search a known digest.",
         {
-            "mode": {"type": "string", "enum": ["read", "search", "list", "locate"]},
+            "mode": {"type": "string", "enum": ["read", "search", "list", "locate", "transcript"]},
             "digest": {"type": "string", "description": "Full or 12-char digest prefix."},
-            "query": {"type": "string", "description": "Literal substring. Locate is case-sensitive; search within one digest is case-insensitive."},
+            "query": {"type": "string", "description": "Literal substring. Locate is case-sensitive; search and transcript lookup are case-insensitive."},
             "before": {"type": "integer", "description": "For locate, continue with next_before until complete is true."},
             "start_line": {"type": "integer", "description": "1-indexed starting line number for line-based mode='read'."},
             "max_lines": {"type": "integer", "description": "Max lines to return for line-based mode='read' (default 200, capped at 24 KB)."},
@@ -247,6 +247,21 @@ ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "max_chars": {"type": "integer", "description": "Max inline characters (default 12000)."},
         },
         required=["url"],
+    ),
+    "web_search": _tool_def(
+        "web_search",
+        "Opt-in authoritative documentation search across Microsoft Learn, MDN, StackOverflow, Wikipedia (and Brave if BRAVE_API_KEY is set). Disabled unless DARKWING_WEB_FETCH=1 or /web on; blocked under [local-only]. Follow up with web_fetch(url=...) to read exact docs.",
+        {
+            "query": {"type": "string", "description": "Documentation search query (e.g. 'VirtualAlloc PAGE_WRITECOPY')."},
+            "source": {
+                "type": "string",
+                "enum": ["auto", "ms_learn", "mdn", "stackoverflow", "wikipedia", "brave"],
+                "description": "Default 'auto' routes Windows/Win32 to ms_learn, web APIs to mdn, general to stackoverflow+wikipedia.",
+            },
+            "domain": {"type": "string", "description": "Optional domain hint (e.g. 'learn.microsoft.com', 'developer.mozilla.org')."},
+            "max_results": {"type": "integer", "description": "Max search results (default 6, max 12)."},
+        },
+        required=["query"],
     ),
     "web_inspect": _tool_def(
         "web_inspect",
@@ -326,7 +341,7 @@ ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     ),
     "tool_search": _tool_def(
         "tool_search",
-        "Discover deferred Darkwing tools (`code_mode`, `todo`, `read_archive`, `delegate_task`, `process_manage`, `speculate`, `forensic_audit`, `web_fetch`, `web_inspect`, `view_image`, `save_skill`) and inspect their schemas.",
+        "Discover deferred Darkwing tools (`code_mode`, `todo`, `read_archive`, `delegate_task`, `process_manage`, `speculate`, `forensic_audit`, `web_search`, `web_fetch`, `web_inspect`, `view_image`, `save_skill`) and inspect their schemas.",
         {
             "query": {"type": "string", "description": "Keyword or '*' to list deferred tools."},
         },
@@ -350,6 +365,7 @@ DEFAULT_DEFERRED = frozenset({
     "process_manage",
     "speculate",
     "forensic_audit",
+    "web_search",
     "web_fetch",
     "web_inspect",
     "view_image",
@@ -410,6 +426,7 @@ class ToolRegistry:
         mmu: Optional[SQLiteMMUStore] = None,
         forensic_runner: Optional[Any] = None,
         llm_query_fn: Optional[Any] = None,
+        transcript_getter: Optional[Any] = None,
     ) -> None:
         self.cwd = cwd
         self.repair_tracker = None
@@ -423,6 +440,7 @@ class ToolRegistry:
         self.on_skill_saved = on_skill_saved
         self.mmu = mmu
         self.forensic_runner = forensic_runner
+        self.transcript_getter = transcript_getter
         self.deferred_names = set(DEFAULT_DEFERRED if deferred_names is None else deferred_names)
         cm_env = os.environ.get("DARKWING_CODE_MODE", "").strip().lower()
         self.allow_code_mode = cm_env not in ("0", "false", "off", "no")
@@ -454,10 +472,11 @@ class ToolRegistry:
                 continue
             if name not in self.deferred_names:
                 active.append(ALL_TOOL_SCHEMAS[name])
-        for name in ("read_archive", "process_manage", "delegate_task", "speculate", "forensic_audit", "web_fetch", "web_inspect", "view_image", "save_skill"):
+        web_hot = web_fetch_enabled() and not self.force_local_only
+        for name in ("read_archive", "process_manage", "delegate_task", "speculate", "forensic_audit", "web_search", "web_fetch", "web_inspect", "view_image", "save_skill"):
             if name == "delegate_task" and not self.allow_delegate:
                 continue
-            if name not in self.deferred_names:
+            if name not in self.deferred_names or (web_hot and name in ("web_search", "web_fetch")):
                 active.append(ALL_TOOL_SCHEMAS[name])
         if self.deferred_names:
             active.append(ALL_TOOL_SCHEMAS["tool_search"])
@@ -700,6 +719,7 @@ class ToolRegistry:
                 limit=self._safe_int(args.get("limit"), 4000, minimum=1),
                 start_line=self._safe_int(sl, 1, minimum=1) if sl is not None else None,
                 max_lines=self._safe_int(ml, 200, minimum=1) if ml is not None else None,
+                transcript_getter=self.transcript_getter,
             )
         if name == "delegate_task":
             if not self.allow_delegate or self.delegation_mgr is None:
@@ -753,6 +773,16 @@ class ToolRegistry:
                 user_prompt=self.active_user_prompt,
                 force_local_only=self.force_local_only,
                 max_chars=self._safe_int(args.get("max_chars"), 12_000, minimum=200),
+            )
+
+        if name == "web_search":
+            return web_search_tool(
+                str(args.get("query") or ""),
+                source=str(args.get("source") or "auto"),
+                domain=str(args.get("domain") or ""),
+                max_results=self._safe_int(args.get("max_results"), 6, minimum=1),
+                user_prompt=self.active_user_prompt,
+                force_local_only=self.force_local_only,
             )
 
         if name == "web_inspect":

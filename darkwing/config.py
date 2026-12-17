@@ -125,6 +125,7 @@ def default_config() -> dict[str, Any]:
             "process_manage",
             "speculate",
             "forensic_audit",
+            "web_search",
             "web_fetch",
             "save_skill",
         ],
