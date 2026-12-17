@@ -138,11 +138,29 @@ class MemoryStore:
         return arch_path
 
     def add(self, target: str, content: str) -> dict[str, Any]:
-        if (target or "").strip().lower() in ("session", "sessions"):
-            return {"success": False, "error": "Session history is read-only; use target='memory' or 'user' to write notes."}
+        t_norm = (target or "memory").strip().lower()
+        if t_norm in ("session", "sessions"):
+            return {"success": False, "error": "Session history is read-only; use target='archive', 'memory', or 'user' to write notes."}
         text = (content or "").strip()
         if not text:
             return {"success": False, "error": "content must be non-empty"}
+        if t_norm == "archive":
+            try:
+                with self._file_lock():
+                    arch_path = self.dir / "MEMORY_ARCHIVE.md"
+                    existing = self._read_entries(arch_path)
+                    norm_new = " ".join(text.lower().split())
+                    if text in existing or any(" ".join(e.lower().split()) == norm_new for e in existing):
+                        return {"success": True, "target": "archive", "note": "Already stored", "count": len(existing)}
+                    self._archive_entries("memory", [text])
+                    return {
+                        "success": True,
+                        "target": "archive",
+                        "count": len(existing) + 1,
+                        "archive_path": str(arch_path),
+                    }
+            except TimeoutError as exc:
+                return {"success": False, "error": str(exc)}
         try:
             with self._file_lock():
                 self.load_from_disk()
@@ -236,6 +254,8 @@ class MemoryStore:
             return {"memory": list(self._memory_entries)}
         if t == "user":
             return {"user": list(self._user_entries)}
+        if t == "archive":
+            return {"archive": self._read_entries(self.dir / "MEMORY_ARCHIVE.md")}
         return {"memory": list(self._memory_entries), "user": list(self._user_entries)}
 
     def archived_count(self) -> int:
@@ -370,12 +390,14 @@ class MemoryStore:
 
         where_parts: list[str] = ["memory_fts MATCH ?"]
         base_params: list[Any] = []
-        if t in ("memory", "user", "sessions"):
+        if t == "archive":
+            where_parts.append("tier = 'archive'")
+        elif t in ("memory", "user", "sessions"):
             where_parts.append("target = ?")
             base_params.append(t)
-        if not include_archived and t != "sessions":
+        if not include_archived and t not in ("sessions", "archive"):
             where_parts.append("tier = 'active'")
-        elif not include_sessions and t != "sessions":
+        elif not include_sessions and t not in ("sessions", "archive"):
             where_parts.append("tier != 'session'")
         if not include_local_only:
             where_parts.append("local_only = 0")

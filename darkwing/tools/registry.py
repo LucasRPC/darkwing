@@ -166,10 +166,14 @@ ALL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     ),
     "memory": _tool_def(
         "memory",
-        "Read, search (BM25 across MEMORY.md, archives, and past session summaries), or update persistent cross-session notes.",
+        "Read, search (SQLite FTS5 BM25 across archives, past sessions, and MEMORY.md), or update persistent cross-session notes.",
         {
             "action": {"type": "string", "enum": ["read", "search", "add", "replace", "remove"]},
-            "target": {"type": "string", "enum": ["memory", "user", "sessions", "all"], "description": "Default 'all' for search, 'memory' for writes."},
+            "target": {
+                "type": "string",
+                "enum": ["memory", "user", "archive", "sessions", "all"],
+                "description": "Use 'archive' for project/session notes (FTS5-searchable, zero prompt bloat); reserve 'memory'/'user' for brief always-on preferences; default 'all' for search.",
+            },
             "content": {"type": "string", "description": "Note text for add/replace, or query string for search."},
             "old_text": {"type": "string", "description": "Unique substring for replace/remove."},
         },

@@ -119,7 +119,7 @@ def build_learn_prompt(topic: str = "", *, has_project_md: bool = True) -> str:
     step3 = (
         "3. For repo-specific facts (offsets, build quirks, project layout), update `DARKWING.md` (`scope='project'` or `patch`).\n"
         if has_project_md
-        else "3. No `DARKWING.md` exists in this directory — do NOT use `scope='project'`; store reusable workflows via `scope='global'` or short personal facts via `memory`.\n"
+        else "3. No `DARKWING.md` exists in this directory — do NOT use `scope='project'`; store searchable project/session notes via `memory(action='add', target='archive', content=...)` (SQLite FTS5 indexed, zero system-prompt bloat) and keep always-on `MEMORY.md` strictly for short global preferences.\n"
     )
     return (
         "Distill the hard-won lessons, verified API signatures, gotchas, and working checklist from this session "

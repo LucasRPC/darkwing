@@ -200,3 +200,24 @@ def test_cross_session_fts5_submillisecond_latency_at_scale(tmp_path: Path) -> N
         assert r["results"][0]["session_id"] == "s_0317"
     avg_ms = ((time.perf_counter() - t0) * 1000.0) / 50.0
     assert avg_ms < 2.0, f"Warm FTS5 cross-session search too slow: {avg_ms:.3f} ms/query"
+
+
+def test_archive_target_stores_searchable_project_notes_without_prompt_bloat(tmp_path: Path) -> None:
+    mem = MemoryStore(home=tmp_path)
+    res = mem.add("archive", "Project FooBar: custom GPU kernel stride is 72 bytes.")
+    assert res["success"] is True
+    assert res["target"] == "archive"
+    # Always-on system prompt snapshot stays completely clean (zero token bloat)
+    mem.capture_system_prompt_snapshot()
+    assert mem.get_frozen_prompt_block() == ""
+    assert mem.read("memory")["memory"] == []
+    assert len(mem.read("archive")["archive"]) == 1
+    # Immediately searchable via SQLite FTS5 BM25
+    found = mem.search("GPU kernel stride 72", target="all")
+    assert found["count"] == 1
+    assert found["results"][0]["tier"] == "archive"
+    assert "Project FooBar" in found["results"][0]["content"]
+    # Duplicate archive writes are cleanly deduplicated
+    dup = mem.add("archive", "Project FooBar: custom GPU kernel stride is 72 bytes.")
+    assert dup["success"] is True and dup.get("note") == "Already stored"
+
