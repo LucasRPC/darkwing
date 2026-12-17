@@ -2217,6 +2217,7 @@ def _run_cli_session(
         "on_reasoning": None if args.no_stream else ui.on_reasoning,
         "on_tool_call": ui.show_tool_call,
         "on_tool_result": ui.show_tool_result,
+        "on_usage": ui.on_usage,
         "confirm_destructive": confirm_cb,
     }
     if getattr(args, "provider", None):

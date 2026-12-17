@@ -335,5 +335,25 @@ def test_slash_prefix_completion_expands_unambiguous_commands():
     assert resolve_slash_prefix("hello world") is None
 
 
+def test_live_tok_s_uses_exact_server_decode_usage_including_tool_call_tokens(tmp_path):
+    ui = DarkwingUI(history_path=tmp_path / "history", verbose_tools=False)
+    ui.console = Console(file=io.StringIO(), force_terminal=False, width=100)
+    ui.start_turn_display(typeahead=False)
+    try:
+        # Simulate short reasoning + long tool-call JSON decode: server reports 266 tokens in 1.13s (~235 tok/s)
+        ui.on_reasoning("Short thought.")
+        ui.on_usage({
+            "completion_tokens": 266,
+            "decode_s": 1.131,
+            "total_decode_tokens": 266,
+            "total_decode_s": 1.131,
+        })
+        tps = ui._live_tok_s()
+        assert 230.0 <= tps <= 240.0
+    finally:
+        ui.end_turn_display()
+
+
+
 
 

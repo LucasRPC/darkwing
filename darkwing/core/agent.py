@@ -1741,6 +1741,9 @@ class DarkwingAgent:
                         "prompt_tokens": last_prompt_tokens,
                         "cached_tokens": last_cached_tokens,
                         "completion_tokens": usage["completion_tokens"],
+                        "decode_s": call_decode_s,
+                        "total_decode_s": float(stats.get("llm_decode_s") or 0.0),
+                        "total_decode_tokens": int(stats.get("llm_decode_tokens") or 0),
                         "context_length": int(self.settings.context_length or 131072),
                         "total_completion_tokens": stats["completion_tokens"],
                     })

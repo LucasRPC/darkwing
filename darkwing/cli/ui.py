@@ -592,6 +592,9 @@ class DarkwingUI:
         self._first_tok_ts: float = 0.0
         self._stream_active_s: float = 0.0
         self._stream_seg_start: float = 0.0
+        self._last_tok_ts: float = 0.0
+        self._usage_decode_s: float = 0.0
+        self._usage_decode_tokens: int = 0
         self._stream_chars: int = 0
         self._reasoning_chars: int = 0
         self._phase: str = "idle"  # reason | tools | write | idle
@@ -1031,6 +1034,9 @@ class DarkwingUI:
             self._first_tok_ts = 0.0
             self._stream_active_s = 0.0
             self._stream_seg_start = 0.0
+            self._last_tok_ts = 0.0
+            self._usage_decode_s = 0.0
+            self._usage_decode_tokens = 0
             self._stream_chars = 0
             self._reasoning_chars = 0
             self._stream_buf = []
@@ -1156,8 +1162,19 @@ class DarkwingUI:
 
     def _pause_stream_timer(self) -> None:
         if self._stream_seg_start > 0.0:
-            self._stream_active_s += max(0.0, time.monotonic() - self._stream_seg_start)
+            end_ts = self._last_tok_ts if self._last_tok_ts >= self._stream_seg_start else time.monotonic()
+            self._stream_active_s += max(0.0, end_ts - self._stream_seg_start)
             self._stream_seg_start = 0.0
+
+    def on_usage(self, info: dict[str, Any]) -> None:
+        """Record exact server-reported decode tokens/time after each LLM call (includes tool-call JSON tokens)."""
+        with self._live_lock:
+            self._pause_stream_timer()
+            tot_s = float(info.get("total_decode_s") or 0.0)
+            tot_tok = int(info.get("total_decode_tokens") or 0)
+            if tot_s > 0.05 and tot_tok > 0:
+                self._usage_decode_s = tot_s
+                self._usage_decode_tokens = tot_tok
 
     def show_background_wait(self, jobs: list[dict[str, Any]]) -> None:
         """Flush any streamed reply and show a non-blocking live banner while background job(s) run."""
@@ -1201,12 +1218,17 @@ class DarkwingUI:
             self._render_activity_live("Applying follow-up")
 
     def _live_tok_s(self) -> float:
+        # Prefer exact server-reported completion_tokens / decode_s once at least one call completed
+        # (includes tool-call JSON tokens and excludes prefill/tool waits cleanly).
+        if self._usage_decode_tokens > 20 and self._usage_decode_s > 0.05:
+            return self._usage_decode_tokens / self._usage_decode_s
         total_chars = self._stream_chars + self._reasoning_chars
         if total_chars < 16 or self._first_tok_ts <= 0.0:
             return 0.0
         active_dt = self._stream_active_s
         if self._stream_seg_start > 0.0:
-            active_dt += max(0.0, time.monotonic() - self._stream_seg_start)
+            end_ts = self._last_tok_ts if self._last_tok_ts >= self._stream_seg_start else time.monotonic()
+            active_dt += max(0.0, end_ts - self._stream_seg_start)
         dt = max(active_dt if active_dt > 0.05 else (time.monotonic() - self._first_tok_ts), 0.05)
         # ~3.7 chars per token for mixed English + code
         return (total_chars / 3.7) / dt
@@ -1354,6 +1376,7 @@ class DarkwingUI:
                 self._first_tok_ts = now
             if self._stream_seg_start <= 0.0:
                 self._stream_seg_start = now
+            self._last_tok_ts = now
             self._phase = "reason"
             self._reasoning_buf.append(tok)
             self._reasoning_chars += len(tok)
@@ -1434,6 +1457,7 @@ class DarkwingUI:
                 self._first_tok_ts = now
             if self._stream_seg_start <= 0.0:
                 self._stream_seg_start = now
+            self._last_tok_ts = now
             self._phase = "write"
             self._stream_buf.append(tok)
             self._stream_chars += len(tok)
