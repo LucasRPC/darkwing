@@ -354,6 +354,25 @@ def test_live_tok_s_uses_exact_server_decode_usage_including_tool_call_tokens(tm
         ui.end_turn_display()
 
 
+def test_compact_mode_displays_interim_status_live_without_flooding_scrollback(tmp_path):
+    buf = io.StringIO()
+    ui = DarkwingUI(history_path=tmp_path / "history", verbose_tools=False)
+    ui.console = Console(file=buf, force_terminal=False, width=100, height=25)
+    ui.start_turn_display(typeahead=False)
+    try:
+        ui.on_token("Fixing the guard in dumpinfo5.py and re-running.")
+        ui.show_tool_call("patch", {"path": "dumpinfo5.py"})
+        rows = ui.console.render_lines(ui._live.renderable, pad=False)
+        live_txt = "\n".join("".join(s.text for s in row) for row in rows)
+        assert "Fixing the guard in dumpinfo5.py" in live_txt
+        ui.show_tool_result("patch", '{"success": true}')
+        ui.finish_turn({"final_response": "All fixed."}, ctx_limit=32000)
+        assert "Fixing the guard in dumpinfo5.py" not in buf.getvalue()
+    finally:
+        ui.end_turn_display()
+
+
+
 
 
 

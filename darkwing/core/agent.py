@@ -2059,6 +2059,12 @@ class DarkwingAgent:
                     tools = self.registry.active_schemas()
                     verifying = False
 
+                # Surface any 1-sentence interim status note emitted alongside tool calls even when hold_reply is active
+                if usage.get("held_reply") and self.on_token is not None and not self._cancel_event.is_set():
+                    interim_txt = str(assistant_msg.get("content") or "").strip()
+                    if interim_txt:
+                        self.on_token(interim_txt)
+
                 # Execute requested tool calls (parallelize pure read-only batches; pair call/result cleanly when sequential)
                 prepared: list[tuple[dict[str, Any], str, Any, dict[str, Any]]] = []
                 for tc in tool_calls:

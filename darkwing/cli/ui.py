@@ -584,6 +584,7 @@ class DarkwingUI:
         self._live: Optional[Live] = None
         self._stream_buf: list[str] = []
         self._reasoning_buf: list[str] = []
+        self._last_progress_note: str = ""
         self._tool_steps: list[dict[str, Any]] = []
         self._checklist_items: list[dict[str, str]] = []
         self._bg_jobs_getter: Optional[Callable[[], list[dict[str, Any]]]] = None
@@ -1041,6 +1042,7 @@ class DarkwingUI:
             self._reasoning_chars = 0
             self._stream_buf = []
             self._reasoning_buf = []
+            self._last_progress_note = ""
             self._tool_steps = []
             self._next_result = 0
             self._phase = "reason"
@@ -1209,6 +1211,7 @@ class DarkwingUI:
             self._pause_stream_timer()
             self.stop_live()
             self._reasoning_buf = []
+            self._last_progress_note = ""
             self._phase = "reason"
             row = Text("  ↳ Steered: ", style="bold #22d3ee")
             row.append(self._clean_brief(text, 90), style="#e2e8f0")
@@ -1330,6 +1333,12 @@ class DarkwingUI:
             self._last_status_label = status_label
             body = Table.grid(padding=(0, 0))
             body.add_row(Spinner("dots", text=self._phase_strip(status_label), style="#38bdf8"))
+
+            if not self.verbose_tools and self._last_progress_note:
+                max_note = max(48, (self.console.width - 6) * 2)
+                note_row = Text("  ▸ ", style="bold #5eead4")
+                note_row.append(self._clean_brief(self._last_progress_note, max_note), style="#e2e8f0")
+                body.add_row(note_row)
 
             if self._reasoning_buf:
                 r_text = tail_from_parts(self._reasoning_buf, 1600).strip()
@@ -1513,6 +1522,8 @@ class DarkwingUI:
 
     def show_tool_call(self, name: str, args: dict[str, Any]) -> None:
         note = self.flush_assistant_block(before_tool=True) if self._stream_buf else ""
+        if note:
+            self._last_progress_note = note
         self._phase = "tools"
         icon, color = _TOOL_ICONS.get(name, (">", "#7dd3fc"))
         raw_brief = ""
@@ -1674,6 +1685,7 @@ class DarkwingUI:
         self._stream_buf = []
         self._reset_preview()
         self._reasoning_buf = []
+        self._last_progress_note = ""
         self._phase = "idle"
 
         rows = self._action_rows(final=True)
