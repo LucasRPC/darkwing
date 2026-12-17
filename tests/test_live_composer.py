@@ -200,3 +200,59 @@ def test_paste_store_astra_challenge_edge_cases(tmp_path):
     seq_arrow = iter("K")
     ctrl.feed_char("\xe0", peek_next=lambda: next(seq_arrow, None))
     assert "".join(ctrl._draft) == ""
+
+
+def test_verbose_tools_keeps_live_composer_active_and_finish_turn_uses_decode_tps(tmp_path, monkeypatch):
+    monkeypatch.setenv("TERM", "xterm-256color")
+    buf = io.StringIO()
+    ui = DarkwingUI(history_path=tmp_path / "history", verbose_tools=True)
+    ui.console = Console(file=buf, force_terminal=True, width=100, height=25)
+    ui.start_turn_display(typeahead=True)
+    try:
+        ui.show_tool_call("terminal", {"command": "pytest -q"})
+        assert ui._live is not None, "verbose_tools=True must keep Live composer running during tool calls"
+        ui.update_typeahead(draft="steer while running", queued=["next task"])
+        assert "steer while running" in buf.getvalue()
+        ui.show_tool_result("terminal", '{"exit_code": 0, "elapsed_s": 12.0}')
+        assert ui._live is not None, "verbose_tools=True must keep Live composer running after tool result"
+        # Even if Live were stopped temporarily, typing must re-open it when typeahead is enabled
+        ui.stop_live()
+        ui.update_typeahead(draft="typed after stop", queued=[])
+        assert ui._live is not None
+    finally:
+        ui.stop_live()
+
+    # finish_turn must report true LLM decode tok/s using llm_decode_tokens / llm_decode_s (excluding compaction tokens!)
+    buf2 = io.StringIO()
+    ui.console = Console(file=buf2, force_terminal=False, width=120)
+    ui.finish_turn(
+        {
+            "final_response": "All set.",
+            "elapsed_s": 100.0,
+            "llm_decode_s": 10.0,
+            "llm_decode_tokens": 2000,
+            "api_calls": 3,
+            "prompt_tokens": 50000,
+            "cached_tokens": 48000,
+            "completion_tokens": 3000,
+        },
+        ctx_limit=262144,
+    )
+    rendered = buf2.getvalue()
+    assert "200 tok/s" in rendered and "300 tok/s" not in rendered and "30 tok/s" not in rendered
+
+
+def test_turn_input_controller_ctrl_b_triggers_background_callback(tmp_path):
+    from darkwing.cli.main import _TurnInputController
+
+    notices: list[str] = []
+    calls: list[str] = []
+    ctrl = _TurnInputController(
+        on_cancel=lambda: None,
+        on_background=lambda: (calls.append("bg") or "foreground"),
+        on_ui_update=lambda _d, _q, _n, note: notices.append(note),
+    )
+    ctrl.feed_char("\x02")
+    assert calls == ["bg"]
+    assert any("background" in n.lower() for n in notices)
+

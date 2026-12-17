@@ -241,6 +241,7 @@ class _TurnInputController:
         self,
         *,
         on_cancel: Callable[[], None],
+        on_background: Optional[Callable[[], str]] = None,
         on_ui_update: Optional[Callable[[str, list[str], int, str], None]] = None,
         paste_image_fn: Optional[Callable[[], Optional[Path]]] = None,
         paste_text_fn: Optional[Callable[[], Optional[str]]] = None,
@@ -250,6 +251,7 @@ class _TurnInputController:
 
         self._lock = threading.Lock()
         self._on_cancel = on_cancel
+        self._on_background = on_background
         self._on_ui_update = on_ui_update
         self._paste_image_fn = paste_image_fn
         self._paste_text_fn = paste_text_fn
@@ -384,6 +386,18 @@ class _TurnInputController:
                 _ = peek_next()
             return
 
+        if ch == "\x02":  # Ctrl+B moves active foreground command / wait to background
+            mode = self._on_background() if self._on_background is not None else ""
+            if mode == "foreground":
+                self._emit_ui("Moved command to background — keep chatting!")
+            elif mode == "wait":
+                self._emit_ui("Detached wait — job keeps running in background")
+            elif mode == "bg_wait":
+                self._emit_ui("Returning to prompt — job keeps running in background")
+            else:
+                self._emit_ui("No running command to background")
+            return
+
         if ch == "\x16":  # Ctrl+V smart paste (image first, else text)
             self._attach_image_or_notice(fallback_text=True)
             return
@@ -398,7 +412,7 @@ class _TurnInputController:
                 self._queue.append((text, imgs))
                 self._draft.clear()
                 self._draft_images.clear()
-            self._emit_ui("Queued — delivers between tool steps or next turn")
+            self._emit_ui("Sent — steers immediately while thinking, or after current tool")
             return
 
         if ch in ("\x08", "\x7f"):  # Backspace
@@ -449,6 +463,10 @@ class _TurnInputController:
                 self._draft.append(ch)
             self._emit_ui()
 
+    def has_queued(self) -> bool:
+        with self._lock:
+            return bool(self._queue)
+
     def pop_queued(self) -> Optional[tuple[str, list[str]]]:
         with self._lock:
             if not self._queue:
@@ -485,7 +503,7 @@ def _run_with_cancel_keys(
     def _trigger_cancel() -> None:
         if not notified["done"]:
             notified["done"] = True
-            ui.stop_live()
+            ui.end_turn_display()
             ui.warn("Cancelling active turn...")
         agent.cancel()
 
@@ -494,6 +512,7 @@ def _run_with_cancel_keys(
 
     ctrl = _TurnInputController(
         on_cancel=_trigger_cancel,
+        on_background=agent.request_background_active,
         on_ui_update=lambda d, q, n_img, note: ui.update_typeahead(
             draft=d, queued=q, draft_images=n_img, notice=note
         ),
@@ -593,7 +612,9 @@ def _run_with_cancel_keys(
             prompt,
             image_paths=image_paths,
             pop_queued_message=ctrl.pop_queued,
+            has_queued_message=ctrl.has_queued,
             on_steer_injected=ui.show_steer_injected,
+            on_bg_wait=ui.show_background_wait,
         )
     except KeyboardInterrupt:
         _trigger_cancel()
@@ -616,7 +637,7 @@ def _run_with_cancel_keys(
             if leftover_out is not None:
                 leftover_out["draft"] = rem_draft
                 leftover_out["images"] = rem_imgs
-        ui.stop_live()
+        ui.end_turn_display()
         if prev_sig is not None:
             try:
                 signal.signal(signal.SIGINT, prev_sig)
@@ -1578,7 +1599,7 @@ def _run_repl(
                 undo_depth=undo_depth,
             )
     finally:
-        ui.stop_live()
+        ui.end_turn_display()
     return 0
 
 

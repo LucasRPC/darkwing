@@ -252,3 +252,186 @@ def test_trace_audit_dedupe_and_summary(tmp_path: Path) -> None:
     assert summ["amortized_wall_per_pass_s"] == 180.0
     assert summ["avg_pass_wall_s"] == 60.0
 
+
+def test_ctrl_b_backgrounds_foreground_command_without_killing_it(tmp_path: Path) -> None:
+    mgr = TerminalManager(tmp_path, session_id="s_ctrlb")
+    try:
+        # Pressing Ctrl+B when idle returns "" and does NOT arm a latent detach for future commands
+        assert mgr.request_background_active() == ""
+        quick = json.loads(mgr.run_command(f'"{sys.executable}" -c "print(\'QUICK_OK\')"', timeout=10))
+        assert quick["exit_code"] == 0 and "QUICK_OK" in quick["output"]
+        assert not quick.get("backgrounded_by_user")
+
+        # Pressing Ctrl+B during an active foreground command detaches it cleanly without killing it
+        cmd = f'"{sys.executable}" -c "import time; print(\'STARTED\', flush=True); time.sleep(0.8); print(\'BG_SURVIVED\', flush=True)"'
+        modes: list[str] = []
+
+        def _press_ctrl_b() -> None:
+            modes.append(mgr.request_background_active())
+
+        timer = threading.Timer(0.2, _press_ctrl_b)
+        timer.start()
+        res = json.loads(mgr.run_command(cmd, timeout=15, elastic_detach_s=0, allow_user_background=True))
+        timer.join(timeout=2.0)
+
+        assert modes == ["foreground"]
+        assert res["status"] == "running"
+        assert res["backgrounded_by_user"] is True
+        jid = res["job_id"]
+        assert mgr.active_background_count("s_ctrlb") == 1
+
+        waited = json.loads(mgr.manage_process("wait", job_id=jid, timeout=5))
+        assert waited["done"] is True
+        assert waited["exit_code"] == 0
+        assert "BG_SURVIVED" in waited["output"]
+
+        # Internal isolated verification calls (elastic_detach_s=0 without allow_user_background=True)
+        # MUST NOT be detached by Ctrl+B (prevents TemporaryDirectory cleanup races)
+        iso_modes: list[str] = []
+        t_iso = threading.Timer(0.15, lambda: iso_modes.append(mgr.request_background_active()))
+        t_iso.start()
+        iso_res = json.loads(
+            mgr.run_command(f'"{sys.executable}" -c "import time; time.sleep(0.4); print(\'ISO_OK\')"', timeout=10, elastic_detach_s=0)
+        )
+        t_iso.join(timeout=2.0)
+        assert iso_modes == [""]
+        assert iso_res["exit_code"] == 0 and "ISO_OK" in iso_res["output"]
+    finally:
+        mgr.cleanup(kill_persistent=True)
+
+
+def test_interactive_auto_backgrounds_slow_command_and_answers_while_running(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DARKWING_INTERACTIVE_DETACH_S", "0.25")
+    settings = AgentSettings(
+        provider="custom-openai",
+        model="fake-model",
+        base_url="http://127.0.0.1:9999/v1",
+        api_key="test",
+        max_iterations=2,
+    )
+    agent = DarkwingAgent(
+        settings=settings,
+        cwd=str(tmp_path),
+        home=tmp_path / ".dw",
+        client=SimpleNamespace(),
+    )
+    try:
+        cmd = f'"{sys.executable}" -c "import time; print(\'WORK_START\', flush=True); time.sleep(2.5); print(\'WORK_END\', flush=True)"'
+        queued: list[tuple[str, list[str]]] = []
+        steered: list[str] = []
+        bg_wait_events: list[list[dict]] = []
+        seen_tool_receipts: list[dict] = []
+        calls = {"n": 0}
+
+        def _fake_call(self, *, full_messages, **kwargs):
+            calls["n"] += 1
+            usage = {"prompt_tokens": 100, "completion_tokens": 15, "cached_tokens": 0}
+            if calls["n"] == 1:
+                return (
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc_auto_bg",
+                                "type": "function",
+                                "function": {
+                                    "name": "terminal",
+                                    "arguments": json.dumps({"command": cmd, "timeout": 20}),
+                                },
+                            }
+                        ],
+                    },
+                    usage,
+                )
+            for m in full_messages:
+                if m.get("role") == "tool" and m.get("tool_call_id") == "tc_auto_bg":
+                    try:
+                        seen_tool_receipts.append(json.loads(str(m.get("content") or "").split("\n[")[0]))
+                    except Exception:
+                        pass
+            if calls["n"] == 2:
+                # Immediately after entering bg wait, user asks a side question (even on last iteration max_iterations=2!)
+                threading.Timer(0.15, lambda: queued.append(("[local-only] What is 2+2 while that runs?", []))).start()
+                return ({"role": "assistant", "content": "Running your script in the background."}, usage)
+            # Third call answers the user's side question, then Ctrl+B yields cleanly to prompt
+            threading.Timer(0.15, agent.request_background_active).start()
+            return ({"role": "assistant", "content": "2+2 is 4 (script still running in background)."}, usage)
+
+        agent._call_model = _fake_call.__get__(agent, DarkwingAgent)  # type: ignore[method-assign]
+        res = agent.run(
+            "Run the slow script",
+            pop_queued_message=lambda: queued.pop(0) if queued else None,
+            has_queued_message=lambda: bool(queued),
+            on_steer_injected=lambda txt, _n: steered.append(txt),
+            on_bg_wait=lambda jobs: bg_wait_events.append(jobs),
+        )
+        # Command auto-backgrounded after ~0.25s with ZERO user hotkey
+        assert seen_tool_receipts and seen_tool_receipts[0]["status"] == "running"
+        assert seen_tool_receipts[0]["elastic_detached"] is True
+        assert "Do NOT call process_manage(action='wait')" in seen_tool_receipts[0]["note"]
+        # UI was notified of background wait, user's question woke it even on the final iteration, and MMU escalated to local-only
+        assert bg_wait_events and len(bg_wait_events[0]) == 1
+        assert calls["n"] == 3
+        assert steered == ["[local-only] What is 2+2 while that runs?"]
+        assert agent.mmu is None or agent.mmu._local_only is True
+        assert res["final_response"] == "2+2 is 4 (script still running in background)."
+        assert res["background_jobs_running"] == 1
+    finally:
+        agent.terminal_mgr.cleanup(kill_persistent=True)
+        agent.close()
+
+
+def test_reactive_wait_wakes_on_user_message_and_ctrl_b_returns_to_prompt(tmp_path: Path) -> None:
+    settings = AgentSettings(
+        provider="custom-openai",
+        model="fake-model",
+        base_url="http://127.0.0.1:9999/v1",
+        api_key="test",
+        max_iterations=10,
+    )
+    agent = DarkwingAgent(
+        settings=settings,
+        cwd=str(tmp_path),
+        home=tmp_path / ".dw",
+        client=SimpleNamespace(),
+    )
+    try:
+        # Start a 4s notifying background job inside this session
+        cmd = f'"{sys.executable}" -c "import time; time.sleep(4); print(\'JOB_DONE\')"'
+        started = json.loads(agent.terminal_mgr.run_command(cmd, timeout=20, background=True, notify=True))
+        assert started["status"] == "running"
+
+        queued: list[tuple[str, list[str]]] = []
+        steered: list[str] = []
+        calls = {"n": 0}
+
+        def _fake_call(self, *, full_messages, **kwargs):
+            calls["n"] += 1
+            usage = {"prompt_tokens": 100, "completion_tokens": 15, "cached_tokens": 0}
+            if calls["n"] == 1:
+                # Schedule a live user question 0.15s after entering reactive wait
+                threading.Timer(0.15, lambda: queued.append(("Quick side question?", []))).start()
+                return ({"role": "assistant", "content": "Job is running in the background."}, usage)
+            # Second call answers the user's question, then Ctrl+B detaches reactive wait back to prompt
+            threading.Timer(0.15, agent.request_background_active).start()
+            return ({"role": "assistant", "content": "Here is your quick answer while the job runs."}, usage)
+
+        agent._call_model = _fake_call.__get__(agent, DarkwingAgent)  # type: ignore[method-assign]
+        res = agent.run(
+            "Watch the background job",
+            pop_queued_message=lambda: queued.pop(0) if queued else None,
+            has_queued_message=lambda: bool(queued),
+            on_steer_injected=lambda txt, _n: steered.append(txt),
+        )
+        assert calls["n"] == 2
+        assert steered == ["Quick side question?"]
+        assert res["final_response"] == "Here is your quick answer while the job runs."
+        assert res["background_detached_by_user"] is True
+        assert res["background_jobs_running"] == 1
+        assert not res.get("cancelled")
+    finally:
+        agent.terminal_mgr.cleanup(kill_persistent=True)
+        agent.close()
+
+

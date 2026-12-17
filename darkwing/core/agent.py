@@ -109,7 +109,7 @@ from darkwing.tools.delegate_tool import DelegationManager
 from darkwing.tools.file_ops import patch_receipt_sink
 from darkwing.tools.patch_publication import prepared_write_journal
 from darkwing.tools.registry import ALL_TOOL_SCHEMAS, DEFAULT_DEFERRED, ToolRegistry, unwrap_deferred_tool_call
-from darkwing.tools.terminal_tool import TerminalManager, reactive_wakeup_enabled
+from darkwing.tools.terminal_tool import TerminalManager, _default_interactive_detach_s, reactive_wakeup_enabled
 from darkwing.tools.todo_tool import TodoTracker, last_checklist_receipt
 from darkwing.tools.turn_undo import TurnUndoManager
 
@@ -119,6 +119,10 @@ _WRITE_TOOLS = frozenset({"write_file", "patch"})
 
 class _ReasoningLoopAbort(RuntimeError):
     """Raised internally when real-time SSE loop-guard aborts runaway reasoning repetition."""
+
+
+class _UserSteerInterrupt(RuntimeError):
+    """Raised internally when the user submits a live redirect while the model is still reasoning."""
 
 
 def _format_exploration_nudge(no_write_streak: int) -> str:
@@ -338,6 +342,9 @@ class DarkwingAgent:
         self._detected_local_ctx: Optional[int] = None
         self._last_actual_prompt_tokens: int = 0
         self._cancel_event = threading.Event()
+        self._bg_detach_requested = threading.Event()
+        self._user_backgrounded_turn = False
+        self._in_bg_reactive_wait = False
         self._active_stream: Any = None
         self.undo_mgr = TurnUndoManager(savepoint_rollback=bool(feat_cfg.get("savepoint_rollback", True)))
         self.terminal_mgr = TerminalManager(
@@ -602,6 +609,14 @@ class DarkwingAgent:
                 st.close()
             except Exception:
                 pass
+
+    def request_background_active(self) -> str:
+        """Move an active foreground command or blocking wait to the background (Ctrl+B) without killing it."""
+        if self._in_bg_reactive_wait:
+            self._bg_detach_requested.set()
+            self.terminal_mgr.notify_waiters()
+            return "bg_wait"
+        return self.terminal_mgr.request_background_active()
 
     def init_project_md(self, *, force: bool = False) -> ProjectContextResult:
         """Create or refresh ``DARKWING.md`` in the project root and reload the frozen system prompt."""
@@ -961,6 +976,7 @@ class DarkwingAgent:
         effort_sink: Optional[list[str]] = None,
         recovery_effort_override: Optional[str] = None,
         anti_rut: bool = False,
+        has_queued_message: Optional[Callable[[], bool]] = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         _non_llama_providers = frozenset({
             "custom", "custom-openai", "custom-anthropic",
@@ -1173,6 +1189,9 @@ class DarkwingAgent:
             stream_finish_reason: Optional[str] = None
             cancelled_mid_stream = False
             loop_aborted = False
+            steered_mid_stream = False
+            stream_first_tok_ts = 0.0
+            stream_last_tok_ts = 0.0
             reas_chars = 0
             last_loop_check = 0
             loop_guard_on = allow_reasoning_loop_guard and env_flag("DARKWING_REASONING_LOOP_GUARD", True)
@@ -1196,6 +1215,13 @@ class DarkwingAgent:
                         cancel_event.set()
                     delta = chunk.choices[0].delta
                     rtok = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+                    tok = getattr(delta, "content", None)
+                    incoming_tcs = getattr(delta, "tool_calls", None) or []
+                    if rtok or tok or incoming_tcs:
+                        now_tok = time.monotonic()
+                        if stream_first_tok_ts <= 0.0:
+                            stream_first_tok_ts = now_tok
+                        stream_last_tok_ts = now_tok
                     if rtok:
                         reasoning_parts.append(rtok)
                         reas_chars += len(rtok)
@@ -1205,6 +1231,8 @@ class DarkwingAgent:
                             loop_guard_on
                             and not content_parts
                             and not tc_acc
+                            and not tok
+                            and not incoming_tcs
                             and (reas_chars >= 1500 or (reas_chars >= 384 and "=" in rtok))
                             and (reas_chars - last_loop_check >= 256)
                         ):
@@ -1212,12 +1240,11 @@ class DarkwingAgent:
                             if detect_reasoning_loop(tail_from_parts(reasoning_parts, 9000)):
                                 loop_aborted = True
                                 break
-                    tok = getattr(delta, "content", None)
                     if tok:
                         content_parts.append(tok)
                         if self.on_token is not None and not hold_reply:
                             self.on_token(tok)
-                    for tc in getattr(delta, "tool_calls", None) or []:
+                    for tc in incoming_tcs:
                         idx = int(getattr(tc, "index", 0) or 0)
                         if idx not in tc_acc:
                             tc_acc[idx] = {"id": "", "name": [], "arguments": []}
@@ -1230,6 +1257,21 @@ class DarkwingAgent:
                                 slot["name"].append(fn.name)
                             if getattr(fn, "arguments", None):
                                 slot["arguments"].append(fn.arguments)
+                    # Cooperative mid-reasoning steering: only interrupt while the model is purely
+                    # inside <think> (zero visible answer tokens and zero tool calls started).
+                    if (
+                        has_queued_message is not None
+                        and bool(reasoning_parts)
+                        and not content_parts
+                        and not tc_acc
+                        and not tok
+                        and not incoming_tcs
+                        and not c_finish
+                        and not cancel_event.is_set()
+                        and has_queued_message()
+                    ):
+                        steered_mid_stream = True
+                        break
             except Exception:
                 if cancel_event.is_set():
                     cancelled_mid_stream = True
@@ -1242,6 +1284,9 @@ class DarkwingAgent:
                         stream.close()
                     except Exception:
                         pass
+
+            if steered_mid_stream and not cancel_event.is_set():
+                raise _UserSteerInterrupt("user steered mid-reasoning")
 
             if loop_aborted:
                 raise _ReasoningLoopAbort("runaway reasoning repetition detected mid-stream")
@@ -1262,6 +1307,8 @@ class DarkwingAgent:
             stream_usage: dict[str, Any] = _extract_usage(usage_obj)
             stream_usage["finish_reason"] = stream_finish_reason
             stream_usage["held_reply"] = hold_reply
+            if stream_first_tok_ts > 0.0 and stream_last_tok_ts > stream_first_tok_ts:
+                stream_usage["decode_s"] = round(stream_last_tok_ts - stream_first_tok_ts, 4)
             return msg_dict, stream_usage
         except Exception as exc:
             if is_dead_loopback_connection_error(active_base_url, exc):
@@ -1281,7 +1328,9 @@ class DarkwingAgent:
         trajectory_out: Optional[str | Path] = None,
         wall_budget_s: Optional[float] = None,
         pop_queued_message: Optional[Callable[[], Optional[tuple[str, list[str]]]]] = None,
+        has_queued_message: Optional[Callable[[], bool]] = None,
         on_steer_injected: Optional[Callable[[str, int], None]] = None,
+        on_bg_wait: Optional[Callable[[list[dict[str, Any]]], None]] = None,
     ) -> dict[str, Any]:
         """Run one user turn to completion (including multi-step tool loops & reactive wakeups)."""
         t0 = time.monotonic()
@@ -1352,6 +1401,8 @@ class DarkwingAgent:
             "completion_tokens": 0,
             "cached_tokens": 0,
             "fresh_input_tokens": 0,
+            "llm_decode_s": 0.0,
+            "llm_decode_tokens": 0,
             "compactions": 0,
             "micro_compactions": 0,
             "epoch_archives": 0,
@@ -1414,6 +1465,56 @@ class DarkwingAgent:
         next_recovery_effort: Optional[str] = None
         transient_waits = _TRANSIENT_RETRY_WAITS if env_flag("DARKWING_TRANSIENT_RETRIES", True) else ()
 
+        def _drain_steered_messages() -> int:
+            nonlocal scope, inline_prompt, tools, turn_local_only, consecutive_loop_guards
+            if pop_queued_message is None or self._cancel_event.is_set() or self._session_epoch != turn_epoch:
+                return 0
+            injected = 0
+            while True:
+                queued_item = pop_queued_message()
+                if not queued_item:
+                    break
+                q_text, q_imgs = queued_item
+                q_text = (q_text or "").strip()
+                q_imgs = list(q_imgs or [])
+                if not q_text and not q_imgs:
+                    continue
+                steer_text = q_text or "Inspect the newly attached image."
+                turn_msgs.append({
+                    "role": "user",
+                    "content": build_user_content(steer_text, image_paths=q_imgs or None),
+                })
+                injected += 1
+                stats["steered_messages"] = int(stats.get("steered_messages") or 0) + 1
+                tracker.steer(steer_text)
+                if scope:
+                    scope = inline_prompt = None
+                    tools = self.registry.active_schemas()
+                self._last_user_prompt = self.registry.active_user_prompt = tracker.user_prompt
+                if not turn_local_only and self._requires_local([], steer_text):
+                    turn_local_only = self.registry.force_local_only = True
+                    if policy_error := self._primary_policy_error(True):
+                        raise ValueError(policy_error)
+                    self.registry.allow_local_only_memory = True
+                    if self.mmu is not None:
+                        self.mmu.set_local_only(True)
+                consecutive_loop_guards = 0
+                if on_steer_injected is not None:
+                    on_steer_injected(steer_text, len(q_imgs))
+            return injected
+
+        effective_has_queued = (
+            has_queued_message
+            if (has_queued_message is not None and pop_queued_message is not None)
+            else None
+        )
+        self._user_backgrounded_turn = False
+        self._in_bg_reactive_wait = False
+        self._bg_detach_requested.clear()
+        self.terminal_mgr.set_interactive_mode(
+            user_wake_fn=effective_has_queued,
+            interactive_detach_s=_default_interactive_detach_s() if pop_queued_message is not None else None,
+        )
         try:
             policy_error = self._primary_policy_error(turn_local_only)
             if policy_error:
@@ -1464,6 +1565,7 @@ class DarkwingAgent:
                         msgs_out.append(ephemeral_nudge)
                     return msgs_out
 
+                steered_restart = False
                 while parse_retry < 3:
                     try:
                         call_kw: dict[str, Any] = {
@@ -1478,12 +1580,25 @@ class DarkwingAgent:
                             "effort_sink": effort_sink,
                             "recovery_effort_override": call_recovery_effort,
                         }
+                        if effective_has_queued is not None:
+                            call_kw["has_queued_message"] = effective_has_queued
                         if reasoning_loop_retried or consecutive_loop_guards > 0:
                             call_kw["anti_rut"] = True
                         assistant_msg, usage = self._call_model(**call_kw)
                         if effort_sink:
                             turn_pinned_effort = effort_sink[-1]
                         break
+                    except _UserSteerInterrupt:
+                        if self._cancel_event.is_set() or self._session_epoch != turn_epoch:
+                            stats["cancelled"] = True
+                            final_response = "[Cancelled by user]"
+                            break
+                        if _drain_steered_messages() > 0:
+                            steered_restart = True
+                            iteration = max(0, iteration - 1)
+                            break
+                        parse_retry += 1
+                        continue
                     except Exception as exc:
                         if isinstance(exc, _ReasoningLoopAbort):
                             stats["reasoning_loop_aborts"] += 1
@@ -1515,20 +1630,20 @@ class DarkwingAgent:
                                 or turn_pinned_effort
                                 or self.settings.thinking_effort
                             )
-                            # On large local Qwen4 contexts (>=16K tok), changing reasoning_effort alters the
-                            # system template header and busts Strata's entire KV prefix cache (10s+ re-prefill).
-                            # Pin the aborted call's actual effort explicitly (even in auto mode) and rely on
-                            # anti_rut sampling + tighter reasoning_budget_tokens.
+                            clamped_max_tokens = min(cur_cap, 4096)
+                            # On large local Qwen4 contexts (>=16K tok), keep full_messages, recall excerpts,
+                            # and reasoning_effort byte-for-byte identical so Seppia/Strata reuse the parked
+                            # GDN/KV checkpoint (~0.05s) instead of re-prefilling 140K+ tokens (~20s!).
+                            # Break the loop purely via anti_rut sampling + clamped_max_tokens.
                             if is_qwen4_model(self.settings.model) and est_prompt_tok >= 16384:
                                 if cur_eff and cur_eff != "auto":
                                     call_recovery_effort = cur_eff
-                            else:
-                                call_recovery_effort = step_down_effort(
-                                    cur_eff,
-                                    strike=1,
-                                    qwen4=is_qwen4_model(self.settings.model),
-                                )
-                            clamped_max_tokens = min(cur_cap, 4096)
+                                continue
+                            call_recovery_effort = step_down_effort(
+                                cur_eff,
+                                strike=1,
+                                qwen4=is_qwen4_model(self.settings.model),
+                            )
                             # Keep the retry nudge ephemeral so failed loop prompts never pollute persisted session history.
                             ephemeral_nudge = {
                                 "role": "user",
@@ -1601,6 +1716,8 @@ class DarkwingAgent:
                                 break
                             continue
                         raise
+                if steered_restart:
+                    continue
                 if assistant_msg is None:
                     stats["cancelled"] = True
                     final_response = "[Cancelled by user]"
@@ -1614,6 +1731,10 @@ class DarkwingAgent:
                 stats["completion_tokens"] += usage["completion_tokens"]
                 stats["cached_tokens"] += usage["cached_tokens"]
                 stats["fresh_input_tokens"] += max(0, usage["prompt_tokens"] - usage["cached_tokens"])
+                call_decode_s = float(usage.get("decode_s") or 0.0)
+                if call_decode_s > 0.05 and int(usage.get("completion_tokens") or 0) > 0:
+                    stats["llm_decode_s"] = round(float(stats.get("llm_decode_s") or 0.0) + call_decode_s, 4)
+                    stats["llm_decode_tokens"] = int(stats.get("llm_decode_tokens") or 0) + int(usage["completion_tokens"])
                 if self.on_usage is not None and self._session_epoch == turn_epoch:
                     self.on_usage({
                         "iteration": iteration,
@@ -1680,11 +1801,21 @@ class DarkwingAgent:
                         empty_thought_recoveries += 1
                         stats["starvation_recoveries"] += 1
                         cur_eff = call_recovery_effort or turn_pinned_effort or self.settings.thinking_effort
-                        next_recovery_effort = step_down_effort(
-                            cur_eff,
-                            strike=empty_thought_recoveries,
-                            qwen4=is_qwen4_model(self.settings.model),
-                        )
+                        est_prompt_tok = max(self._last_actual_prompt_tokens, _estimate_tokens(full_messages, tools))
+                        if (
+                            is_qwen4_model(self.settings.model)
+                            and est_prompt_tok >= 16384
+                            and empty_thought_recoveries == 1
+                            and cur_eff
+                            and cur_eff != "auto"
+                        ):
+                            next_recovery_effort = cur_eff
+                        else:
+                            next_recovery_effort = step_down_effort(
+                                cur_eff,
+                                strike=empty_thought_recoveries,
+                                qwen4=is_qwen4_model(self.settings.model),
+                            )
                         turn_msgs.append({
                             "role": "user",
                             "content": (
@@ -1696,42 +1827,89 @@ class DarkwingAgent:
                         continue
                     next_recovery_effort = None
                     # Reactive wakeup: if a notifying background job is still running, wait for it
-                    # (never silently exit mid-job just because a 60s window had no finish event!).
-                    if reactive_wakeup_enabled() and self.terminal_mgr.has_pending_notifying_jobs(turn_session_id):
+                    # (never silently exit mid-job in headless runs), EXCEPT:
+                    # - if the user already queued a follow-up question, wake immediately and answer it;
+                    # - if the user pressed Ctrl+B in interactive mode, return to the REPL prompt while the job runs!
+                    if (
+                        reactive_wakeup_enabled()
+                        and self.terminal_mgr.has_pending_notifying_jobs(turn_session_id)
+                        and not (pop_queued_message is not None and self._user_backgrounded_turn)
+                    ):
+                        if effective_has_queued is not None and effective_has_queued():
+                            if _drain_steered_messages() > 0:
+                                iteration = max(0, iteration - 1)
+                                continue
+                        if on_bg_wait is not None:
+                            on_bg_wait(self.terminal_mgr.list_running_jobs(turn_session_id))
                         wait_start = time.monotonic()
                         events: list[dict[str, Any]] = []
-                        while (
-                            not events
-                            and self.terminal_mgr.has_pending_notifying_jobs(turn_session_id)
-                            and not self._cancel_event.is_set()
-                            and self._session_epoch == turn_epoch
-                        ):
-                            events = self.terminal_mgr.wait_for_next_notification(timeout=60.0, session_id=turn_session_id)
-                            if events:
-                                break
-                            # After 120s without completion, wake the model with a live status snapshot so it can
-                            # inspect progress, tune parallelism, or kill a hung job instead of spinning blind.
-                            if time.monotonic() - wait_start >= 120.0:
-                                jobs_snap = self.terminal_mgr.manage_process("list")
-                                turn_msgs.append({
-                                    "role": "user",
-                                    "content": (
-                                        "[Background Job Progress Heartbeat — still running after 120s]\n"
-                                        f"{jobs_snap}\n"
-                                        "Inspect live output via process_manage(action='status', job_id=...), "
-                                        "kill & retune if progress is stalled, or wait again."
-                                    ),
-                                })
-                                events = [{"_heartbeat": True}]
-                                break
+                        detached_wait = False
+                        user_woke_wait = False
+                        def _should_wake_bg_wait() -> bool:
+                            return self._bg_detach_requested.is_set() or (
+                                effective_has_queued is not None and effective_has_queued()
+                            )
+
+                        self._in_bg_reactive_wait = True
+                        try:
+                            while (
+                                not events
+                                and self.terminal_mgr.has_pending_notifying_jobs(turn_session_id)
+                                and not self._cancel_event.is_set()
+                                and self._session_epoch == turn_epoch
+                            ):
+                                if self._bg_detach_requested.is_set():
+                                    self._bg_detach_requested.clear()
+                                    detached_wait = True
+                                    break
+                                if effective_has_queued is not None and effective_has_queued():
+                                    user_woke_wait = True
+                                    break
+                                events = self.terminal_mgr.wait_for_next_notification(
+                                    timeout=60.0,
+                                    session_id=turn_session_id,
+                                    should_wake=_should_wake_bg_wait,
+                                )
+                                if events:
+                                    break
+                                if self._bg_detach_requested.is_set():
+                                    self._bg_detach_requested.clear()
+                                    detached_wait = True
+                                    break
+                                if effective_has_queued is not None and effective_has_queued():
+                                    user_woke_wait = True
+                                    break
+                                # After 120s without completion, wake the model with a live status snapshot so it can
+                                # inspect progress, tune parallelism, or kill a hung job instead of spinning blind.
+                                if time.monotonic() - wait_start >= 120.0:
+                                    jobs_snap = self.terminal_mgr.manage_process("list")
+                                    turn_msgs.append({
+                                        "role": "user",
+                                        "content": (
+                                            "[Background Job Progress Heartbeat — still running after 120s]\n"
+                                            f"{jobs_snap}\n"
+                                            "Inspect live output via process_manage(action='status', job_id=...), "
+                                            "kill & retune if progress is stalled, or wait again."
+                                        ),
+                                    })
+                                    events = [{"_heartbeat": True}]
+                                    break
+                        finally:
+                            self._in_bg_reactive_wait = False
                         if self._cancel_event.is_set() or self._session_epoch != turn_epoch:
                             stats["cancelled"] = True
                             final_response = "[Cancelled by user]"
                             break
+                        if user_woke_wait and _drain_steered_messages() > 0:
+                            iteration = max(0, iteration - 1)
+                            continue
                         if events:
                             if not events[0].get("_heartbeat"):
                                 turn_msgs.append({"role": "user", "content": _format_bg_notifications(events)})
                             continue
+                        if detached_wait:
+                            self._user_backgrounded_turn = True
+                            stats["background_detached_by_user"] = True
                     # Pre-finish verification gate (fires at most ONCE per turn if edits are unverified/broken)
                     if limit_iters <= 0 or iteration < limit_iters:
                         gate_nudge = check_pre_finish_gate(tracker)
@@ -2139,6 +2317,8 @@ class DarkwingAgent:
                         "name": tname,
                         "content": content_out,
                     })
+                    if inner_name in ("terminal", "process_manage") and decode_tool_receipt(result_str).get("backgrounded_by_user"):
+                        self._user_backgrounded_turn = True
                     if inner_name == "web_inspect" and self.settings.supports_vision:
                         insp = decode_tool_receipt(result_str)
                         for shot in (insp.get("screenshots") or [])[:3]:
@@ -2214,35 +2394,8 @@ class DarkwingAgent:
                         turn_msgs.append({"role": "user", "content": v_parts})
                 # Live mid-turn user steering: if the user typed & queued a message while tools ran,
                 # inject it cleanly before the next LLM iteration so the model pivots immediately!
-                if pop_queued_message is not None and not stopped():
-                    while True:
-                        queued_item = pop_queued_message()
-                        if not queued_item:
-                            break
-                        q_text, q_imgs = queued_item
-                        q_text = (q_text or "").strip()
-                        q_imgs = list(q_imgs or [])
-                        if not q_text and not q_imgs:
-                            continue
-                        steer_text = q_text or "Inspect the newly attached image."
-                        turn_msgs.append({
-                            "role": "user",
-                            "content": build_user_content(steer_text, image_paths=q_imgs or None),
-                        })
-                        stats["steered_messages"] = int(stats.get("steered_messages") or 0) + 1
-                        tracker.steer(steer_text)
-                        if scope:
-                            scope = inline_prompt = None
-                            tools = self.registry.active_schemas()
-                        self._last_user_prompt = self.registry.active_user_prompt = tracker.user_prompt
-                        if not turn_local_only and self._requires_local([], steer_text):
-                            turn_local_only = self.registry.force_local_only = True
-                            if policy_error := self._primary_policy_error(True):
-                                raise ValueError(policy_error)
-                            self.registry.allow_local_only_memory = True
-                        consecutive_loop_guards = 0
-                        if on_steer_injected is not None:
-                            on_steer_injected(steer_text, len(q_imgs))
+                if not stopped():
+                    _drain_steered_messages()
                 # A request for just the exit code is completely answered by the real receipt.
                 if scope and scope.exit_code is not None and not stopped():
                     final_response = str(scope.exit_code)
@@ -2289,6 +2442,10 @@ class DarkwingAgent:
                                 ),
                             })
                 break
+
+        finally:
+            self.terminal_mgr.set_interactive_mode(user_wake_fn=None, interactive_detach_s=None)
+            self._in_bg_reactive_wait = False
 
         still_same_session = self._session_epoch == turn_epoch
         if stats["cancelled"] and still_same_session:
@@ -2348,6 +2505,7 @@ class DarkwingAgent:
         if self.registry.repair_tracker is tracker:
             self.registry.repair_tracker = None
         stats["elapsed_s"] = round(time.monotonic() - t0, 2)
+        stats["background_jobs_running"] = self.terminal_mgr.active_background_count(turn_session_id)
         stats["final_response"] = final_response
         stats["messages"] = list(turn_msgs)
         stats["session_id"] = turn_session_id

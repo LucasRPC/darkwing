@@ -613,5 +613,96 @@ def test_qwen4_high_context_applies_presence_penalty_and_preserves_kv_effort_on_
     assert seen_calls[1]["extra_body"]["chat_template_kwargs"]["reasoning_effort"] == "xhigh"
     assert seen_calls[1]["presence_penalty"] == 0.6
     assert seen_calls[1]["temperature"] == 0.6
+    # High-context Qwen4 retry MUST preserve exact messages (no trailing role=user ephemeral_nudge)
+    # so Seppia/Strata reuse the parked GDN/KV checkpoint (~0.05s) instead of re-prefilling 140K+ tokens!
+    assert seen_calls[1]["messages"] == seen_calls[0]["messages"]
     assert not any("repetition loop" in str(m.get("content", "")) for m in res["messages"])
+
+
+def test_mid_reasoning_user_steer_interrupts_cleanly_without_cutting_final_answers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from darkwing.core import agent as core
+
+    monkeypatch.setenv("DARKWING_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("DARKWING_EXACT_LOCAL_ADMISSION", "0")
+    monkeypatch.setattr(core, "is_loopback_listening", lambda *a, **kw: True)
+    monkeypatch.setattr(core, "wait_for_slot_idle", lambda *a, **kw: True)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    queued: list[tuple[str, list[str]]] = []
+    steered_events: list[tuple[str, int]] = []
+    seen_calls: list[dict] = []
+
+    def fake_create(**kwargs):
+        seen_calls.append(dict(kwargs))
+        call_n = len(seen_calls)
+
+        def _gen():
+            if call_n == 1:
+                # Pure reasoning chunks: user submits a live redirect after chunk 1
+                yield SimpleNamespace(
+                    usage=None,
+                    choices=[SimpleNamespace(finish_reason=None, delta=SimpleNamespace(reasoning_content="Going down path A...", content=None, tool_calls=None))],
+                )
+                queued.append(("Pivot to path B immediately", []))
+                yield SimpleNamespace(
+                    usage=None,
+                    choices=[SimpleNamespace(finish_reason=None, delta=SimpleNamespace(reasoning_content="still path A...", content=None, tool_calls=None))],
+                )
+                # Must NEVER reach this content chunk because cooperative steer interrupted during reasoning!
+                yield SimpleNamespace(
+                    usage=None,
+                    choices=[SimpleNamespace(finish_reason="stop", delta=SimpleNamespace(reasoning_content=None, content="WRONG_PATH_A", tool_calls=None))],
+                )
+            else:
+                # Second call starts writing real answer content — a queued message during content must NOT cut it off!
+                yield SimpleNamespace(
+                    usage=None,
+                    choices=[SimpleNamespace(finish_reason=None, delta=SimpleNamespace(reasoning_content="Pivoting to B.", content=None, tool_calls=None))],
+                )
+                yield SimpleNamespace(
+                    usage=None,
+                    choices=[SimpleNamespace(finish_reason=None, delta=SimpleNamespace(reasoning_content=None, content="Path B ", tool_calls=None))],
+                )
+                queued.append(("Follow-up after B", []))
+                yield SimpleNamespace(
+                    usage=SimpleNamespace(prompt_tokens=100, completion_tokens=20),
+                    choices=[SimpleNamespace(finish_reason="stop", delta=SimpleNamespace(reasoning_content=None, content="complete.", tool_calls=None))],
+                )
+
+        return _gen()
+
+    agent = DarkwingAgent(
+        cwd=str(ws),
+        base_url="http://127.0.0.1:8084/v1",
+        api_key="local-only",
+        model="swift-qwen4-35b-a3b-heretic-ud-iq4_xs",
+        on_token=lambda _t: None,
+    )
+    monkeypatch.setattr(agent._client.chat.completions, "create", fake_create)
+    try:
+        res = agent.run(
+            "Investigate path A",
+            pop_queued_message=lambda: queued.pop(0) if queued else None,
+            has_queued_message=lambda: bool(queued),
+            on_steer_injected=lambda txt, n_img: steered_events.append((txt, n_img)),
+        )
+    finally:
+        agent.close()
+
+    assert res["final_response"] == "Path B complete."
+    assert len(seen_calls) == 2
+    assert steered_events == [("Pivot to path B immediately", 0)]
+    assert res["steered_messages"] == 1
+    assert not res.get("cancelled")
+    assert isinstance(res.get("llm_decode_s"), float) and res["llm_decode_s"] >= 0.0
+    # Discarded reasoning from call 1 must NEVER be persisted as an assistant turn
+    assert not any("WRONG_PATH_A" in str(m.get("content", "")) for m in res["messages"])
+    assert not any("Going down path A" in str(m.get("reasoning_content", "")) for m in res["messages"])
+    # Second queued message (arrived during final answer content) stayed safely queued for next turn
+    assert queued == [("Follow-up after B", [])]
+
 

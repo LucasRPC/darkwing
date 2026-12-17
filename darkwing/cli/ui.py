@@ -558,6 +558,8 @@ class DarkwingUI:
         self._next_result = 0
         self._turn_start: float = 0.0
         self._first_tok_ts: float = 0.0
+        self._stream_active_s: float = 0.0
+        self._stream_seg_start: float = 0.0
         self._stream_chars: int = 0
         self._reasoning_chars: int = 0
         self._phase: str = "idle"  # reason | tools | write | idle
@@ -925,6 +927,8 @@ class DarkwingUI:
             self._typeahead_enabled = typeahead
             self._turn_start = time.monotonic()
             self._first_tok_ts = 0.0
+            self._stream_active_s = 0.0
+            self._stream_seg_start = 0.0
             self._stream_chars = 0
             self._reasoning_chars = 0
             self._stream_buf = []
@@ -981,9 +985,19 @@ class DarkwingUI:
         field.truncate(width, pad=True)
         rows.append(field)
 
-        keys = Text("  Enter send" if width >= 24 else " Enter send", style="#cbd5e1")
+        if self._phase == "bg_wait":
+            enter_lbl = "Enter ask now"
+        elif self._phase == "reason":
+            enter_lbl = "Enter steer"
+        else:
+            enter_lbl = "Enter queue"
+        keys = Text(f"  {enter_lbl}" if width >= 24 else " Enter send", style="#cbd5e1")
+        if self._phase == "tools" and width >= 36:
+            keys.append("  Ctrl+B bg")
+        elif self._phase == "bg_wait" and width >= 40:
+            keys.append("  Ctrl+B prompt")
         keys.append("  Esc clear" if active else "  Esc cancel")
-        if width >= 40:
+        if width >= 52:
             keys.append("  Alt+V image")
         keys.truncate(width)
         rows.append(keys)
@@ -1016,10 +1030,44 @@ class DarkwingUI:
                     self._render_stream_markdown()
                 else:
                     self._render_activity_live(self._last_status_label)
+            elif self._typeahead_enabled:
+                self._render_activity_live(self._last_status_label)
+
+    def _pause_stream_timer(self) -> None:
+        if self._stream_seg_start > 0.0:
+            self._stream_active_s += max(0.0, time.monotonic() - self._stream_seg_start)
+            self._stream_seg_start = 0.0
+
+    def show_background_wait(self, jobs: list[dict[str, Any]]) -> None:
+        """Flush any streamed reply and show a non-blocking live banner while background job(s) run."""
+        with self._live_lock:
+            self._pause_stream_timer()
+            if self._stream_buf:
+                self.flush_assistant_block()
+            self._phase = "bg_wait"
+            n = len(jobs)
+            if n == 1:
+                j = jobs[0]
+                brief = self._clean_brief(str(j.get("command") or j.get("job_id") or "job"), 46)
+                lbl = f"Background ({j.get('job_id', 'bg')}: {brief}) · ask anything below"
+            elif n > 1:
+                lbl = f"Background ({n} jobs running) · ask anything below"
+            else:
+                lbl = "Waiting on background job · ask anything below"
+            self._render_activity_live(lbl)
+
+    def end_turn_display(self) -> None:
+        """Atomically disable typeahead and tear down Live so late watcher callbacks cannot recreate it."""
+        with self._live_lock:
+            self._typeahead_enabled = False
+            self.stop_live()
 
     def show_steer_injected(self, text: str, image_count: int = 0) -> None:
         with self._live_lock:
+            self._pause_stream_timer()
             self.stop_live()
+            self._reasoning_buf = []
+            self._phase = "reason"
             row = Text("  ↳ Steered: ", style="bold #22d3ee")
             row.append(self._clean_brief(text, 90), style="#e2e8f0")
             if image_count:
@@ -1031,7 +1079,10 @@ class DarkwingUI:
         total_chars = self._stream_chars + self._reasoning_chars
         if total_chars < 16 or self._first_tok_ts <= 0.0:
             return 0.0
-        dt = max(time.monotonic() - self._first_tok_ts, 0.05)
+        active_dt = self._stream_active_s
+        if self._stream_seg_start > 0.0:
+            active_dt += max(0.0, time.monotonic() - self._stream_seg_start)
+        dt = max(active_dt if active_dt > 0.05 else (time.monotonic() - self._first_tok_ts), 0.05)
         # ~3.7 chars per token for mixed English + code
         return (total_chars / 3.7) / dt
 
@@ -1039,7 +1090,8 @@ class DarkwingUI:
         el = max(0.0, time.monotonic() - self._turn_start)
         tps = self._live_tok_s()
         hdr = Text()
-        hdr.append(status_label if self.verbose_tools else "Working", style="bold #5eead4")
+        show_lbl = self.verbose_tools or self._phase == "bg_wait"
+        hdr.append(status_label if show_lbl else "Working", style="bold #5eead4")
         hdr.append(f"   {el:.1f}s", style="#cbd5e1")
         if tps >= 5.0:
             hdr.append(f"   ~{tps:.0f} tok/s", style="#94a3b8")
@@ -1130,6 +1182,8 @@ class DarkwingUI:
         with self._live_lock:
             if self._first_tok_ts <= 0.0:
                 self._first_tok_ts = now
+            if self._stream_seg_start <= 0.0:
+                self._stream_seg_start = now
             self._phase = "reason"
             self._reasoning_buf.append(tok)
             self._reasoning_chars += len(tok)
@@ -1208,6 +1262,8 @@ class DarkwingUI:
         with self._live_lock:
             if self._first_tok_ts <= 0.0:
                 self._first_tok_ts = now
+            if self._stream_seg_start <= 0.0:
+                self._stream_seg_start = now
             self._phase = "write"
             self._stream_buf.append(tok)
             self._stream_chars += len(tok)
@@ -1284,15 +1340,16 @@ class DarkwingUI:
             "elapsed_s": 0.0,
         })
 
-        if self.verbose_tools:
-            self.stop_live()
-            line = Text("  ")
-            line.append(f"{icon} ", style=f"bold {color}")
-            line.append(f"{name}", style=f"bold {color}")
-            if brief:
-                line.append(f"  {brief}", style="#cbd5e1")
-            self.console.print(line)
-        else:
+        with self._live_lock:
+            self._pause_stream_timer()
+            if self.verbose_tools:
+                self.stop_live()
+                line = Text("  ")
+                line.append(f"{icon} ", style=f"bold {color}")
+                line.append(f"{name}", style=f"bold {color}")
+                if brief:
+                    line.append(f"  {brief}", style="#cbd5e1")
+                self.console.print(line)
             self._render_activity_live(f"Running {name}")
 
     def show_tool_result(self, name: str, result_str: str) -> None:
@@ -1312,6 +1369,9 @@ class DarkwingUI:
             elif failed(data):
                 status = "err"
                 meta = f"exit={data['exit_code']}" if data.get("exit_code") else "failed"
+            elif name == "terminal" and data.get("status") == "running" and data.get("job_id"):
+                status = "ok"
+                meta = f"bg {data['job_id']}"
             elif name == "terminal" and "exit_code" in data:
                 rc = data["exit_code"]
                 el = data.get("elapsed_s", "")
@@ -1340,15 +1400,17 @@ class DarkwingUI:
                     st_entry["repeat"] = prev.get("repeat", 1) + 1
             st_entry["elapsed_s"] = round(max(0.0, time.monotonic() - float(st_entry.get("started_at", time.monotonic()))), 2)
 
-        if self.verbose_tools:
-            dur = f" · {st_entry['elapsed_s']:.2f}s" if st_entry else ""
-            color = "#5eead4" if status == "ok" else "#fbbf24"
-            self.console.print(Text.assemble(("    " + (meta or status), color), (dur, "#94a3b8")))
-        if self._reasoning_buf:
-            self.last_reasoning = (self.last_reasoning + "\n\n" + "".join(self._reasoning_buf)).strip()
-            self._reasoning_buf = []
-        self._phase = "reason"
-        self._render_activity_live("Synthesizing")
+        with self._live_lock:
+            if self.verbose_tools:
+                self.stop_live()
+                dur = f" · {st_entry['elapsed_s']:.2f}s" if st_entry else ""
+                color = "#5eead4" if status == "ok" else "#fbbf24"
+                self.console.print(Text.assemble(("    " + (meta or status), color), (dur, "#94a3b8")))
+            if self._reasoning_buf:
+                self.last_reasoning = (self.last_reasoning + "\n\n" + "".join(self._reasoning_buf)).strip()
+                self._reasoning_buf = []
+            self._phase = "reason"
+            self._render_activity_live("Synthesizing")
 
     def finish_turn(
         self,
@@ -1412,14 +1474,25 @@ class DarkwingUI:
         pt = int(res.get("prompt_tokens", 0) or 0)
         ct = int(res.get("cached_tokens", 0) or 0)
         comp_tok = int(res.get("completion_tokens", 0) or 0)
-        # Prefer exact server completion_tokens / elapsed if available
-        eff_tps = (comp_tok / el) if (comp_tok > 20 and el > 0.1) else tps
+        llm_dec_s = float(res.get("llm_decode_s", 0) or 0)
+        llm_dec_tok = int(res.get("llm_decode_tokens", 0) or 0)
+        # Prefer pure LLM streaming decode tokens/time (excluding compaction, bash/tool waits & prefill)
+        if llm_dec_tok > 20 and llm_dec_s > 0.05:
+            eff_tps = llm_dec_tok / llm_dec_s
+        elif comp_tok > 20 and llm_dec_s > 0.05 and "llm_decode_tokens" not in res:
+            eff_tps = comp_tok / llm_dec_s
+        elif comp_tok > 20 and el > 0.1:
+            eff_tps = comp_tok / el
+        else:
+            eff_tps = tps
         tps_s = f" · {eff_tps:.0f} tok/s" if eff_tps >= 5.0 else ""
         kv_s = f" · {int(round(100.0 * ct / pt))}% KV" if pt > 0 and ct > 0 else ""
         ctx_pct = int(round(100.0 * pt / max(1, ctx_limit * max(1, calls)))) if pt > 0 else 0
         undo_s = f" · {undo_depth} undo" if undo_depth > 0 else ""
+        bg_n = int(res.get("background_jobs_running", 0) or 0)
+        bg_s = f" · {bg_n} bg running" if bg_n > 0 else ""
         extra = " · verification requested" if res.get("prefinish_gate_triggered") else ""
-        meta = f" {el:.1f}s{tps_s} · {calls} call{'s' if calls != 1 else ''} · {pt:,} tok{kv_s} · ~{ctx_pct}% ctx{undo_s}{extra} "
+        meta = f" {el:.1f}s{tps_s} · {calls} call{'s' if calls != 1 else ''} · {pt:,} tok{kv_s} · ~{ctx_pct}% ctx{undo_s}{bg_s}{extra} "
         self.console.print()
         self.console.print(" " + meta, style="#94a3b8", markup=False, no_wrap=True, overflow="ellipsis")
         self.console.print()
@@ -1445,7 +1518,7 @@ class DarkwingUI:
                 ("Alt+V / Ctrl+V", "Paste an image. Ctrl+V also accepts text."),
                 ("Alt+X", "Clear attached images."),
                 ("Ctrl+T / F2 / Ctrl+O", "Change effort, toggle tool details or inspect the last turn."),
-                ("During a turn", "Enter queues text. Esc clears the draft or cancels the turn."),
+                ("During a turn", "Enter steers while thinking or queues next. Ctrl+B backgrounds active shell/wait. Esc clears draft or cancels."),
             )),
             ("Models", _MODELS_COMMANDS),
             ("Activity and input", _ACTIVITY_COMMANDS),

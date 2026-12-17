@@ -17,7 +17,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, BinaryIO, Optional
+from typing import Any, BinaryIO, Callable, Optional
 import uuid
 
 from darkwing.config import env_flag
@@ -260,6 +260,14 @@ def _default_elastic_detach_s() -> float:
         return 60.0
 
 
+def _default_interactive_detach_s() -> float:
+    raw = os.environ.get("DARKWING_INTERACTIVE_DETACH_S", "10")
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return 10.0
+
+
 _SLEEP_ONLY_RE = None
 
 
@@ -443,6 +451,62 @@ class TerminalManager:
         self.cancel_event = cancel_event
         self._lock = threading.Condition()
         self._jobs: dict[str, BackgroundJob] = {}
+        self._bg_request_event = threading.Event()
+        self._active_fg_count = 0
+        self._active_wait_count = 0
+        self._user_wake_fn: Optional[Callable[[], bool]] = None
+        self._interactive_detach_s: Optional[float] = None
+
+    def set_interactive_mode(
+        self,
+        *,
+        user_wake_fn: Optional[Callable[[], bool]] = None,
+        interactive_detach_s: Optional[float] = None,
+    ) -> None:
+        with self._lock:
+            self._user_wake_fn = user_wake_fn
+            self._interactive_detach_s = interactive_detach_s
+            self._bg_request_event.clear()
+            self._lock.notify_all()
+
+    def set_user_wake_fn(self, fn: Optional[Callable[[], bool]]) -> None:
+        self.set_interactive_mode(user_wake_fn=fn, interactive_detach_s=None)
+
+    def notify_waiters(self) -> None:
+        with self._lock:
+            self._lock.notify_all()
+
+    def active_background_count(self, session_id: Optional[str] = None) -> int:
+        owner = self.session_id if session_id is None else session_id
+        with self._lock:
+            return sum(1 for j in self._jobs.values() if j.session_id == owner and not j.done)
+
+    def list_running_jobs(self, session_id: Optional[str] = None) -> list[dict[str, Any]]:
+        owner = self.session_id if session_id is None else session_id
+        now = time.time()
+        with self._lock:
+            return [
+                {
+                    "job_id": j.job_id,
+                    "command": j.command[:100],
+                    "elapsed_s": round(max(0.0, now - j.started_at), 1),
+                }
+                for j in self._jobs.values()
+                if j.session_id == owner and not j.done
+            ]
+
+    def request_background_active(self) -> str:
+        """Ask an active foreground command or blocking wait to detach to background without killing it."""
+        with self._lock:
+            if self._active_fg_count > 0:
+                self._bg_request_event.set()
+                self._lock.notify_all()
+                return "foreground"
+            if self._active_wait_count > 0:
+                self._bg_request_event.set()
+                self._lock.notify_all()
+                return "wait"
+            return ""
 
     def bind_session(self, session_id: str, cwd: str, archive_store: Optional[EpochArchiveStore]) -> None:
         with self._lock:
@@ -588,8 +652,14 @@ class TerminalManager:
         with self._lock:
             return any(j.session_id == owner and j.notify and not j.notified for j in self._jobs.values())
 
-    def wait_for_next_notification(self, timeout: float = 30.0, *, session_id: Optional[str] = None) -> list[dict[str, Any]]:
-        """Block reactively until at least one notifying background job finishes (cancel-aware)."""
+    def wait_for_next_notification(
+        self,
+        timeout: float = 30.0,
+        *,
+        session_id: Optional[str] = None,
+        should_wake: Optional[Callable[[], bool]] = None,
+    ) -> list[dict[str, Any]]:
+        """Block reactively until at least one notifying background job finishes (cancel- and user-wake-aware)."""
         owner = self.session_id if session_id is None else session_id
         deadline = time.monotonic() + max(0.1, float(timeout))
         with self._lock:
@@ -599,7 +669,12 @@ class TerminalManager:
                 if ready or not self.has_pending_notifying_jobs(owner):
                     return ready
                 remaining = deadline - time.monotonic()
-                if remaining <= 0 or (cancel_ev is not None and cancel_ev.is_set()):
+                if (
+                    remaining <= 0
+                    or (cancel_ev is not None and cancel_ev.is_set())
+                    or self._bg_request_event.is_set()
+                    or (should_wake is not None and should_wake())
+                ):
                     return []
                 self._lock.wait(min(remaining, 0.1))
             return []
@@ -614,9 +689,11 @@ class TerminalManager:
         notify: bool = True,
         elastic_detach_s: Optional[float] = None,
         persist: Optional[bool] = None,
+        allow_user_background: Optional[bool] = None,
     ) -> str:
         with self._lock:
             owner, cwd, store, cancel_ev = self.session_id, self.cwd, self.archive_store, self.cancel_event
+            interactive_detach = self._interactive_detach_s
         cmd = (command or "").strip()
         if not cmd:
             return json.dumps({"error": "command is required"})
@@ -637,12 +714,22 @@ class TerminalManager:
         popen_arg: Any = f"cmd.exe /d /c {argv[2]}" if (os.name == "nt" and len(argv) == 3 and argv[0].lower() == "cmd" and argv[1].lower() == "/c") else argv
         env = self._build_env()
 
+        used_interactive_detach = False
         if elastic_detach_s is None:
-            detach_after = _default_elastic_detach_s()
-            if detach_after > 0.0 and float(timeout) >= 180.0:
-                detach_after = max(detach_after, min(120.0, float(timeout) * 0.4))
+            if interactive_detach is not None and interactive_detach > 0.0:
+                detach_after = float(interactive_detach)
+                used_interactive_detach = True
+            else:
+                detach_after = _default_elastic_detach_s()
+                if detach_after > 0.0 and float(timeout) >= 180.0:
+                    detach_after = max(detach_after, min(120.0, float(timeout) * 0.4))
         else:
             detach_after = max(0.0, float(elastic_detach_s))
+        eff_allow_user_bg = (
+            bool(allow_user_background)
+            if allow_user_background is not None
+            else (elastic_detach_s is None or float(elastic_detach_s) > 0.0)
+        )
         can_elastic_detach = (
             not background and detach_after > 0.0
             and float(timeout) > detach_after
@@ -743,27 +830,41 @@ class TerminalManager:
         timed_out = False
         cancelled = False
         elastic_detached = False
-        while proc.poll() is None:
-            if cancel_ev is not None and cancel_ev.is_set():
-                cancelled = True
-                _kill_tree(proc.pid)
-                break
-            now = time.monotonic()
-            remaining = deadline - now
-            if remaining <= 0:
-                timed_out = True
-                _kill_tree(proc.pid)
-                break
-            if detach_at is not None and now >= detach_at:
-                elastic_detached = True
-                break
-            # Wake immediately on completion, while still checking Stop on a bounded cadence.
-            try:
-                proc.wait(timeout=min(0.05, remaining))
-            except subprocess.TimeoutExpired:
-                pass
+        user_backgrounded = False
+        if eff_allow_user_bg:
+            with self._lock:
+                self._bg_request_event.clear()
+                self._active_fg_count += 1
+        try:
+            while proc.poll() is None:
+                if cancel_ev is not None and cancel_ev.is_set():
+                    cancelled = True
+                    _kill_tree(proc.pid)
+                    break
+                if eff_allow_user_bg and self._bg_request_event.is_set():
+                    self._bg_request_event.clear()
+                    user_backgrounded = True
+                    break
+                now = time.monotonic()
+                remaining = deadline - now
+                if remaining <= 0:
+                    timed_out = True
+                    _kill_tree(proc.pid)
+                    break
+                if detach_at is not None and now >= detach_at:
+                    elastic_detached = True
+                    break
+                # Wake immediately on completion, while still checking Stop / Ctrl+B on a bounded cadence.
+                try:
+                    proc.wait(timeout=min(0.05, remaining))
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            if eff_allow_user_bg:
+                with self._lock:
+                    self._active_fg_count = max(0, self._active_fg_count - 1)
 
-        if elastic_detached and proc.poll() is None:
+        if (elastic_detached or user_backgrounded) and proc.poll() is None:
             jid = f"bg_{uuid.uuid4().hex[:8]}"
             elapsed_now = round(time.monotonic() - t0, 2)
             eff_notify = not is_persistent
@@ -791,27 +892,47 @@ class TerminalManager:
             ).start()
             with self._lock:
                 tail_so_far = _safe_redact(job.output()[-2000:])
-            note_txt = (
-                f"Service still running after {elapsed_now:.1f}s — auto-detached as persistent service `{jid}` "
-                f"(pid={proc.pid}); it will stay running after Darkwing exits."
-                if is_persistent
-                else (
+            if is_persistent:
+                prefix = "User pressed Ctrl+B — moved" if user_backgrounded else f"Service still running after {elapsed_now:.1f}s — auto-detached"
+                note_txt = (
+                    f"{prefix} as persistent service `{jid}` (pid={proc.pid}); "
+                    f"it will stay running after Darkwing exits (stop explicitly via process_manage if needed)."
+                )
+            elif user_backgrounded:
+                note_txt = (
+                    f"User pressed Ctrl+B to move this command to background job `{jid}` "
+                    f"(pid={proc.pid}; timeout={eff_timeout}s) so they can keep chatting. "
+                    f"Do NOT block waiting on it — respond to the user or end your turn; completion will be delivered automatically."
+                )
+            elif used_interactive_detach:
+                note_txt = (
+                    f"Command still running after {elapsed_now:.1f}s — automatically moved to background job `{jid}` "
+                    f"(pid={proc.pid}; timeout={eff_timeout}s). Do NOT call process_manage(action='wait') or poll — "
+                    f"either do independent work or briefly tell the user it is running in the background and end your reply; "
+                    f"you will be woken automatically when it finishes, and the user can ask questions while it runs."
+                )
+            else:
+                note_txt = (
                     f"Command still running after {elapsed_now:.1f}s — auto-detached to background job `{jid}` "
                     f"(pid={proc.pid}; timeout={eff_timeout}s). To wait cleanly in ONE call (do NOT use `sleep` loops), call "
                     f"process_manage(action='wait', job_id='{jid}', timeout=120); or check progress via "
                     f"action='status', kill & retune if stuck, or end your turn to wait reactively."
                 )
-            )
-            return json.dumps({
+            detach_payload: dict[str, Any] = {
                 "status": "running",
-                "elastic_detached": True,
+                "elastic_detached": elastic_detached,
+                "notify": eff_notify,
                 "persist_on_exit": is_persistent,
+                "timeout_s": None if is_persistent else eff_timeout,
                 "job_id": jid,
                 "pid": proc.pid,
                 "elapsed_s": elapsed_now,
                 "output": tail_so_far,
                 "note": note_txt,
-            }, ensure_ascii=False)
+            }
+            if user_backgrounded:
+                detach_payload["backgrounded_by_user"] = True
+            return json.dumps(detach_payload, ensure_ascii=False)
 
         try:
             proc.wait(timeout=2)
@@ -894,14 +1015,27 @@ class TerminalManager:
                 wait_s = max(1.0, min(180.0, float(timeout if timeout is not None else 90.0)))
                 wait_deadline = time.monotonic() + wait_s
                 cancelled = False
-                while not job.done:
-                    if cancel_ev is not None and cancel_ev.is_set():
-                        cancelled = True
-                        break
-                    rem = wait_deadline - time.monotonic()
-                    if rem <= 0:
-                        break
-                    self._lock.wait(min(rem, 0.1))
+                user_detached = False
+                self._bg_request_event.clear()
+                self._active_wait_count += 1
+                try:
+                    while not job.done:
+                        if cancel_ev is not None and cancel_ev.is_set():
+                            cancelled = True
+                            break
+                        if self._bg_request_event.is_set():
+                            self._bg_request_event.clear()
+                            user_detached = True
+                            break
+                        if self._user_wake_fn is not None and self._user_wake_fn():
+                            user_detached = True
+                            break
+                        rem = wait_deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        self._lock.wait(min(rem, 0.1))
+                finally:
+                    self._active_wait_count = max(0, self._active_wait_count - 1)
                 raw = _safe_redact(job.output()[-4000:])
                 elapsed_now = round((job.finished_at or time.time()) - job.started_at, 2)
                 if job.done:
@@ -921,7 +1055,7 @@ class TerminalManager:
                         res_payload["archive_digest"] = job.archive_digest
                     self._evict_completed_jobs_locked()
                     return json.dumps(res_payload, ensure_ascii=False)
-                return json.dumps({
+                wait_payload: dict[str, Any] = {
                     "job_id": job.job_id,
                     "done": False,
                     "still_running": True,
@@ -931,9 +1065,16 @@ class TerminalManager:
                     "note": (
                         "Wait cancelled."
                         if cancelled
-                        else f"Job `{job.job_id}` is still running after waiting {wait_s:.0f}s. Call action='wait' again or action='kill' if stuck."
+                        else (
+                            f"Detached wait while job `{job.job_id}` keeps running in the background — respond to the user without blocking."
+                            if user_detached
+                            else f"Job `{job.job_id}` is still running after waiting {wait_s:.0f}s. Call action='wait' again or action='kill' if stuck."
+                        )
                     ),
-                }, ensure_ascii=False)
+                }
+                if user_detached:
+                    wait_payload["backgrounded_by_user"] = True
+                return json.dumps(wait_payload, ensure_ascii=False)
             if act in ("output", "poll", "status"):
                 raw = _safe_redact(job.output()[-4000:])
                 res_payload = {
