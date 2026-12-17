@@ -459,4 +459,104 @@ def test_redundant_sleep_is_blocked_while_notifying_bg_job_runs(tmp_path: Path) 
         mgr.cleanup(kill_persistent=True)
 
 
+def test_alternating_two_step_tool_cycle_triggers_loop_guard_without_false_positives(tmp_path: Path) -> None:
+    tracker = TurnEvidenceTracker(cwd=str(tmp_path), user_prompt="Debug hanging app")
+
+    # Rotating bg_xxxx IDs & HH:MM:SS timestamps bypass exact-sig checks, so the 2-step cycle detector must catch A->B->A->B
+    g1 = tracker.record_tool_result("terminal", {"command": "check_a"}, json.dumps({"exit_code": 0, "output": "10:01:01 job bg_1111aaaa pending"}))
+    g2 = tracker.record_tool_result("terminal", {"command": "check_b"}, json.dumps({"exit_code": 0, "output": "10:01:05 still waiting on bg_1111aaaa"}))
+    g3 = tracker.record_tool_result("terminal", {"command": "check_a"}, json.dumps({"exit_code": 0, "output": "10:01:10 job bg_2222bbbb pending"}))
+    g4 = tracker.record_tool_result("terminal", {"command": "check_b"}, json.dumps({"exit_code": 0, "output": "10:01:15 still waiting on bg_2222bbbb"}))
+    g5 = tracker.record_tool_result("terminal", {"command": "check_a"}, json.dumps({"exit_code": 0, "output": "10:01:20 job bg_3333cccc pending"}))
+
+    assert g1 is None and g2 is None and g3 is None
+    assert g4 is not None and "alternating 2-step tool cycle" in g4
+    assert g5 is not None and "alternating 2-step tool cycle" in g5
+
+    # Distinct timestamped query ARGUMENTS must NOT be collapsed into a false-positive cycle
+    tracker_args = TurnEvidenceTracker(cwd=str(tmp_path), user_prompt="Inspect snapshots")
+    for idx, ts in enumerate(("10:01:01", "10:01:02", "10:01:03", "10:01:04", "10:01:05", "10:01:06")):
+        cmd = f"inspect_{'a' if idx % 2 == 0 else 'b'} {ts}"
+        assert tracker_args.record_tool_result("terminal", {"command": cmd}, json.dumps({"exit_code": 0, "output": "ok"})) is None
+
+    # Output changing ONLY past char 240 must NOT be treated as no-progress
+    hdr = "FIXED_HEADER_" * 22
+    tracker_tail = TurnEvidenceTracker(cwd=str(tmp_path), user_prompt="Tail diffs")
+    assert tracker_tail.record_tool_result("terminal", {"command": "tail_a"}, json.dumps({"exit_code": 0, "output": hdr + "result_1"})) is None
+    assert tracker_tail.record_tool_result("terminal", {"command": "tail_b"}, json.dumps({"exit_code": 0, "output": hdr + "result_2"})) is None
+    assert tracker_tail.record_tool_result("terminal", {"command": "tail_a"}, json.dumps({"exit_code": 0, "output": hdr + "result_3"})) is None
+    assert tracker_tail.record_tool_result("terminal", {"command": "tail_b"}, json.dumps({"exit_code": 0, "output": hdr + "result_4"})) is None
+
+    # Revision bump between alternating steps invalidates the 4-step window directly (even without extra receipt in window)
+    tracker2 = TurnEvidenceTracker(cwd=str(tmp_path), user_prompt="Fix tests")
+    assert tracker2.record_tool_result("terminal", {"command": "check_a"}, json.dumps({"exit_code": 0, "output": "10:02:01 ok"})) is None
+    assert tracker2.record_tool_result("terminal", {"command": "check_b"}, json.dumps({"exit_code": 0, "output": "10:02:02 ok"})) is None
+    tracker2._revision += 1
+    assert tracker2.record_tool_result("terminal", {"command": "check_a"}, json.dumps({"exit_code": 0, "output": "10:02:03 ok"})) is None
+    assert tracker2.record_tool_result("terminal", {"command": "check_b"}, json.dumps({"exit_code": 0, "output": "10:02:04 ok"})) is None
+
+
+def test_custom_listening_server_auto_demotes_notify_on_elastic_detach_and_background(tmp_path: Path) -> None:
+    import time
+    from darkwing.tools.terminal_tool import _is_test_runner_command
+
+    assert _is_test_runner_command("pytest -q") is True
+    assert _is_test_runner_command("uv run pytest tests/") is True
+    assert _is_test_runner_command("python.exe -m pytest -q") is True
+    assert _is_test_runner_command("python test_fixture.py") is True
+    assert _is_test_runner_command("python cloudsrv.py") is False
+
+    srv_script = tmp_path / "cloudsrv.py"
+    srv_script.write_text(
+        "import socket, time\n"
+        "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "s.bind(('127.0.0.1', 0))\n"
+        "s.listen(1)\n"
+        "print(f'LISTENING:{s.getsockname()[1]}', flush=True)\n"
+        "time.sleep(15)\n",
+        encoding="utf-8",
+    )
+    mgr = TerminalManager(tmp_path, session_id="s_srv")
+    try:
+        # 1. Foreground elastic detach detects live listening port immediately -> notify=False, detected_server=True
+        cmd = f'"{sys.executable}" "{srv_script}"'
+        res1 = json.loads(mgr.run_command(cmd, timeout=20, elastic_detach_s=0.6))
+        assert res1["status"] == "running"
+        assert res1.get("detected_server") is True
+        assert res1.get("notify") is False
+        assert res1.get("timeout_s") is None
+        assert res1.get("listening_ports") and isinstance(res1["listening_ports"][0], int)
+        assert mgr.has_pending_notifying_jobs("s_srv") is False
+
+        # 2. Explicit background=True (with default notify=True) auto-demotes once _watch_job detects LISTEN socket
+        res2 = json.loads(mgr.run_command(cmd, timeout=20, background=True, notify=True))
+        assert res2["status"] == "running"
+        jid2 = res2["job_id"]
+        # wait_for_next_notification must wake quickly (<4s) once the watcher detects the server socket, NOT time out at 5s!
+        t_wait = time.monotonic()
+        events = mgr.wait_for_next_notification(timeout=5.0, session_id="s_srv")
+        assert time.monotonic() - t_wait < 4.0
+        assert events == []
+        assert mgr.has_pending_notifying_jobs("s_srv") is False
+        st2 = json.loads(mgr.manage_process("status", job_id=jid2))
+        assert st2.get("listening_ports") and isinstance(st2["listening_ports"][0], int)
+        # Explicit process_manage(action='wait') also returns immediately with detected_server=True
+        t_exp = time.monotonic()
+        w2 = json.loads(mgr.manage_process("wait", job_id=jid2, timeout=10))
+        assert time.monotonic() - t_exp < 2.0
+        assert w2.get("detected_server") is True and w2.get("listening_ports")
+        # Killing clears cached listening_ports once finished
+        mgr.manage_process("kill", job_id=jid2)
+        deadline_done = time.monotonic() + 3.0
+        while time.monotonic() < deadline_done:
+            st_end = json.loads(mgr.manage_process("status", job_id=jid2))
+            if st_end.get("done"):
+                assert not st_end.get("listening_ports")
+                break
+            time.sleep(0.05)
+    finally:
+        mgr.cleanup(kill_persistent=True)
+
+
+
 

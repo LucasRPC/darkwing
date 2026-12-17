@@ -920,6 +920,7 @@ class TurnEvidenceTracker:
     _failure_counts: dict[str, int] = field(default_factory=dict)
     _call_counts: dict[str, int] = field(default_factory=dict)
     _output_counts: dict[str, int] = field(default_factory=dict)
+    _recent_call_keys: list[tuple[str, int]] = field(default_factory=list)
     _scratch_write_streak: int = 0
     _scratch_rewrite_counts: dict[str, int] = field(default_factory=dict)
     _sdk_probe_streak: int = 0
@@ -1653,12 +1654,30 @@ class TurnEvidenceTracker:
             return None
 
         # Semantic repetition circuit breaker (catches BOTH failing loops AND exit=0 identical loops!)
-        is_fail = bool(data.get("error")) or (tool_name == "terminal" and int(data.get("exit_code", 0) or 0) != 0)
+        exit_code = data.get("exit_code")
+        is_fail = bool(data.get("error")) or (tool_name == "terminal" and int(exit_code or 0) != 0)
         raw_err = str(data.get("error") or "")
         # Use tail of error (actual exception line, not boilerplate Traceback header) and FULL args before hashing!
-        sig_payload = raw_err[-240:] if raw_err else str(data.get("output") or result_str)[:240]
-        key_src = f"{tool_name}|{json.dumps(args, sort_keys=True, default=str)}|{sig_payload}"
+        raw_out = str(data.get("output") or result_str)
+        sig_payload = (
+            raw_err[-240:]
+            if raw_err
+            else (raw_out[:240] + "|" + raw_out[-240:] if len(raw_out) > 240 else raw_out)
+        )
+        args_json = json.dumps(args, sort_keys=True, default=str)
+        key_src = f"{tool_name}|{args_json}|{sig_payload}"
         sig = hashlib.sha256(key_src.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+        # Canonical cycle key preserves exact command arguments (never mutating user query timestamps!)
+        # while normalizing volatile output fields (bg_<id>, HH:MM:SS) and hashing BOTH head+tail + exit_code.
+        norm_cycle_out = raw_err[-480:] if raw_err else (raw_out[:240] + "|" + raw_out[-240:])
+        norm_cycle_out = re.sub(r"\bbg_[0-9a-f]{6,12}\b", "bg_<id>", norm_cycle_out)
+        norm_cycle_out = re.sub(r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b", "<ts>", norm_cycle_out)
+        cycle_src = f"{tool_name}|{args_json}|{exit_code}|{int(is_fail)}|{norm_cycle_out}"
+        cycle_sig = hashlib.sha256(cycle_src.encode("utf-8", errors="ignore")).hexdigest()[:16]
+        self._recent_call_keys.append((cycle_sig, self._revision))
+        if len(self._recent_call_keys) > 16:
+            del self._recent_call_keys[:-16]
 
         if is_fail:
             count = self._failure_counts.get(sig, 0) + 1
@@ -1680,7 +1699,8 @@ class TurnEvidenceTracker:
             # that keep producing the exact same output prefix without making progress.
             norm_out = re.sub(r"\s+", " ", str(data.get("output") or "")).strip()
             if tool_name == "terminal" and len(norm_out) >= 40:
-                out_sig = hashlib.sha256(f"{tool_name}|{norm_out[:120]}".encode("utf-8", errors="ignore")).hexdigest()[:16]
+                out_sample = (norm_out[:120] + "|" + norm_out[-120:]) if len(norm_out) > 120 else norm_out
+                out_sig = hashlib.sha256(f"{tool_name}|{out_sample}".encode("utf-8", errors="ignore")).hexdigest()[:16]
                 out_count = self._output_counts.get(out_sig, 0) + 1
                 self._output_counts[out_sig] = out_count
                 if out_count >= 3:
@@ -1688,6 +1708,14 @@ class TurnEvidenceTracker:
                         f"[loop_guard: near-duplicate {tool_name} output repeated {out_count}x despite minor command edits — "
                         "pause tweaking the same snippet; examine what the raw bytes/output mean and try a different method.]"
                     )
+        # 2-step alternating cycle detector (A -> B -> A -> B with zero workspace edits across all 4 steps)
+        if len(self._recent_call_keys) >= 4:
+            (k1, r1), (k2, _), (k3, _), (k4, r4) = self._recent_call_keys[-4:]
+            if k4 == k2 and k3 == k1 and k4 != k3 and r4 == r1:
+                return (
+                    "[loop_guard: alternating 2-step tool cycle (A → B → A → B) repeated without edits or new output — "
+                    "break out of this cycle immediately and try a genuinely different approach.]"
+                )
         return None
 
 

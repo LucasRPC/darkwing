@@ -304,6 +304,58 @@ def _starts_with_sleep_delay(cmd: str) -> bool:
 
 
 _PERSISTENT_SERVICE_RE = None
+_TEST_RUNNER_RE = None
+
+
+def _is_test_runner_command(cmd: str) -> bool:
+    """True for test runners / test scripts whose temporary fixture servers must never suppress completion notifications."""
+    global _TEST_RUNNER_RE
+    if _TEST_RUNNER_RE is None:
+        import re as _re
+
+        _TEST_RUNNER_RE = _re.compile(
+            r"(?:^|[;&|])\s*(?:[^\s;&|]*[/\\])?(?:pytest|unittest|jest|vitest|mocha)(?:\.exe)?\b|"
+            r"\b(?:(?:uv\s+run\s+|poetry\s+run\s+|pipenv\s+run\s+)?(?:pytest|unittest)\b|"
+            r"python(?:\d+(?:\.\d+)?)?(?:\.exe)?\s+-m\s+(?:pytest|unittest)\b|"
+            r"cargo\s+test\b|go\s+test\b|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|dotnet\s+test\b|"
+            r"(?:^|[\s/\\'\"])(?:test_[A-Za-z0-9_]+\.py|[A-Za-z0-9_]+_test\.(?:py|js|ts|go))\b)",
+            _re.IGNORECASE,
+        )
+    return bool(_TEST_RUNNER_RE.search(cmd or ""))
+
+
+def _process_tree_listen_ports(pid: int, *, max_procs: int = 24) -> list[int]:
+    """Return sorted TCP listening ports bound by ``pid`` or any live descendant process (bounded & fault-isolated)."""
+    try:
+        import psutil
+    except ImportError:
+        return []
+    try:
+        root = psutil.Process(pid)
+    except (psutil.Error, OSError, PermissionError):
+        return []
+    procs = [root]
+    try:
+        procs.extend(root.children(recursive=True)[: max(0, max_procs - 1)])
+    except (psutil.Error, OSError, PermissionError):
+        pass
+    ports: set[int] = set()
+    for proc in procs:
+        try:
+            conns = proc.net_connections(kind="inet")
+        except AttributeError:
+            try:
+                conns = proc.connections(kind="inet")
+            except (psutil.Error, OSError, PermissionError):
+                continue
+        except (psutil.Error, OSError, PermissionError):
+            continue
+        for conn in conns:
+            if getattr(conn, "status", None) == psutil.CONN_LISTEN and getattr(conn, "laddr", None):
+                port = getattr(conn.laddr, "port", None)
+                if isinstance(port, int) and port > 0:
+                    ports.add(port)
+    return sorted(ports)
 
 
 def _is_persistent_service_command(cmd: str) -> bool:
@@ -443,6 +495,10 @@ class BackgroundJob:
     timeout_s: Optional[int] = None
     timed_out: bool = False
     archive_digest: Optional[str] = None
+    listening_ports: list[int] = field(default_factory=list)
+    _orig_notify: bool = False
+    _orig_deadline: Optional[float] = None
+    _orig_timeout_s: Optional[int] = None
 
     def output(self) -> str:
         if self.service_log is not None:
@@ -578,6 +634,13 @@ class TerminalManager:
         existing_reader: Optional[threading.Thread] = None,
     ) -> None:
         proc = job.proc
+        is_test_cmd = _is_test_runner_command(job.command)
+        if not job._orig_notify and job.notify:
+            job._orig_notify = True
+        if job._orig_deadline is None and job.deadline is not None:
+            job._orig_deadline = job.deadline
+            job._orig_timeout_s = job.timeout_s
+        next_server_probe = time.monotonic() + 1.5
         try:
             reader = existing_reader
             if reader is None and job.service_log is None and proc is not None:
@@ -590,6 +653,39 @@ class TerminalManager:
                 if job.service_log is not None:
                     with self._lock:
                         _cap_service_log_if_needed(job)
+                if (
+                    not job.persist_on_exit
+                    and not is_test_cmd
+                    and (job.notify or job.listening_ports)
+                    and time.monotonic() >= next_server_probe
+                ):
+                    next_server_probe = time.monotonic() + 2.0
+                    try:
+                        ports = _process_tree_listen_ports(proc.pid)
+                    except Exception:
+                        ports = []
+                    # Recheck liveness & deadline after probing so completion/timeout always take precedence.
+                    if proc.poll() is None and not (job.deadline is not None and time.monotonic() >= job.deadline):
+                        with self._lock:
+                            if ports and not job.listening_ports:
+                                job.listening_ports = ports
+                                if job.notify:
+                                    job.notify = False
+                                    job.notified = True
+                                    job.deadline = None
+                                    job.timeout_s = None
+                                self._lock.notify_all()
+                            elif ports and ports != job.listening_ports:
+                                job.listening_ports = ports
+                            elif not ports and job.listening_ports:
+                                # Temporary fixture closed its listener while still running -> restore original notification & deadline.
+                                job.listening_ports = []
+                                if job._orig_notify:
+                                    job.notify = True
+                                    job.notified = False
+                                if job._orig_deadline is not None:
+                                    job.deadline = job._orig_deadline
+                                    job.timeout_s = job._orig_timeout_s
                 wait_slice = 0.25
                 if not job.persist_on_exit and job.deadline is not None:
                     rem = job.deadline - time.monotonic()
@@ -649,6 +745,7 @@ class TerminalManager:
                 job.archive_digest = digest[:12] if digest else None
                 job.output_chunks = [bounded_tail] if bounded_tail else []
                 job.proc = None
+                job.listening_ports = []
                 job.notification = event
                 job.done = True
                 self._evict_completed_jobs_locked()
@@ -901,73 +998,98 @@ class TerminalManager:
         if (elastic_detached or user_backgrounded) and proc.poll() is None:
             jid = f"bg_{uuid.uuid4().hex[:8]}"
             elapsed_now = round(time.monotonic() - t0, 2)
-            eff_notify = not is_persistent
-            job = BackgroundJob(
-                job_id=jid,
-                command=cmd,
-                cwd=run_cwd,
-                proc=proc,
-                started_at=time.time() - elapsed_now,
-                session_id=owner,
-                notify=eff_notify,
-                persist_on_exit=is_persistent,
-                service_log=service_log,
-                output_chunks=out_buf,
-                deadline=None if is_persistent else deadline,
-                timeout_s=None if is_persistent else eff_timeout,
-            )
-            with self._lock:
-                self._jobs[jid] = job
-            threading.Thread(
-                target=self._watch_job,
-                args=(job, store),
-                kwargs={"existing_reader": reader},
-                daemon=True,
-            ).start()
-            with self._lock:
-                tail_so_far = _safe_redact(job.output()[-2000:])
-            if is_persistent:
-                prefix = "User pressed Ctrl+B — moved" if user_backgrounded else f"Service still running after {elapsed_now:.1f}s — auto-detached"
-                note_txt = (
-                    f"{prefix} as persistent service `{jid}` (pid={proc.pid}); "
-                    f"it will stay running after Darkwing exits (stop explicitly via process_manage if needed)."
+            listen_ports: list[int] = []
+            if not is_persistent and not _is_test_runner_command(cmd):
+                try:
+                    listen_ports = _process_tree_listen_ports(proc.pid)
+                except Exception:
+                    listen_ports = []
+            # Re-verify liveness after socket probe so a process that just exited isn't misclassified
+            if proc.poll() is None:
+                detected_server = bool(listen_ports)
+                eff_notify = not is_persistent and not detected_server
+                eff_deadline = None if (is_persistent or detected_server) else deadline
+                eff_timeout_s = None if (is_persistent or detected_server) else eff_timeout
+                job = BackgroundJob(
+                    job_id=jid,
+                    command=cmd,
+                    cwd=run_cwd,
+                    proc=proc,
+                    started_at=time.time() - elapsed_now,
+                    session_id=owner,
+                    notify=eff_notify,
+                    notified=not eff_notify,
+                    persist_on_exit=is_persistent,
+                    service_log=service_log,
+                    output_chunks=out_buf,
+                    deadline=eff_deadline,
+                    timeout_s=eff_timeout_s,
+                    listening_ports=listen_ports,
+                    _orig_notify=not is_persistent,
+                    _orig_deadline=None if is_persistent else deadline,
+                    _orig_timeout_s=None if is_persistent else eff_timeout,
                 )
-            elif user_backgrounded:
-                note_txt = (
-                    f"User pressed Ctrl+B to move this command to background job `{jid}` "
-                    f"(pid={proc.pid}; timeout={eff_timeout}s) so they can keep chatting. "
-                    f"Do NOT block waiting on it — respond to the user or end your turn; completion will be delivered automatically."
-                )
-            elif used_interactive_detach:
-                note_txt = (
-                    f"Command still running after {elapsed_now:.1f}s — automatically moved to background job `{jid}` "
-                    f"(pid={proc.pid}; timeout={eff_timeout}s). Do NOT call process_manage(action='wait'), poll, "
-                    f"or launch another sleep/Start-Sleep command — either do independent work or briefly tell the user "
-                    f"it is running in the background and end your reply now; you will be woken automatically when it finishes, "
-                    f"and the user can ask questions while it runs."
-                )
-            else:
-                note_txt = (
-                    f"Command still running after {elapsed_now:.1f}s — auto-detached to background job `{jid}` "
-                    f"(pid={proc.pid}; timeout={eff_timeout}s). To wait cleanly in ONE call (do NOT use `sleep` loops), call "
-                    f"process_manage(action='wait', job_id='{jid}', timeout=120); or check progress via "
-                    f"action='status', kill & retune if stuck, or end your turn to wait reactively."
-                )
-            detach_payload: dict[str, Any] = {
-                "status": "running",
-                "elastic_detached": elastic_detached,
-                "notify": eff_notify,
-                "persist_on_exit": is_persistent,
-                "timeout_s": None if is_persistent else eff_timeout,
-                "job_id": jid,
-                "pid": proc.pid,
-                "elapsed_s": elapsed_now,
-                "output": tail_so_far,
-                "note": note_txt,
-            }
-            if user_backgrounded:
-                detach_payload["backgrounded_by_user"] = True
-            return json.dumps(detach_payload, ensure_ascii=False)
+                with self._lock:
+                    self._jobs[jid] = job
+                threading.Thread(
+                    target=self._watch_job,
+                    args=(job, store),
+                    kwargs={"existing_reader": reader},
+                    daemon=True,
+                ).start()
+                with self._lock:
+                    tail_so_far = _safe_redact(job.output()[-2000:])
+                if is_persistent:
+                    prefix = "User pressed Ctrl+B — moved" if user_backgrounded else f"Service still running after {elapsed_now:.1f}s — auto-detached"
+                    note_txt = (
+                        f"{prefix} as persistent service `{jid}` (pid={proc.pid}); "
+                        f"it will stay running after Darkwing exits (stop explicitly via process_manage if needed)."
+                    )
+                elif detected_server:
+                    note_txt = (
+                        f"Detected active listening server on port(s) {listen_ports} after {elapsed_now:.1f}s — "
+                        f"moved to non-blocking background server `{jid}` (pid={proc.pid}; notify=false; no timeout). "
+                        f"It will keep serving without blocking your turn; stop explicitly via process_manage(action='kill', job_id='{jid}')."
+                    )
+                elif user_backgrounded:
+                    note_txt = (
+                        f"User pressed Ctrl+B to move this command to background job `{jid}` "
+                        f"(pid={proc.pid}; timeout={eff_timeout}s) so they can keep chatting. "
+                        f"Do NOT block waiting on it — respond to the user or end your turn; completion will be delivered automatically."
+                    )
+                elif used_interactive_detach:
+                    note_txt = (
+                        f"Command still running after {elapsed_now:.1f}s — automatically moved to background job `{jid}` "
+                        f"(pid={proc.pid}; timeout={eff_timeout}s). Do NOT call process_manage(action='wait'), poll, "
+                        f"or launch another sleep/Start-Sleep command — either do independent work or briefly tell the user "
+                        f"it is running in the background and end your reply now; you will be woken automatically when it finishes, "
+                        f"and the user can ask questions while it runs."
+                    )
+                else:
+                    note_txt = (
+                        f"Command still running after {elapsed_now:.1f}s — auto-detached to background job `{jid}` "
+                        f"(pid={proc.pid}; timeout={eff_timeout}s). To wait cleanly in ONE call (do NOT use `sleep` loops), call "
+                        f"process_manage(action='wait', job_id='{jid}', timeout=120); or check progress via "
+                        f"action='status', kill & retune if stuck, or end your turn to wait reactively."
+                    )
+                detach_payload: dict[str, Any] = {
+                    "status": "running",
+                    "elastic_detached": elastic_detached,
+                    "notify": eff_notify,
+                    "persist_on_exit": is_persistent,
+                    "timeout_s": eff_timeout_s,
+                    "job_id": jid,
+                    "pid": proc.pid,
+                    "elapsed_s": elapsed_now,
+                    "output": tail_so_far,
+                    "note": note_txt,
+                }
+                if detected_server:
+                    detach_payload["detected_server"] = True
+                    detach_payload["listening_ports"] = listen_ports
+                if user_backgrounded:
+                    detach_payload["backgrounded_by_user"] = True
+                return json.dumps(detach_payload, ensure_ascii=False)
 
         try:
             proc.wait(timeout=2)
@@ -1039,6 +1161,7 @@ class TerminalManager:
                         "done": j.done,
                         "exit_code": j.exit_code,
                         "elapsed_s": round((j.finished_at or time.time()) - j.started_at, 2),
+                        **({"listening_ports": list(j.listening_ports)} if (not j.done and j.listening_ports) else {}),
                     }
                     for j in self._jobs.values() if j.session_id == self.session_id
                 ]
@@ -1051,6 +1174,7 @@ class TerminalManager:
                 wait_deadline = time.monotonic() + wait_s
                 cancelled = False
                 user_detached = False
+                server_detected = False
                 self._bg_request_event.clear()
                 self._active_wait_count += 1
                 try:
@@ -1064,6 +1188,9 @@ class TerminalManager:
                             break
                         if self._user_wake_fn is not None and self._user_wake_fn():
                             user_detached = True
+                            break
+                        if job.listening_ports:
+                            server_detected = True
                             break
                         rem = wait_deadline - time.monotonic()
                         if rem <= 0:
@@ -1101,12 +1228,19 @@ class TerminalManager:
                         "Wait cancelled."
                         if cancelled
                         else (
-                            f"Detached wait while job `{job.job_id}` keeps running in the background — respond to the user without blocking."
-                            if user_detached
-                            else f"Job `{job.job_id}` is still running after waiting {wait_s:.0f}s. Call action='wait' again or action='kill' if stuck."
+                            f"Job `{job.job_id}` is an active listening server on port(s) {job.listening_ports} — stop waiting and interact with it or kill via action='kill'."
+                            if server_detected
+                            else (
+                                f"Detached wait while job `{job.job_id}` keeps running in the background — respond to the user without blocking."
+                                if user_detached
+                                else f"Job `{job.job_id}` is still running after waiting {wait_s:.0f}s. Call action='wait' again or action='kill' if stuck."
+                            )
                         )
                     ),
                 }
+                if server_detected:
+                    wait_payload["detected_server"] = True
+                    wait_payload["listening_ports"] = list(job.listening_ports)
                 if user_detached:
                     wait_payload["backgrounded_by_user"] = True
                 return json.dumps(wait_payload, ensure_ascii=False)
@@ -1123,10 +1257,13 @@ class TerminalManager:
                     res_payload["timed_out"] = True
                 if job.archive_digest:
                     res_payload["archive_digest"] = job.archive_digest
+                if not job.done and job.listening_ports:
+                    res_payload["listening_ports"] = list(job.listening_ports)
                 return json.dumps(res_payload, ensure_ascii=False)
             if act in ("kill", "stop"):
                 target_proc = job.proc
                 job.done = True
+                job.listening_ports = []
                 # Release lock before terminating process tree and waiting
             else:
                 return json.dumps({"error": f"Unknown action: {action}"})
