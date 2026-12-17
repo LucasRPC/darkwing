@@ -1523,7 +1523,7 @@ class DarkwingUI:
         with self._live_lock:
             if self.verbose_tools:
                 self.stop_live()
-                dur = f" · {st_entry['elapsed_s']:.2f}s" if st_entry else ""
+                dur = f" · {st_entry['elapsed_s']:.2f}s" if (st_entry and "(" not in (meta or "")) else ""
                 color = "#5eead4" if status == "ok" else "#fbbf24"
                 glyph = "✓" if status == "ok" else "✗"
                 self.console.print(Text.assemble(("  └ ", "#475569"), (f"{glyph} {meta or status}", color), (dur, "#94a3b8")))
