@@ -316,11 +316,11 @@ def _is_test_runner_command(cmd: str) -> bool:
         import re as _re
 
         _TEST_RUNNER_RE = _re.compile(
-            r"(?:^|[;&|])\s*(?:[^\s;&|]*[/\\])?(?:pytest|unittest|jest|vitest|mocha)(?:\.exe)?\b|"
-            r"\b(?:(?:uv\s+run\s+|poetry\s+run\s+|pipenv\s+run\s+)?(?:pytest|unittest)\b|"
-            r"python(?:\d+(?:\.\d+)?)?(?:\.exe)?\s+-m\s+(?:pytest|unittest)\b|"
+            r"(?:^|[;&|])\s*(?:[^\s;&|]*[/\\])?(?:pytest|unittest|jest|vitest|mocha)(?:\.exe)?(?:\s|$)|"
+            r"\b(?:(?:uv\s+run|poetry\s+run|pipenv\s+run)\s+(?:pytest|unittest)(?:\s|$)|"
+            r"python(?:\d+(?:\.\d+)?)?(?:\.exe)?\s+-m\s+(?:pytest|unittest)(?:\s|$)|"
             r"cargo\s+test\b|go\s+test\b|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|dotnet\s+test\b|"
-            r"(?:^|[\s/\\'\"])(?:test_[A-Za-z0-9_]+\.py|[A-Za-z0-9_]+_test\.(?:py|js|ts|go))\b)",
+            r"(?:^|[\s/\\'\"])(?:test_[A-Za-z0-9_]+\.py|[A-Za-z0-9_]+_test\.(?:py|js|ts|go))(?:\s|['\"]|$))",
             _re.IGNORECASE,
         )
     return bool(_TEST_RUNNER_RE.search(cmd or ""))

@@ -78,15 +78,19 @@ def test_skills_parse_multiline_yaml_comments_and_respect_disable_model_invocati
     assert err_notask and "Provide a task" in err_notask
 
 
-def test_bundled_system_harmonization_in_sync_and_parsed_cleanly():
+def test_bundled_system_harmonization_in_sync_and_parsed_cleanly(tmp_path, monkeypatch):
     top_copy = ROOT_DIR / "skills" / "system-harmonization" / "SKILL.md"
     bundled_copy = ROOT_DIR / "darkwing" / "bundled_skills" / "system-harmonization" / "SKILL.md"
     assert top_copy.read_bytes() == bundled_copy.read_bytes()
 
-    skills = {s.name: s for s in discover_skills()}
+    # Isolate from developer-local ~/.agents/skills so bundled SKILL.md is always verified directly
+    from pathlib import Path as _Path
+
+    monkeypatch.setattr(_Path, "home", classmethod(lambda cls: tmp_path))
+    skills = {s.name: s for s in discover_skills(home=tmp_path)}
     assert "system-harmonization" in skills
     desc = skills["system-harmonization"].description
-    assert desc and desc != ">-" and "existing codebase" in desc.lower()
+    assert desc and desc != ">-" and "software system" in desc.lower()
 
 
 def test_handoff_prompts_apply_model_guidance_with_or_without_tools(tmp_path):

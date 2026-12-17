@@ -1702,9 +1702,14 @@ class TurnEvidenceTracker:
                 )
             # Near-duplicate output detector: catches minor command mutations (e.g. range(6)->range(8))
             # that keep producing the exact same output prefix without making progress.
+            # Skip test-suite commands (they use the dedicated test-convergence stall detector above).
             norm_out = re.sub(r"\s+", " ", str(data.get("output") or "")).strip()
-            if tool_name == "terminal" and len(norm_out) >= 40:
-                out_sample = (norm_out[:120] + "|" + norm_out[-120:]) if len(norm_out) > 120 else norm_out
+            cmd_str = str(args.get("command") or "")
+            if tool_name == "terminal" and len(norm_out) >= 40 and not _TEST_SUITE_CMD_RE.search(cmd_str):
+                # For long outputs (>240 chars), include both head+tail so changes past char 240 are
+                # never misclassified as no-progress; for short probe dumps (<=240 chars), match the
+                # 120-char prefix so minor command tweaks producing the same prefix still trigger.
+                out_sample = (norm_out[:120] + "|" + norm_out[-120:]) if len(norm_out) > 240 else norm_out[:120]
                 out_sig = hashlib.sha256(f"{tool_name}|{out_sample}".encode("utf-8", errors="ignore")).hexdigest()[:16]
                 out_count = self._output_counts.get(out_sig, 0) + 1
                 self._output_counts[out_sig] = out_count
