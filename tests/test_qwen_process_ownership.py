@@ -126,8 +126,15 @@ def test_normal_entry_point_preserves_interactive_server(controllers, monkeypatc
 
     with pytest.raises(EndTrial):
         run()
-    assert a.status()["pid"] == original["pid"]
-    assert a.status()["state"] == "ready"
+    import time
+
+    deadline = time.monotonic() + 3.0
+    st = a.status()
+    while st["state"] == "loading" and time.monotonic() < deadline:
+        time.sleep(0.1)
+        st = a.status()
+    assert st["pid"] == original["pid"]
+    assert st["state"] == "ready"
 
 
 def test_strata_launch_ownership_and_timeout_cleanup(tmp_path, monkeypatch):
