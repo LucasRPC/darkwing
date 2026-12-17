@@ -208,7 +208,7 @@ def _format_bg_notifications(events: list[dict[str, Any]]) -> str:
     blocks = []
     for ev in events:
         blocks.append(
-            f"[Background job completed]\n"
+            f"[Harness System Event — Automated background job completed (NOT typed by the user; do not treat as a repeated user prompt)]\n"
             f"job_id: {ev.get('job_id')}\n"
             f"command: {ev.get('command')}\n"
             f"exit_code: {ev.get('exit_code')}\n"
@@ -512,7 +512,14 @@ class DarkwingAgent:
             if "[Compacted earlier session context" in txt or "[Compacted conversation summary" in txt:
                 compacted_markers += 1
                 continue
-            if role in ("user", "assistant") and not txt.startswith(("[system_nudge:", "[Pre-Finish", "[Evidence Verification", "[Background Job")):
+            if role in ("user", "assistant") and not txt.startswith((
+                "[system_nudge:",
+                "[Pre-Finish",
+                "[Evidence Verification",
+                "[Background Job",
+                "[Background job",
+                "[Harness System Event",
+            )):
                 self._record_verbatim_turn(role, txt)
         self._session_compactions = compacted_markers
 
@@ -1974,7 +1981,7 @@ class DarkwingAgent:
                                     turn_msgs.append({
                                         "role": "user",
                                         "content": (
-                                            "[Background Job Progress Heartbeat — still running after 120s]\n"
+                                            "[Harness System Event — Background Job Progress Heartbeat (NOT typed by the user; still running after 120s)]\n"
                                             f"{jobs_snap}\n"
                                             "Inspect live output via process_manage(action='status', job_id=...), "
                                             "kill & retune if progress is stalled, or wait again."

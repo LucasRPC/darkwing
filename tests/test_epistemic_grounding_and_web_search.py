@@ -230,3 +230,16 @@ def test_system_prompt_includes_epistemic_calibration_and_keeps_handoffs(tmp_pat
     assert "compacted>0" in sp
     assert qwen_handoff_prompt(sp) != sp
     assert luna_handoff_prompt(sp) != sp
+
+
+def test_bg_notification_label_and_read_archive_bg_job_id_hint(tmp_path: Path) -> None:
+    from darkwing.core.agent import _format_bg_notifications
+    from darkwing.core.epoch_archive import EpochArchiveStore
+
+    note = _format_bg_notifications([{"job_id": "bg_1971479c", "command": "echo hi", "exit_code": 0, "elapsed_s": 12.0, "output": "hi"}])
+    assert "Harness System Event" in note and "NOT typed by the user" in note
+
+    store = EpochArchiveStore(tmp_path / "arch.sqlite3")
+    err = json.loads(read_archive_tool(store, mode="read", digest="bg_1971479c"))
+    assert "process_manage" in err["error"] and "bg_1971479c" in err["error"]
+

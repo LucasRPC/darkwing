@@ -101,6 +101,14 @@ def read_archive_tool(
         return json.dumps({"entries": store.list_entries(limit=int(limit or 20))}, ensure_ascii=False)
     if not digest:
         return json.dumps({"error": "A digest is required for read or search. Use mode='locate' with a literal query to find matching outputs in this session."})
+    if digest.strip().lower().startswith("bg_"):
+        jid = digest.strip()
+        return json.dumps({
+            "error": (
+                f"{jid!r} is a background terminal job_id, not an archive digest. "
+                f"Use process_manage(action='output', job_id={jid!r}) or process_manage(action='status', job_id={jid!r}) instead."
+            )
+        })
     if m == "search":
         res = store.search(digest, query, max_matches=min(30, max(1, int(limit or 12))))
         return json.dumps(res, ensure_ascii=False)
