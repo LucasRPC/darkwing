@@ -419,6 +419,72 @@ def test_live_composer_slash_menu_tab_complete_and_safe_midturn_execution(tmp_pa
     ui.end_turn_display()
 
 
+def test_live_composer_arrow_history_and_no_win32_scancode_leak(tmp_path):
+    from darkwing.cli.main import _TurnInputController
+
+    hist_file = tmp_path / "history.txt"
+    ui = DarkwingUI(history_path=hist_file)
+    ui.record_prompt_history("first prompt")
+    ui.record_prompt_history("second prompt")
+    assert ui.get_prompt_history() == ["first prompt", "second prompt"]
+
+    ctrl = _TurnInputController(
+        on_cancel=lambda: None,
+        history=ui.get_prompt_history(),
+        on_record_history=ui.record_prompt_history,
+    )
+
+    # 1. Start typing a partial draft, press Win32 Up Arrow (\xe0 + 'H') twice -> recalls older prompts
+    for ch in "wip":
+        ctrl.feed_char(ch)
+    ctrl.feed_char("\xe0", peek_next=lambda: "H")
+    assert "".join(ctrl._draft) == "second prompt"
+    # Even if \xe0 arrives with peek_next=None (split across feed_char calls), 'H' MUST NOT leak into draft!
+    ctrl.feed_char("\xe0", peek_next=None)
+    ctrl.feed_char("H")
+    assert "".join(ctrl._draft) == "first prompt"
+
+    # 2. Press Win32 Down Arrow (\xe0 + 'P') twice -> moves forward and restores saved draft
+    ctrl.feed_char("\xe0", peek_next=lambda: "P")
+    assert "".join(ctrl._draft) == "second prompt"
+    ctrl.feed_char("\xe0", peek_next=None)
+    ctrl.feed_char("P")
+    assert "".join(ctrl._draft) == "wip"
+
+    # 3. Other Win32 scan codes (\xe0K Left, \xe0M Right, \x00< F2) never leak letters into draft
+    ctrl.feed_char("\xe0", peek_next=lambda: "K")
+    ctrl.feed_char("\xe0", peek_next=None)
+    ctrl.feed_char("M")
+    ctrl.feed_char("\x00", peek_next=None)
+    ctrl.feed_char("<")
+    assert "".join(ctrl._draft) == "wip"
+
+    # 4. ANSI/VT100 arrow sequences (ESC[A / ESC[B / ESCOA / ESCOB) also navigate history cleanly
+    seq_up = iter("[A")
+    ctrl.feed_char("\x1b", peek_next=lambda: next(seq_up, None))
+    assert "".join(ctrl._draft) == "second prompt"
+    seq_up2 = iter("OA")
+    ctrl.feed_char("\x1b", peek_next=lambda: next(seq_up2, None))
+    assert "".join(ctrl._draft) == "first prompt"
+    seq_dn = iter("[B")
+    ctrl.feed_char("\x1b", peek_next=lambda: next(seq_dn, None))
+    assert "".join(ctrl._draft) == "second prompt"
+    seq_dn2 = iter("OB")
+    ctrl.feed_char("\x1b", peek_next=lambda: next(seq_dn2, None))
+    assert "".join(ctrl._draft) == "wip"
+
+    # 5. Submitting a follow-up persists to DarkwingUI history so idle & future turns both see it
+    ctrl.feed_char("\r")
+    assert ctrl.pop_queued() == ("wip", [])
+    assert ui.get_prompt_history() == ["first prompt", "second prompt", "wip"]
+
+    # 6. Literal Unicode 'à' (\xe0 with is_extended_prefix=False) inserts 'à' without eating next key
+    ctrl.feed_char("\xe0", is_extended_prefix=False)
+    ctrl.feed_char("x")
+    assert "".join(ctrl._draft) == "\xe0x"
+
+
+
 
 
 

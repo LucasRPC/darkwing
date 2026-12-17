@@ -673,6 +673,49 @@ class DarkwingUI:
                 session_kwargs["input"] = ptk_input
             self._ptk_session = PromptSession(**session_kwargs)
 
+    def get_prompt_history(self, limit: int = 200) -> list[str]:
+        """Return chronological (oldest -> newest) prompt history for live composer Up/Down recall."""
+        items: list[str] = []
+        if self._ptk_session is not None:
+            try:
+                hist = self._ptk_session.history
+                loaded = list(hist.get_strings())
+                if not loaded:
+                    loaded = list(reversed(list(hist.load_history_strings())))
+                items = loaded
+            except Exception:
+                items = []
+        if not items and self.history_path and self.history_path.exists():
+            try:
+                if _HAS_PTK:
+                    items = list(reversed(list(FileHistory(str(self.history_path)).load_history_strings())))
+            except Exception:
+                items = []
+        dedup: list[str] = []
+        for s in items:
+            s_clean = str(s).strip()
+            if not s_clean:
+                continue
+            if not dedup or dedup[-1] != s_clean:
+                dedup.append(s_clean)
+        return dedup[-limit:]
+
+    def record_prompt_history(self, text: str) -> None:
+        """Persist a prompt submitted in the live composer so idle and in-turn Up/Down both recall it."""
+        clean = (text or "").strip()
+        if not clean:
+            return
+        try:
+            existing = self.get_prompt_history(limit=1)
+            if existing and existing[-1] == clean:
+                return
+            if self._ptk_session is not None:
+                self._ptk_session.history.append_string(clean)
+            elif _HAS_PTK and self.history_path:
+                FileHistory(str(self.history_path)).append_string(clean)
+        except Exception:
+            pass
+
     def attach_pending_image(self, img_path: Path) -> int:
         p = Path(img_path)
         self.pending_images.append(p)

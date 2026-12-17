@@ -255,6 +255,8 @@ class _TurnInputController:
         paste_image_fn: Optional[Callable[[], Optional[Path]]] = None,
         paste_text_fn: Optional[Callable[[], Optional[str]]] = None,
         paste_store: Optional[object] = None,
+        history: Optional[list[str]] = None,
+        on_record_history: Optional[Callable[[str], None]] = None,
     ) -> None:
         from darkwing.cli.ui import PasteStore
 
@@ -263,6 +265,7 @@ class _TurnInputController:
         self._on_background = on_background
         self._on_slash_command = on_slash_command
         self._on_ui_update = on_ui_update
+        self._on_record_history = on_record_history
         self._paste_image_fn = paste_image_fn
         self._paste_text_fn = paste_text_fn
         self._paste_store: PasteStore = paste_store if isinstance(paste_store, PasteStore) else PasteStore()
@@ -270,10 +273,79 @@ class _TurnInputController:
         self._draft_images: list[Path] = []
         self._queue: deque[tuple[str, list[str]]] = deque()
         self._post_turn_commands: deque[tuple[str, list[str]]] = deque()
+        self._history: list[str] = []
+        for h_item in (history or []):
+            h_clean = str(h_item).strip()
+            if h_clean and (not self._history or self._history[-1] != h_clean):
+                self._history.append(h_clean)
+        self._history_idx: Optional[int] = None
+        self._history_saved_draft: str = ""
+        self._pending_scan_prefix = False
         self._in_bracketed_paste = False
         self._bracketed_paste_buf: list[str] = []
         self._bracketed_paste_tail = ""
         self.cancelled = False
+
+    def _reset_history_cursor(self) -> None:
+        self._history_idx = None
+        self._history_saved_draft = ""
+
+    def _append_history_unlocked(self, text: str) -> bool:
+        clean = (text or "").strip()
+        if not clean:
+            return False
+        if not self._history or self._history[-1] != clean:
+            self._history.append(clean)
+            if len(self._history) > 250:
+                self._history = self._history[-250:]
+            return True
+        return False
+
+    def _navigate_history(self, delta: int) -> None:
+        """Navigate prompt history (delta=-1 for Up/older, delta=+1 for Down/newer)."""
+        changed = False
+        with self._lock:
+            if not self._history:
+                return
+            if delta < 0:
+                if self._history_idx is None:
+                    self._history_saved_draft = "".join(self._draft)
+                    self._history_idx = len(self._history) - 1
+                elif self._history_idx > 0:
+                    self._history_idx -= 1
+                else:
+                    return
+                recalled = self._history[self._history_idx]
+                self._paste_store.clear()
+                self._draft = [recalled] if recalled else []
+                changed = True
+            elif delta > 0:
+                if self._history_idx is None:
+                    return
+                if self._history_idx < len(self._history) - 1:
+                    self._history_idx += 1
+                    recalled = self._history[self._history_idx]
+                    self._paste_store.clear()
+                    self._draft = [recalled] if recalled else []
+                else:
+                    self._history_idx = None
+                    restored = self._history_saved_draft
+                    self._history_saved_draft = ""
+                    self._paste_store.clear()
+                    self._draft = [restored] if restored else []
+                changed = True
+        if changed:
+            self._emit_ui()
+
+    def _handle_extended_scan_code(self, scan: Optional[str]) -> None:
+        if not scan:
+            return
+        if scan == "H":  # Up Arrow
+            self._navigate_history(-1)
+        elif scan == "P":  # Down Arrow
+            self._navigate_history(+1)
+        # Other Win32 extended keys (K=Left, M=Right, G=Home, O=End, S=Del, I=PgUp, Q=PgDn, Fn)
+        # are intentionally consumed here so their scan-code letters never leak into _draft.
 
     def _emit_ui(self, notice: str = "") -> None:
         if self._on_ui_update is None:
@@ -293,6 +365,7 @@ class _TurnInputController:
             return
         notice = ""
         with self._lock:
+            self._reset_history_cursor()
             cur = "".join(self._draft)
             del_n, ins_txt, bid, collapsed = self._paste_store.record_paste(raw_text, before_cursor=cur)
             if del_n > 0:
@@ -319,15 +392,27 @@ class _TurnInputController:
                 return
         self._emit_ui("No image on clipboard (Win+Shift+S first)")
 
-    def feed_char(self, ch: str, *, peek_next: Optional[Callable[[], Optional[str]]] = None) -> None:
+    def feed_char(
+        self,
+        ch: str,
+        *,
+        peek_next: Optional[Callable[[], Optional[str]]] = None,
+        is_extended_prefix: bool = True,
+    ) -> None:
         if not ch:
             return
         if ch == "\x03":  # Ctrl+C always cancels immediately
+            self._pending_scan_prefix = False
             self._in_bracketed_paste = False
             self._bracketed_paste_buf.clear()
             self._bracketed_paste_tail = ""
             self.cancelled = True
             self._on_cancel()
+            return
+
+        if self._pending_scan_prefix:
+            self._pending_scan_prefix = False
+            self._handle_extended_scan_code(ch)
             return
 
         if self._in_bracketed_paste:
@@ -356,6 +441,7 @@ class _TurnInputController:
                     self._draft.clear()
                     self._draft_images.clear()
                     self._paste_store.clear()
+                    self._reset_history_cursor()
                 if had_draft:
                     self._emit_ui("Draft cleared — press Esc again to cancel turn")
                 else:
@@ -380,7 +466,8 @@ class _TurnInputController:
                     seq_chars.append(seq_ch)
                     if 0x40 <= ord(seq_ch) <= 0x7E:
                         break
-                if nxt == "[" and "".join(seq_chars) == "200~":
+                seq = "".join(seq_chars)
+                if nxt == "[" and seq == "200~":
                     self._in_bracketed_paste = True
                     self._bracketed_paste_buf.clear()
                     self._bracketed_paste_tail = ""
@@ -390,11 +477,18 @@ class _TurnInputController:
                         if pc is None:
                             break
                         self.feed_char(pc)
+                elif seq == "A":  # ANSI Up Arrow (ESC[A / ESCOA)
+                    self._navigate_history(-1)
+                elif seq == "B":  # ANSI Down Arrow (ESC[B / ESCOB)
+                    self._navigate_history(+1)
             return
 
-        if ch in ("\x00", "\xe0"):  # Win32 console extended scan-code prefix
-            if peek_next is not None:
-                _ = peek_next()
+        if is_extended_prefix and ch in ("\x00", "\xe0"):  # Win32 console extended scan-code prefix
+            scan = peek_next() if peek_next is not None else None
+            if scan is not None:
+                self._handle_extended_scan_code(scan)
+            else:
+                self._pending_scan_prefix = True
             return
 
         if ch == "\x02":  # Ctrl+B moves active foreground command / wait to background
@@ -415,6 +509,7 @@ class _TurnInputController:
 
         if ch in ("\r", "\n"):  # Enter commits draft into queued follow-up / mid-turn steering (or executes live slash commands)
             slash_cmd: Optional[str] = None
+            recorded_text: str = ""
             with self._lock:
                 raw_text = "".join(self._draft).strip()
                 text = self._paste_store.expand(raw_text, clear_after=True).strip() if raw_text else ""
@@ -423,12 +518,22 @@ class _TurnInputController:
                     return
                 self._draft.clear()
                 self._draft_images.clear()
+                self._reset_history_cursor()
                 if text.startswith("/") and not imgs:
                     from darkwing.cli.ui import resolve_slash_prefix
                     resolved = resolve_slash_prefix(text)
                     slash_cmd = resolved or text
+                    if self._append_history_unlocked(slash_cmd):
+                        recorded_text = slash_cmd
                 else:
                     self._queue.append((text, imgs))
+                    if text and self._append_history_unlocked(raw_text if "[Pasted text #" in raw_text else text):
+                        recorded_text = raw_text if "[Pasted text #" in raw_text else text
+            if recorded_text and self._on_record_history is not None:
+                try:
+                    self._on_record_history(recorded_text)
+                except Exception:
+                    pass
             if slash_cmd is not None:
                 handled_note = self._on_slash_command(slash_cmd) if self._on_slash_command is not None else None
                 if handled_note is not None:
@@ -443,6 +548,7 @@ class _TurnInputController:
 
         if ch in ("\x08", "\x7f"):  # Backspace
             with self._lock:
+                self._reset_history_cursor()
                 if self._draft:
                     cur = "".join(self._draft)
                     pill = self._paste_store.trailing_pill(cur)
@@ -463,6 +569,7 @@ class _TurnInputController:
 
         if ch == "\x17":  # Ctrl+W delete word
             with self._lock:
+                self._reset_history_cursor()
                 cur = "".join(self._draft).rstrip()
                 idx = cur.rfind(" ")
                 new_s = cur[: idx + 1] if idx >= 0 else ""
@@ -472,6 +579,7 @@ class _TurnInputController:
 
         if ch == "\x15":  # Ctrl+U clear draft
             with self._lock:
+                self._reset_history_cursor()
                 self._draft.clear()
                 self._draft_images.clear()
                 self._paste_store.clear()
@@ -480,6 +588,7 @@ class _TurnInputController:
 
         if ch == "\t":
             with self._lock:
+                self._reset_history_cursor()
                 cur = "".join(self._draft)
                 if cur.lstrip().startswith("/"):
                     from darkwing.cli.ui import match_slash_commands
@@ -493,6 +602,7 @@ class _TurnInputController:
 
         if ch.isprintable():
             with self._lock:
+                self._reset_history_cursor()
                 self._draft.append(ch)
             self._emit_ui()
 
@@ -602,6 +712,16 @@ def _run_with_cancel_keys(
             return f"Running bg: {summary}"
         return None
 
+    initial_history: list[str] = []
+    if hasattr(ui, "get_prompt_history"):
+        try:
+            initial_history = list(ui.get_prompt_history())
+        except Exception:
+            initial_history = []
+    cur_prompt_clean = (prompt or "").strip()
+    if cur_prompt_clean and (not initial_history or initial_history[-1] != cur_prompt_clean):
+        initial_history.append(cur_prompt_clean)
+
     ctrl = _TurnInputController(
         on_cancel=_trigger_cancel,
         on_background=agent.request_background_active,
@@ -612,13 +732,57 @@ def _run_with_cancel_keys(
         paste_image_fn=lambda: grab_clipboard_image(agent.home),
         paste_text_fn=grab_clipboard_text,
         paste_store=getattr(ui, "paste_store", None),
+        history=initial_history,
+        on_record_history=getattr(ui, "record_prompt_history", None),
     )
 
     def _key_watcher() -> None:
         try:
+            import ctypes
+            import ctypes.wintypes as wt
             import msvcrt
         except ImportError:
             return
+
+        class _KeyEventRecord(ctypes.Structure):
+            _fields_ = [
+                ("bKeyDown", wt.BOOL),
+                ("wRepeatCount", wt.WORD),
+                ("wVirtualKeyCode", wt.WORD),
+                ("wVirtualScanCode", wt.WORD),
+                ("UnicodeChar", wt.WCHAR),
+                ("dwControlKeyState", wt.DWORD),
+            ]
+
+        class _InputEventUnion(ctypes.Union):
+            _fields_ = [("KeyEvent", _KeyEventRecord)]
+
+        class _InputRecord(ctypes.Structure):
+            _fields_ = [("EventType", wt.WORD), ("_pad", wt.WORD), ("Event", _InputEventUnion)]
+
+        _k32 = getattr(ctypes, "windll", None)
+        _k32 = getattr(_k32, "kernel32", None) if _k32 is not None else None
+        _h_in = _k32.GetStdHandle(-10) if _k32 is not None else None
+        _modifier_vks = {0x10, 0x11, 0x12, 0x14, 0x5B, 0x5C, 0x90, 0x91}
+
+        def _peek_win32_key_is_extended() -> Optional[bool]:
+            """Distinguish Win32 extended/function keys (UnicodeChar==0) from literal Unicode 'à' (0xE0)."""
+            if _k32 is None or not _h_in:
+                return None
+            try:
+                buf = (_InputRecord * 64)()
+                n_read = wt.DWORD(0)
+                if not _k32.PeekConsoleInputW(_h_in, buf, 64, ctypes.byref(n_read)):
+                    return None
+                for i in range(n_read.value):
+                    if buf[i].EventType == 1 and buf[i].Event.KeyEvent.bKeyDown:
+                        ke = buf[i].Event.KeyEvent
+                        if ke.wVirtualKeyCode in _modifier_vks:
+                            continue
+                        return ke.UnicodeChar == "\x00"
+            except Exception:
+                return None
+            return None
 
         def _peek_next() -> Optional[str]:
             deadline = time.monotonic() + 0.018
@@ -628,18 +792,31 @@ def _run_with_cancel_keys(
                 time.sleep(0.002)
             return None
 
+        def _feed_raw_key(raw_ch: str, is_ext: Optional[bool]) -> None:
+            # Windows UCRT bug: msvcrt.kbhit() does NOT check _getwch()'s internal wide pushback
+            # buffer (wchbuf), so calling kbhit() after a '\x00'/'\xe0' extended-key prefix returns 0
+            # and leaks the scan code ('H'=Up, 'P'=Down, 'K'=Left, 'M'=Right) into the next keypress!
+            # Reading the scan code immediately via msvcrt.getwch() pops wchbuf in 0ms without blocking.
+            if not ctrl._in_bracketed_paste and raw_ch in ("\x00", "\xe0") and (raw_ch == "\x00" or is_ext is not False):
+                scan = msvcrt.getwch()
+                ctrl.feed_char(raw_ch, peek_next=lambda _s=scan: _s, is_extended_prefix=True)
+                return
+            ctrl.feed_char(raw_ch, peek_next=_peek_next, is_extended_prefix=(is_ext is not False))
+
         while not stop_watch.is_set():
             if pause_watch.is_set():
                 stop_watch.wait(0.05)
                 continue
             try:
                 if msvcrt.kbhit():
+                    is_ext = _peek_win32_key_is_extended()
                     ch = msvcrt.getwch()
                     # Exclude Win32 extended scan-code prefixes (\x00, \xe0) BEFORE isprintable()
                     # because "\xe0".isprintable() is True (Unicode 'à')!
+                    is_ext_prefix = ch in ("\x00", "\xe0") and (ch == "\x00" or is_ext is not False)
                     if (
                         not ctrl._in_bracketed_paste
-                        and ch not in ("\x00", "\xe0")
+                        and not is_ext_prefix
                         and (ch.isprintable() or ch == "\t")
                         and msvcrt.kbhit()
                     ):
@@ -647,11 +824,13 @@ def _run_with_cancel_keys(
                         idle_deadline = time.monotonic() + 0.012
                         while len(burst) < 200_000 and not stop_watch.is_set():
                             if msvcrt.kbhit():
+                                nxt_ext = _peek_win32_key_is_extended()
                                 nxt_c = msvcrt.getwch()
                                 if nxt_c == "\x03":
                                     ctrl.feed_char(nxt_c, peek_next=_peek_next)
                                     return
-                                if nxt_c not in ("\x00", "\xe0") and (nxt_c.isprintable() or nxt_c in ("\r", "\n", "\t")):
+                                nxt_is_ext_prefix = nxt_c in ("\x00", "\xe0") and (nxt_c == "\x00" or nxt_ext is not False)
+                                if not nxt_is_ext_prefix and (nxt_c.isprintable() or nxt_c in ("\r", "\n", "\t")):
                                     burst.append(nxt_c)
                                     idle_deadline = time.monotonic() + 0.012
                                     continue
@@ -659,9 +838,9 @@ def _run_with_cancel_keys(
                                     ctrl.feed_paste("".join(burst))
                                 else:
                                     for bch in burst:
-                                        ctrl.feed_char(bch, peek_next=_peek_next)
+                                        ctrl.feed_char(bch, peek_next=_peek_next, is_extended_prefix=False)
                                 burst.clear()
-                                ctrl.feed_char(nxt_c, peek_next=_peek_next)
+                                _feed_raw_key(nxt_c, nxt_ext)
                                 break
                             if len(burst) >= 16 and time.monotonic() < idle_deadline:
                                 time.sleep(0.002)
@@ -677,9 +856,9 @@ def _run_with_cancel_keys(
                                 ctrl.feed_paste(joined)
                             else:
                                 for bch in burst:
-                                    ctrl.feed_char(bch, peek_next=_peek_next)
+                                    ctrl.feed_char(bch, peek_next=_peek_next, is_extended_prefix=False)
                     else:
-                        ctrl.feed_char(ch, peek_next=_peek_next)
+                        _feed_raw_key(ch, is_ext)
                     if ctrl.cancelled:
                         return
                     continue
