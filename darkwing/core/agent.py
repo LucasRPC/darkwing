@@ -2969,6 +2969,8 @@ def _is_tool_json_parse_error(exc: Exception) -> bool:
         "failed to parse tool call arguments as json" in msg
         or "json.exception.parse_error" in msg
         or "invalid tool call arguments" in msg
+        or "does not match the expected peg" in msg
+        or "unparsed peg-native output" in msg
     )
 
 

@@ -712,4 +712,25 @@ def test_glimmer_managed_engine_command_thinking_and_sampling(tmp_path: Path, mo
     )
     assert dec_loop.reasoning_effort == "high"
 
+    # Verify llama.cpp b13519 peg-native malformed tool-call errors route to automatic retry_tool_json recovery
+    from darkwing.core.agent import _is_tool_json_parse_error, decide_turn_recovery
+
+    peg_exc = RuntimeError("Error code: 500 - The model produced output that does not match the expected peg-native format")
+    assert _is_tool_json_parse_error(peg_exc) is True
+    rec = decide_turn_recovery(
+        peg_exc,
+        cancelled=False,
+        session_switched=False,
+        parse_retry=0,
+        max_parse_retries=2,
+        reasoning_loop_retries=0,
+        max_reasoning_loop_retries=1,
+        transient_attempt=0,
+        transient_waits=(0.5,),
+        has_image_parts=False,
+        avail_reply_tokens=None,
+        current_max_tokens=4096,
+    )
+    assert rec.action == "retry_tool_json"
+
 
