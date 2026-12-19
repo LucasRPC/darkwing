@@ -30,10 +30,11 @@ from darkwing.core.prompt_sharpen import sharpen_prompt
 from darkwing.tools.command_guard import get_permission_mode
 from darkwing.tools.file_safety import get_read_block_error, redact_secrets
 
-from darkwing.runtime.adaptive_thinking import next_thinking_effort, normalize_thinking_effort
+from darkwing.runtime.adaptive_thinking import is_glimmer_model, next_thinking_effort, normalize_thinking_effort
 from darkwing.runtime.local_qwen import (
     ENGINE_ORDER,
     ENGINE_SPECS,
+    GlimmerControl,
     LocalEngineHub,
     Qwen4Control,
     QwenControl,
@@ -995,6 +996,7 @@ def _run_repl(
     strata: Optional[StrataControl] = None,
     qwen4: Optional[Qwen4Control] = None,
     seppia: Optional[SeppiaControl] = None,
+    glimmer: Optional[GlimmerControl] = None,
     pause_watch: threading.Event,
     auto_sharpen: bool = False,
     auto_attach_live: bool = False,
@@ -1009,6 +1011,7 @@ def _run_repl(
 
     hub = LocalEngineHub(
         seppia=seppia or SeppiaControl(),
+        glimmer=glimmer or GlimmerControl(),
         qwen4=qwen4 or Qwen4Control(),
         qwen=qwen,
         strata=strata or StrataControl(),
@@ -1519,6 +1522,22 @@ def _run_repl(
                 _switch_local_engine(resolved)
                 continue
 
+            if low.startswith("/glimmer") or low.startswith("/muse"):
+                parts_g = line.split(None, 1)
+                sub = parts_g[1].strip().lower() if len(parts_g) > 1 else "status"
+                if sub == "load":
+                    _switch_local_engine("glimmer")
+                elif sub in ("unload", "stop"):
+                    st = hub.glimmer.stop()
+                    _refresh_engine_state()
+                    ui.success(f"Muse Glimmer 1.5 30B stopped (state={st.get('state')}, VRAM freed).")
+                else:
+                    st = hub.glimmer.status()
+                    if st.get("state") == "ready":
+                        cached_engine_key = "glimmer"
+                    ui.render_qwen_status(st)
+                continue
+
             if low.startswith("/qwen4"):
                 sub = line[6:].strip().lower() or "status"
                 target_q4 = _resolve_cli_engine("qwen4") or "qwen4"
@@ -1668,7 +1687,11 @@ def _run_repl(
                     _set_thinking_effort("xhigh")
                     ui.success("Thinking set to XHIGH (unclipped max reasoning — logic/audits sweet spot).")
                 elif rest == "medium":
-                    ui.warn("Qwen4 does not support 'medium' natively (HTTP 400). Use: /think auto | off | low | high | xhigh")
+                    if is_glimmer_model(agent.settings.model):
+                        _set_thinking_effort("medium")
+                        ui.success("Thinking set to MEDIUM (native Muse Glimmer strength=32).")
+                    else:
+                        ui.warn("Qwen4 does not support 'medium' natively (HTTP 400). Use: /think auto | off | low | high | xhigh")
                 else:
                     cur = str(getattr(agent.settings, "thinking_effort", "auto") or "auto").upper()
                     ui.info(f"Thinking is currently {cur}. Use /think auto | off | low | high | xhigh (or press Ctrl+T to cycle).")
@@ -2211,7 +2234,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     group.add_argument("--no-at-expand", action="store_true", help="Disable inline @file prompt expansion in headless mode (fallback: DARKWING_NO_AT_EXPAND=1)")
     group.add_argument("--trajectory-out", default=None, help="Optional JSON file path to save the full headless session transcript and stats")
     group.add_argument("--setup", action="store_true", help="Launch interactive model discovery & provider setup wizard")
-    group.add_argument("--engine", default=None, help="Start a managed engine (qwen4, qwen35, qwen, flash)")
+    group.add_argument("--engine", default=None, help="Start a managed engine (glimmer, qwen4, qwen35, qwen, flash)")
     group.add_argument("--max-iterations", type=int, default=None, help="Max tool iterations per turn (0 = unlimited, default)")
     group.add_argument("--sharpen", action="store_true", help="Sharpen the prompt before running")
     group.add_argument("--auto-qwen", action="store_true", help="Ensure local Qwen 27B server is running before executing")
@@ -2250,7 +2273,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     requested_engine = resolve_engine_key(args.engine) if args.engine else None
     if args.engine and requested_engine is None:
-        print(f"Unknown --engine value: {args.engine!r} (expected qwen4, qwen35, qwen, or flash)", file=sys.stderr)
+        print(f"Unknown --engine value: {args.engine!r} (expected glimmer, qwen4, qwen35, qwen, or flash)", file=sys.stderr)
         return 2
     if requested_engine is None:
         if args.auto_qwen4:
@@ -2370,11 +2393,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     qwen = QwenControl()
     qwen4 = Qwen4Control()
     strata = StrataControl()
+    glimmer = GlimmerControl()
 
     launch: dict = {}
     started_ctrl = None
     if requested_engine is not None:
-        hub = LocalEngineHub(qwen4=qwen4, qwen=qwen, strata=strata)
+        hub = LocalEngineHub(glimmer=glimmer, qwen4=qwen4, qwen=qwen, strata=strata)
         try:
             launch = hub.switch_to(requested_engine)
         except (OSError, RuntimeError) as exc:
@@ -2401,7 +2425,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         cfg["model"] = m_cfg
 
     try:
-        return _run_cli_session(args, cfg, qwen, qwen4=qwen4, strata=strata)
+        return _run_cli_session(args, cfg, qwen, qwen4=qwen4, strata=strata, glimmer=glimmer)
     finally:
         if started_ctrl is not None and launch.get("started_by_call"):
             if hasattr(started_ctrl, "stop_if_started"):
@@ -2417,6 +2441,7 @@ def _run_cli_session(
     *,
     qwen4: Optional[Qwen4Control] = None,
     strata: Optional[StrataControl] = None,
+    glimmer: Optional[GlimmerControl] = None,
 ) -> int:
     if args.query:
         agent_kw = {
@@ -2527,6 +2552,7 @@ def _run_cli_session(
             qwen=qwen,
             qwen4=qwen4,
             strata=strata,
+            glimmer=glimmer,
             pause_watch=pause_watch,
             auto_sharpen=bool((cfg.get("features") or {}).get("auto_sharpen", False)),
             reasoning_override=args.reasoning_effort,

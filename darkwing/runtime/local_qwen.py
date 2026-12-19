@@ -983,6 +983,165 @@ class Qwen35Control(_BaseLocalControl):
         return out
 
 
+GLIMMER_PORT = int(os.environ.get("DARKWING_GLIMMER_PORT", "8087") or 8087)
+GLIMMER_ALIAS = (
+    os.environ.get("DARKWING_GLIMMER_MODEL", "").strip()
+    or "muse-glimmer-1.5-30b"
+)
+GLIMMER_SERVER = LAB_ROOT / "runtimes" / "llama-b13519-cuda135" / "llama-server.exe"
+GLIMMER_MODEL = (
+    LAB_ROOT / "models" / "Muse-Glimmer-1.5-30B" / "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+)
+GLIMMER_DRAFT = (
+    LAB_ROOT / "models" / "Muse-Glimmer-1.5-30B" / "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+)
+GLIMMER_MMPROJ = (
+    LAB_ROOT / "models" / "Muse-Glimmer-1.5-30B" / "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
+)
+GLIMMER_LORA = (
+    LAB_ROOT / "models" / "Muse-Glimmer-1.5-30B" / "Muse-Glimmer-1.5-30B-Uncensored-LoRA.gguf"
+)
+
+
+def _resolve_glimmer_server() -> Path:
+    env_bin = os.environ.get("DARKWING_GLIMMER_SERVER", "").strip()
+    if env_bin:
+        return Path(env_bin)
+    return GLIMMER_SERVER
+
+
+def _resolve_glimmer_model() -> Path:
+    env_m = os.environ.get("DARKWING_GLIMMER_MODEL_PATH", "").strip()
+    if env_m:
+        return Path(env_m)
+    return GLIMMER_MODEL
+
+
+def _resolve_glimmer_draft() -> Path | None:
+    if os.environ.get("DARKWING_GLIMMER_NO_DRAFT", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    env_d = os.environ.get("DARKWING_GLIMMER_DRAFT_PATH", "").strip()
+    p = Path(env_d) if env_d else GLIMMER_DRAFT
+    return p if p.is_file() else None
+
+
+def _resolve_glimmer_mmproj() -> Path | None:
+    if os.environ.get("DARKWING_GLIMMER_NO_VISION", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    env_mm = os.environ.get("DARKWING_GLIMMER_MMPROJ_PATH", "").strip()
+    p = Path(env_mm) if env_mm else GLIMMER_MMPROJ
+    return p if p.is_file() else None
+
+
+def _resolve_glimmer_lora() -> Path | None:
+    raw_toggle = os.environ.get("DARKWING_GLIMMER_LORA", "1").strip().lower()
+    if raw_toggle in ("0", "false", "no", "off"):
+        return None
+    env_l = os.environ.get("DARKWING_GLIMMER_LORA_PATH", "").strip()
+    p = Path(env_l) if env_l else GLIMMER_LORA
+    return p if p.is_file() else None
+
+
+def build_glimmer_command(port: int = GLIMMER_PORT) -> list[str]:
+    """Build verified RTX 3090 command for Meta Muse Glimmer 1.5 30B (QAT INT4 + DFlash-2 + Vision + optional LoRA)."""
+    srv = _resolve_glimmer_server()
+    mdl = _resolve_glimmer_model()
+    draft = _resolve_glimmer_draft()
+    mmproj = _resolve_glimmer_mmproj()
+    lora = _resolve_glimmer_lora()
+    alias = os.environ.get("DARKWING_GLIMMER_MODEL", GLIMMER_ALIAS).strip() or GLIMMER_ALIAS
+    ctx = _env_int("DARKWING_GLIMMER_CTX", 131072, minimum=8192)
+    kv_type = os.environ.get("DARKWING_GLIMMER_KV", "q8_0").strip() or "q8_0"
+    spec_max = _env_int("DARKWING_GLIMMER_SPEC_MAX", 15, minimum=1)
+    img_max_tok = _env_int("DARKWING_GLIMMER_IMAGE_MAX_TOKENS", 4096, minimum=256)
+    cache_ram = _env_int("DARKWING_GLIMMER_CACHE_RAM", 0, minimum=0)
+    cmd = [
+        str(srv),
+        "-m", str(mdl),
+        "--alias", alias,
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "-ngl", "999",
+        "-c", ctx,
+        "-ctk", kv_type,
+        "-ctv", kv_type,
+        "-fa", "on",
+        "--jinja",
+        "-np", "1",
+        "--cache-ram", cache_ram,
+    ]
+    if draft is not None:
+        cmd.extend([
+            "--model-draft", str(draft),
+            "--spec-type", "draft-dflash",
+            "--spec-draft-n-max", spec_max,
+            "-ngld", "999",
+        ])
+    if mmproj is not None:
+        cmd.extend(["--mmproj", str(mmproj), "--image-max-tokens", img_max_tok])
+        if os.environ.get("DARKWING_GLIMMER_MMPROJ_CPU", "").strip().lower() in ("1", "true", "yes"):
+            cmd.append("--no-mmproj-offload")
+    if lora is not None:
+        cmd.extend(["--lora", str(lora)])
+    return cmd
+
+
+class GlimmerControl(_BaseLocalControl):
+    """Manage local Meta Muse Glimmer 1.5 30B (QAT INT4 + DFlash-2 + GPU INT4 Vision + reversible LoRA)."""
+
+    backend_name = "glimmer"
+    display_name = "Meta Muse Glimmer 1.5 30B (INT4 + DFlash-2)"
+    exit_label = "llama-server (Muse Glimmer 1.5)"
+    log_filename = "glimmer.log"
+    default_timeout = 120.0
+    poll_interval = 0.4
+
+    def __init__(self, port: int = GLIMMER_PORT, state_root: Path | None = None) -> None:
+        super().__init__(port=port, state_root=state_root or (get_darkwing_home() / "glimmer-service"))
+
+    def is_installed(self) -> bool:
+        return _resolve_glimmer_server().is_file() and _resolve_glimmer_model().is_file()
+
+    def _is_healthy(self) -> bool:
+        if not _port_busy(self.port):
+            return False
+        served = _query_served_models(self.port, timeout=1.0)
+        if not served:
+            return False
+        want = os.environ.get("DARKWING_GLIMMER_MODEL", GLIMMER_ALIAS).strip() or GLIMMER_ALIAS
+        if not (want in served or any(("glimmer" in m.lower() or "muse" in m.lower()) for m in served)):
+            return False
+        try:
+            with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{self.port}/health", timeout=1.0) as resp:
+                return json.load(resp).get("status") == "ok"
+        except (OSError, ValueError, URLError):
+            return False
+
+    def _build_command(self) -> list[str]:
+        return build_glimmer_command(self.port)
+
+    def _validate_command(self, cmd: list[str]) -> str | None:
+        srv = _resolve_glimmer_server()
+        mdl = _resolve_glimmer_model()
+        if not srv.is_file():
+            return f"Glimmer llama-server not found: {srv}"
+        if not mdl.is_file():
+            return f"Muse Glimmer 1.5 GGUF not found: {mdl}"
+        return None
+
+    def _spawn_cwd(self, cmd: list[str]) -> str:
+        return str(Path(cmd[0]).parent)
+
+    def _enrich_ready(self, out: dict, cmd: list[str]) -> dict:
+        out["model"] = os.environ.get("DARKWING_GLIMMER_MODEL", GLIMMER_ALIAS).strip() or GLIMMER_ALIAS
+        out["n_ctx"] = int(_env_int("DARKWING_GLIMMER_CTX", 131072, minimum=8192))
+        out["kv_cache"] = os.environ.get("DARKWING_GLIMMER_KV", "q8_0").strip() or "q8_0"
+        out["max_output_tokens"] = ENGINE_SPECS["glimmer"]["max_output_tokens"]
+        out["vision_enabled"] = "--mmproj" in cmd
+        out["lora_enabled"] = "--lora" in cmd
+        return out
+
+
 ENGINE_SPECS: dict[str, dict[str, object]] = {
     "seppia": {
         "key": "seppia",
@@ -997,6 +1156,20 @@ ENGINE_SPECS: dict[str, dict[str, object]] = {
         "kv": "int8",
         "speed": "~295–350 tok/s",
         "note": "256K KV · Seppia v0.6.4 DFlash2 · CUDA INT8 Vision · Swift Heretic UD-IQ4_XS + Q8_0 PLE",
+    },
+    "glimmer": {
+        "key": "glimmer",
+        "provider": "llamacpp",
+        "label": "Muse Glimmer 1.5 30B · INT4 + DFlash-2",
+        "short": "Glimmer 1.5 30B",
+        "model": GLIMMER_ALIAS,
+        "port": GLIMMER_PORT,
+        "context_length": 131072,
+        "max_output_tokens": 32768,
+        "thinking_effort": None,
+        "kv": "q8_0",
+        "speed": "~160–325 tok/s",
+        "note": "128K q8_0 KV · llama.cpp b13519 DFlash-2 · GPU INT4 Vision · Reversible LoRA · ~22 GB VRAM",
     },
     "qwen4": {
         "key": "qwen4",
@@ -1058,6 +1231,13 @@ ENGINE_ALIASES: dict[str, str] = {
     "swift": "seppia",
     "heretic": "seppia",
     "fast": "seppia",
+    "glimmer": "glimmer",
+    "muse": "glimmer",
+    "glimmer15": "glimmer",
+    "glimmer-1.5": "glimmer",
+    "muse-glimmer": "glimmer",
+    "muse-glimmer-1.5": "glimmer",
+    "30b": "glimmer",
     "qwen4": "qwen4",
     "q4": "qwen4",
     "35b": "qwen4",
@@ -1084,7 +1264,7 @@ ENGINE_ALIASES: dict[str, str] = {
     "flash-next": "strata",
 }
 
-ENGINE_ORDER: tuple[str, ...] = ("seppia", "qwen4", "qwen35", "qwen", "strata")
+ENGINE_ORDER: tuple[str, ...] = ("seppia", "glimmer", "qwen4", "qwen35", "qwen", "strata")
 
 
 def resolve_engine_key(name: str) -> str | None:
@@ -1092,14 +1272,14 @@ def resolve_engine_key(name: str) -> str | None:
 
 
 def has_managed_local_engines(statuses: dict[str, dict] | None = None) -> bool:
-    """Return True if any managed local GPU runtime (Seppia/Strata/llamAmpere) is running or installed on disk."""
+    """Return True if any managed local GPU runtime (Seppia/Glimmer/Strata/llamAmpere) is running or installed on disk."""
     if statuses:
         for st in statuses.values():
             if isinstance(st, dict) and st.get("state") in ("ready", "loading"):
                 return True
     return any(
         p.is_file()
-        for p in (SEPPIA_EXE, QWEN4_CONFIG, QWEN4_SERVER, QWEN35_MODEL, STRATA_CONFIG, STRATA_SERVER, SERVER)
+        for p in (SEPPIA_EXE, GLIMMER_MODEL, QWEN4_CONFIG, QWEN4_SERVER, QWEN35_MODEL, STRATA_CONFIG, STRATA_SERVER, SERVER)
     )
 
 
@@ -1113,6 +1293,7 @@ class LocalEngineHub:
         self,
         *,
         seppia: SeppiaControl | None = None,
+        glimmer: GlimmerControl | None = None,
         qwen4: Qwen4Control | None = None,
         qwen35: Qwen35Control | None = None,
         qwen: QwenControl | None = None,
@@ -1120,6 +1301,7 @@ class LocalEngineHub:
         lock_root: Path | None = None,
     ) -> None:
         self.seppia = seppia or SeppiaControl()
+        self.glimmer = glimmer or GlimmerControl()
         self.qwen4 = qwen4 or Qwen4Control()
         self.qwen35 = qwen35 or Qwen35Control()
         self.qwen = qwen or QwenControl()
@@ -1130,6 +1312,8 @@ class LocalEngineHub:
         resolved = resolve_engine_key(key)
         if resolved == "seppia":
             return self.seppia
+        if resolved == "glimmer":
+            return self.glimmer
         if resolved == "qwen4":
             return self.qwen4
         if resolved == "qwen35":

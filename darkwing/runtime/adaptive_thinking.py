@@ -204,6 +204,19 @@ def is_qwen4_model(model: str | None) -> bool:
     return "qwen4" in (model or "").strip().lower()
 
 
+def is_glimmer_model(model: str | None) -> bool:
+    low = (model or "").strip().lower()
+    return "glimmer" in low or "muse-glimmer" in low
+
+
+def _normalize_glimmer_effort(effort: str | None, *, default: str = "low") -> str:
+    """Clamp to Meta Muse Glimmer 1.5's strict Jinja enum: ('low', 'medium', 'high', 'xhigh')."""
+    val = (effort or "").strip().lower()
+    if val in ("low", "medium", "high", "xhigh"):
+        return val
+    return default
+
+
 def _extract_text(content: Any) -> str:
     if isinstance(content, str):
         return content
@@ -341,6 +354,9 @@ def build_auxiliary_thinking_kwargs(
     if is_qwen4_model(model):
         resolved_effort = effort or ("high" if enable_thinking else "off")
         return {"chat_template_kwargs": {"reasoning_effort": resolved_effort}}
+    if is_glimmer_model(model):
+        resolved_effort = _normalize_glimmer_effort(effort or ("high" if enable_thinking else "low"), default="low")
+        return {"chat_template_kwargs": {"reasoning_effort": resolved_effort}}
     eb: dict[str, Any] = {"chat_template_kwargs": {"enable_thinking": bool(enable_thinking)}}
     if reasoning_budget is not None:
         eb["reasoning_budget"] = int(reasoning_budget)
@@ -379,12 +395,13 @@ def apply_adaptive_thinking_kwargs(
         return ThinkingDecision(base_enabled, "non_llamacpp_endpoint", reasoning_effort=effort_mode)
 
     q4 = is_qwen4_model(model_name)
+    glimmer = is_glimmer_model(model_name)
     decision = decide_thinking(
         messages,
         iteration=iteration,
         base_enabled=base_enabled,
         effort_mode=effort_mode,
-        qwen4=q4,
+        qwen4=(q4 or glimmer),
         pinned_effort=pinned_effort,
         has_tools=tools_attached,
         recovery_effort_override=recovery_effort_override,
@@ -401,6 +418,29 @@ def apply_adaptive_thinking_kwargs(
         ctk["reasoning_effort"] = q4_eff
         eb.pop("reasoning_budget", None)
         eb.pop("reasoning_budget_tokens", None)
+    elif glimmer:
+        # Meta Muse Glimmer 1.5's Jinja template strictly validates reasoning_effort in
+        # ('low', 'medium', 'high', 'xhigh') and HTTP 500s on 'off'/'none'. Preserve explicit
+        # 'medium', clamp 'off' -> 'low' (Reasoning strength: 8), and omit legacy budgets.
+        ctk.pop("enable_thinking", None)
+        raw_mode = normalize_thinking_effort(effort_mode, base_enabled=base_enabled)
+        if recovery_effort_override is None and raw_mode == "medium":
+            g_eff = "medium"
+        else:
+            g_eff = _normalize_glimmer_effort(
+                decision.reasoning_effort or ("high" if decision.enable_thinking else "low"),
+                default="low",
+            )
+        ctk["reasoning_effort"] = g_eff
+        eb.pop("reasoning_budget", None)
+        eb.pop("reasoning_budget_tokens", None)
+        if decision.reasoning_effort != g_eff or not decision.enable_thinking:
+            decision = ThinkingDecision(
+                enable_thinking=True,
+                reason=decision.reason,
+                thinking_budget=None,
+                reasoning_effort=g_eff,
+            )
     else:
         ctk["enable_thinking"] = decision.enable_thinking
         if decision.enable_thinking and decision.thinking_budget:

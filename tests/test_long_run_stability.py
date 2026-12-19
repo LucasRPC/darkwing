@@ -562,3 +562,119 @@ def test_seppia_managed_engine_command_and_aliases() -> None:
         srv.shutdown()
         srv.server_close()
 
+
+def test_glimmer_managed_engine_command_thinking_and_sampling(tmp_path: Path, monkeypatch) -> None:
+    """Verify Meta Muse Glimmer 1.5 30B engine wiring, LoRA/DFlash2/Vision toggles, effort clamp, and sampling."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from darkwing.runtime.adaptive_thinking import (
+        apply_adaptive_thinking_kwargs,
+        build_auxiliary_thinking_kwargs,
+        is_glimmer_model,
+    )
+    from darkwing.runtime.local_qwen import (
+        ENGINE_ORDER,
+        ENGINE_SPECS,
+        GlimmerControl,
+        build_glimmer_command,
+        resolve_engine_key,
+    )
+
+    assert "glimmer" in ENGINE_ORDER
+    assert resolve_engine_key("glimmer") == "glimmer"
+    assert resolve_engine_key("muse") == "glimmer"
+    assert resolve_engine_key("muse-glimmer") == "glimmer"
+    assert resolve_engine_key("glimmer15") == "glimmer"
+    assert ENGINE_SPECS["glimmer"]["context_length"] == 131072
+    assert ENGINE_SPECS["glimmer"]["port"] == 8087
+
+    # Create fake GGUF files so command builder tests are 100% deterministic offline/in CI
+    fake_srv = tmp_path / "llama-server.exe"
+    fake_mdl = tmp_path / "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+    fake_draft = tmp_path / "dflash.gguf"
+    fake_mm = tmp_path / "mmproj.gguf"
+    fake_lora = tmp_path / "uncensored-lora.gguf"
+    for fp in (fake_srv, fake_mdl, fake_draft, fake_mm, fake_lora):
+        fp.write_bytes(b"GGUF")
+
+    monkeypatch.setenv("DARKWING_GLIMMER_SERVER", str(fake_srv))
+    monkeypatch.setenv("DARKWING_GLIMMER_MODEL_PATH", str(fake_mdl))
+    monkeypatch.setenv("DARKWING_GLIMMER_DRAFT_PATH", str(fake_draft))
+    monkeypatch.setenv("DARKWING_GLIMMER_MMPROJ_PATH", str(fake_mm))
+    monkeypatch.setenv("DARKWING_GLIMMER_LORA_PATH", str(fake_lora))
+    monkeypatch.setenv("DARKWING_GLIMMER_LORA", "1")
+    monkeypatch.delenv("DARKWING_GLIMMER_NO_DRAFT", raising=False)
+    monkeypatch.delenv("DARKWING_GLIMMER_NO_VISION", raising=False)
+
+    cmd = build_glimmer_command(port=8097)
+    assert "--port" in cmd and "8097" in cmd
+    assert "-ctk" in cmd and "q8_0" in cmd
+    assert "--spec-type" in cmd and "draft-dflash" in cmd
+    assert "--model-draft" in cmd and str(fake_draft) in cmd
+    assert "--mmproj" in cmd and str(fake_mm) in cmd
+    assert "--lora" in cmd and str(fake_lora) in cmd
+
+    # Verify reversible LoRA, vision, and draft toggles cleanly disable optional attachments
+    monkeypatch.setenv("DARKWING_GLIMMER_LORA", "0")
+    monkeypatch.setenv("DARKWING_GLIMMER_NO_VISION", "1")
+    monkeypatch.setenv("DARKWING_GLIMMER_NO_DRAFT", "1")
+    cmd_stock = build_glimmer_command(port=8097)
+    assert "--lora" not in cmd_stock
+    assert "--mmproj" not in cmd_stock
+    assert "--model-draft" not in cmd_stock
+
+    # Verify GlimmerControl._is_healthy()
+    class _GlimmerMock(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/v1/models":
+                body = json.dumps({"data": [{"id": "muse-glimmer-1.5-30b"}]}).encode()
+            elif self.path == "/health":
+                body = json.dumps({"status": "ok"}).encode()
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args) -> None:
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _GlimmerMock)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        ctrl = GlimmerControl(port=srv.server_address[1])
+        assert ctrl.is_installed() is True
+        assert ctrl._is_healthy() is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Verify adaptive thinking strictly clamps 'off' -> 'low' (Jinja raises 500 on 'off') and preserves 'medium'
+    assert is_glimmer_model("muse-glimmer-1.5-30b") is True
+    assert is_glimmer_model("swift-qwen4-35b") is False
+
+    ak_off: dict = {"model": "muse-glimmer-1.5-30b", "messages": [{"role": "user", "content": "hi"}]}
+    dec_off = apply_adaptive_thinking_kwargs(
+        ak_off, ak_off["messages"], base_url="http://127.0.0.1:8087/v1", effort_mode="off",
+    )
+    assert ak_off["extra_body"]["chat_template_kwargs"] == {"reasoning_effort": "low"}
+    assert "reasoning_budget" not in ak_off["extra_body"]
+    assert dec_off.reasoning_effort == "low"
+
+    ak_med: dict = {"model": "muse-glimmer-1.5-30b", "messages": [{"role": "user", "content": "solve"}]}
+    dec_med = apply_adaptive_thinking_kwargs(
+        ak_med, ak_med["messages"], base_url="http://127.0.0.1:8087/v1", effort_mode="medium",
+    )
+    assert ak_med["extra_body"]["chat_template_kwargs"] == {"reasoning_effort": "medium"}
+    assert dec_med.reasoning_effort == "medium"
+
+    aux_off = build_auxiliary_thinking_kwargs("muse-glimmer-1.5-30b", enable_thinking=False, effort="off")
+    assert aux_off == {"chat_template_kwargs": {"reasoning_effort": "low"}}
+    aux_med = build_auxiliary_thinking_kwargs("muse-glimmer-1.5-30b", enable_thinking=True, effort="medium")
+    assert aux_med == {"chat_template_kwargs": {"reasoning_effort": "medium"}}
+
+
