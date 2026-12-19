@@ -1,8 +1,10 @@
 # Darkwing
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 **A fast, local-first AI coding agent harness for local LLMs (`Qwen4`, `Llama`, `DeepSeek`) and cloud providers (`Codex`, `Claude`, `GPT`) — auto-discovering Strata, llama.cpp, Ollama, LM Studio, and vLLM out of the box.**
 
-> **Site & Docs:** [lucasrpc.github.io/darkwing](https://lucasrpc.github.io/darkwing/) · **Terminal-Bench 2.1 (Local RTX 3090, `Qwen4-35B-A3B`):** **`14/18 (77.8%)` single-pass · `17/18 (94.4%)` cumulative** · **9-Harness Gauntlet:** **`#1/9` (`8/8`, `231s`)** · **Suite:** `360` tests passing · **License:** MIT
+> **Site & Docs:** [lucasrpc.github.io/darkwing](https://lucasrpc.github.io/darkwing/) · **Terminal-Bench 2.1 (Local RTX 3090, `Qwen4-35B-A3B`):** **`14/18 (77.8%)` single-pass · `17/18 (94.4%)` cumulative** · **9-Harness Gauntlet:** **`#1/9` (`8/8`, `231s`)** · **Suite:** `360` tests passing · **License:** [MITNC-1.0](LICENSE)
 
 Darkwing is engineered around one rule: **keep the context window lean, fast, and truthful.** Instead of giant system prompts or slow LLM re-summarization loops, it pairs `<15 ms` lossless observation masking, `0.15 ms` SQLite FTS5 cross-session recall, persistent Python `code_mode` with RLM sub-queries, KV-cache-safe elapsed-time clocks, and `0 ms` ACID savepoint rollback behind a single local-and-cloud provider layer.
 
@@ -133,4 +135,4 @@ pytest -q
 
 - Automated suite: **`360` passing tests**, `0` ruff errors.
 - Harbor / Harness Leaderboard & OpenEnv RL guide: [docs/HARNESS_LEADERBOARD.md](docs/HARNESS_LEADERBOARD.md).
-- License: [MIT](LICENSE).
+- License: [MITNC-1.0](LICENSE) (`LicenseRef-MITNC-1.0`).
