@@ -114,17 +114,32 @@ def classify_task_effort(
     user_text: str,
     *,
     qwen4: bool = False,
+    glimmer: bool = False,
     has_tools: bool = False,
 ) -> tuple[str, str]:
     """Deterministic (<0.2ms) Safe-by-Default Cost-to-Outcome classifier returning ``(effort, reason)``.
 
-    - ``xhigh``: security audits, race/deadlock/memory bugs, formal proofs, deep architecture.
-    - ``off`` (Whitelist-Only Fast Lane): pure greetings/acks, trivial 1-file typo/rename/lint
-      edits, or tiny no-constraint status lookups.
-    - ``high`` (Safe Default): every real coding, reasoning, multi-choice, strict-constraint,
-      or tool-calling task (zero accuracy regression vs. always-high).
+    - On Qwen4 (`off | low | high | xhigh`):
+      - ``xhigh``: security audits, race/deadlock/memory bugs, formal proofs, deep architecture.
+      - ``off`` (Whitelist-Only Fast Lane): greetings, trivial 1-file typo/rename/lint, tiny lookups.
+      - ``high`` (Safe Default): real coding, reasoning, constraints, and tool use.
+    - On Muse Glimmer 1.5 (`low=8 | medium=32 | high=256 | xhigh=512`, 8x jump at `high`):
+      - ``low`` (Pareto Default): everyday coding, tool calls, and reasoning (still thinks; 4.7x faster than `high`).
+      - ``medium``: traceback / error / failure recovery cues.
+      - ``high``: hard architecture, security, concurrency, or formal proof cues.
     """
     text = _AMBIENT_BLOCK_RE.sub("", user_text or "").strip()
+    if glimmer:
+        if not text:
+            return "low", "glimmer_fast_lane"
+        if _HARD_CUE_RE.search(text):
+            return "high", "hard_reasoning_cue"
+        if _FAILURE_RE.search(text):
+            return "medium", "failure_cue"
+        if _GREETING_ONLY_RE.match(text):
+            return "low", "glimmer_fast_lane_greeting"
+        return "low", "glimmer_pareto_low"
+
     if not text:
         return "off", "fast_lane"
     if _HARD_CUE_RE.search(text):
@@ -232,38 +247,52 @@ def decide_thinking(
     base_enabled: bool = False,
     effort_mode: str = "auto",
     qwen4: bool = False,
+    glimmer: bool = False,
     pinned_effort: str | None = None,
     has_tools: bool = False,
     recovery_effort_override: str | None = None,
 ) -> ThinkingDecision:
-    """Decide thinking enablement, native Qwen4 effort level, and optional legacy budget.
+    """Decide thinking enablement, native effort level (Qwen4/Glimmer), and optional legacy budget.
 
     When ``pinned_effort`` is supplied under ``mode == 'auto'``, effort is held byte-frozen
-    across iterations (protecting Qwen4's byte-0 system-prompt KV cache) and only ratchets
+    across iterations (protecting Qwen4/Glimmer byte-0 system-prompt KV cache) and only ratchets
     monotonically upward on loop-guard or repeated tool failures.
 
     When ``recovery_effort_override`` is supplied (only after a thinking-starvation empty
     turn or reasoning-loop abort), temporarily steps effort down for that single recovery call.
     """
+    unclipped = qwen4 or glimmer
     if recovery_effort_override in _EFFORT_RANK:
-        eff = "low" if (qwen4 and recovery_effort_override == "medium") else str(recovery_effort_override)
-        return _decision_for(eff, "recovery_step_down", qwen4=qwen4)
+        if glimmer:
+            eff = _normalize_glimmer_effort(str(recovery_effort_override), default="low")
+        else:
+            eff = "low" if (qwen4 and recovery_effort_override == "medium") else str(recovery_effort_override)
+        return _decision_for(eff, "recovery_step_down", qwen4=unclipped)
 
     mode = normalize_thinking_effort(effort_mode, base_enabled=base_enabled)
 
     if mode == "off":
+        if glimmer:
+            return ThinkingDecision(True, "explicit_off_clamped_low", thinking_budget=None, reasoning_effort="low")
         return ThinkingDecision(False, "explicit_off", thinking_budget=None, reasoning_effort="off")
     if mode == "low":
-        return ThinkingDecision(True, "explicit_low", thinking_budget=None if qwen4 else 1024, reasoning_effort="low")
+        return ThinkingDecision(True, "explicit_low", thinking_budget=None if unclipped else 1024, reasoning_effort="low")
     if mode == "medium":
-        return ThinkingDecision(True, "explicit_medium", thinking_budget=None if qwen4 else 1536, reasoning_effort="low" if qwen4 else "medium")
+        return ThinkingDecision(
+            True,
+            "explicit_medium",
+            thinking_budget=None if unclipped else 1536,
+            reasoning_effort="low" if (qwen4 and not glimmer) else "medium",
+        )
     if mode == "high":
-        return ThinkingDecision(True, "explicit_high", thinking_budget=None if qwen4 else 2048, reasoning_effort="high")
+        return ThinkingDecision(True, "explicit_high", thinking_budget=None if unclipped else 2048, reasoning_effort="high")
     if mode == "xhigh":
-        return ThinkingDecision(True, "explicit_xhigh", thinking_budget=None if qwen4 else 4096, reasoning_effort="xhigh")
+        return ThinkingDecision(True, "explicit_xhigh", thinking_budget=None if unclipped else 4096, reasoning_effort="xhigh")
 
     # mode == "auto" (Safe-by-Default Cost-to-Outcome Router)
     if not adaptive_thinking_enabled():
+        if glimmer:
+            return ThinkingDecision(True, "adaptive_disabled_glimmer_low", thinking_budget=None, reasoning_effort="low")
         return ThinkingDecision(False, "adaptive_disabled", thinking_budget=None, reasoning_effort="off")
 
     failures = 0
@@ -289,37 +318,47 @@ def decide_thinking(
                 break
 
     pinned = pinned_effort if pinned_effort in _EFFORT_RANK else None
+    if glimmer and pinned is not None:
+        pinned = _normalize_glimmer_effort(pinned, default="low")
     pinned_rank = _EFFORT_RANK[pinned] if pinned is not None else -1
 
     if loop_rescue:
-        target = "xhigh" if (qwen4 and pinned == "high") else "high"
+        if glimmer:
+            target = "xhigh" if pinned == "high" else "high"
+        else:
+            target = "xhigh" if (qwen4 and pinned == "high") else "high"
         if pinned is not None and _EFFORT_RANK[target] <= pinned_rank:
-            return _decision_for(pinned, "pinned_kv_stable", qwen4=qwen4)
+            return _decision_for(pinned, "pinned_kv_stable", qwen4=unclipped)
         return ThinkingDecision(
             True,
             "loop_rescue",
-            thinking_budget=None if qwen4 else 1024,
+            thinking_budget=None if unclipped else 1024,
             reasoning_effort=target,
         )
     if failures >= 2:
-        target = "xhigh" if (qwen4 and pinned == "high" and failures >= 3) else "high"
+        if glimmer:
+            target = "high" if (failures >= 3 or pinned == "medium") else "medium"
+        else:
+            target = "xhigh" if (qwen4 and pinned == "high" and failures >= 3) else "high"
         if pinned is not None and _EFFORT_RANK[target] <= pinned_rank:
-            return _decision_for(pinned, "pinned_kv_stable", qwen4=qwen4)
+            return _decision_for(pinned, "pinned_kv_stable", qwen4=unclipped)
         return ThinkingDecision(
             True,
             f"failure_recovery({failures})",
-            thinking_budget=None if qwen4 else 768,
+            thinking_budget=None if unclipped else 768,
             reasoning_effort=target,
         )
 
     if pinned is not None and iteration > 1:
         # Preserve KV-cache prefix stability: never downgrade effort mid-turn!
-        return _decision_for(pinned, "pinned_kv_stable", qwen4=qwen4)
+        return _decision_for(pinned, "pinned_kv_stable", qwen4=unclipped)
 
     if iteration == 1 and latest_user:
-        effort, reason = classify_task_effort(latest_user, qwen4=qwen4, has_tools=has_tools)
-        return _decision_for(effort, reason, qwen4=qwen4)
+        effort, reason = classify_task_effort(latest_user, qwen4=qwen4, glimmer=glimmer, has_tools=has_tools)
+        return _decision_for(effort, reason, qwen4=unclipped)
 
+    if glimmer:
+        return _decision_for("low", "glimmer_pareto_low", qwen4=True)
     if qwen4 or has_tools:
         return _decision_for("high", "safe_default_high", qwen4=qwen4)
     return ThinkingDecision(False, "fast_lane", thinking_budget=None, reasoning_effort="off")
@@ -401,7 +440,8 @@ def apply_adaptive_thinking_kwargs(
         iteration=iteration,
         base_enabled=base_enabled,
         effort_mode=effort_mode,
-        qwen4=(q4 or glimmer),
+        qwen4=q4,
+        glimmer=glimmer,
         pinned_effort=pinned_effort,
         has_tools=tools_attached,
         recovery_effort_override=recovery_effort_override,
@@ -420,17 +460,12 @@ def apply_adaptive_thinking_kwargs(
         eb.pop("reasoning_budget_tokens", None)
     elif glimmer:
         # Meta Muse Glimmer 1.5's Jinja template strictly validates reasoning_effort in
-        # ('low', 'medium', 'high', 'xhigh') and HTTP 500s on 'off'/'none'. Preserve explicit
-        # 'medium', clamp 'off' -> 'low' (Reasoning strength: 8), and omit legacy budgets.
+        # ('low', 'medium', 'high', 'xhigh') (strength 8/32/256/512) and HTTP 500s on 'off'/'none'.
         ctk.pop("enable_thinking", None)
-        raw_mode = normalize_thinking_effort(effort_mode, base_enabled=base_enabled)
-        if recovery_effort_override is None and raw_mode == "medium":
-            g_eff = "medium"
-        else:
-            g_eff = _normalize_glimmer_effort(
-                decision.reasoning_effort or ("high" if decision.enable_thinking else "low"),
-                default="low",
-            )
+        g_eff = _normalize_glimmer_effort(
+            decision.reasoning_effort or "low",
+            default="low",
+        )
         ctk["reasoning_effort"] = g_eff
         eb.pop("reasoning_budget", None)
         eb.pop("reasoning_budget_tokens", None)

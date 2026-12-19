@@ -677,4 +677,39 @@ def test_glimmer_managed_engine_command_thinking_and_sampling(tmp_path: Path, mo
     aux_med = build_auxiliary_thinking_kwargs("muse-glimmer-1.5-30b", enable_thinking=True, effort="medium")
     assert aux_med == {"chat_template_kwargs": {"reasoning_effort": "medium"}}
 
+    # Verify Glimmer auto Pareto curve (low=8 default -> medium=32 on failures -> high=256 on hard cues/loops)
+    ak_auto_code: dict = {"model": "muse-glimmer-1.5-30b", "messages": [{"role": "user", "content": "Implement trap(h) in utils.py"}]}
+    dec_code = apply_adaptive_thinking_kwargs(
+        ak_auto_code, ak_auto_code["messages"], base_url="http://127.0.0.1:8087/v1", effort_mode="auto", has_tools=True,
+    )
+    assert dec_code.reasoning_effort == "low"
+    assert ak_auto_code["extra_body"]["chat_template_kwargs"] == {"reasoning_effort": "low"}
+
+    ak_auto_fail: dict = {"model": "muse-glimmer-1.5-30b", "messages": [{"role": "user", "content": "Fix AssertionError in test_auth.py"}]}
+    dec_fail = apply_adaptive_thinking_kwargs(
+        ak_auto_fail, ak_auto_fail["messages"], base_url="http://127.0.0.1:8087/v1", effort_mode="auto", has_tools=True,
+    )
+    assert dec_fail.reasoning_effort == "medium"
+
+    ak_auto_hard: dict = {"model": "muse-glimmer-1.5-30b", "messages": [{"role": "user", "content": "Run a security audit for deadlock and race condition"}]}
+    dec_hard = apply_adaptive_thinking_kwargs(
+        ak_auto_hard, ak_auto_hard["messages"], base_url="http://127.0.0.1:8087/v1", effort_mode="auto", has_tools=True,
+    )
+    assert dec_hard.reasoning_effort == "high"
+
+    # Multi-failure tool recovery escalates low -> medium, loop_guard escalates -> high, and normal iter 2 stays KV-pinned
+    msgs_pin = [{"role": "user", "content": "Refactor parser.py"}, {"role": "tool", "content": "ok"}]
+    ak_pin: dict = {"model": "muse-glimmer-1.5-30b", "messages": msgs_pin}
+    dec_pin = apply_adaptive_thinking_kwargs(
+        ak_pin, msgs_pin, base_url="http://127.0.0.1:8087/v1", iteration=2, effort_mode="auto", pinned_effort="low", has_tools=True,
+    )
+    assert dec_pin.reasoning_effort == "low"
+
+    msgs_loop = [{"role": "user", "content": "Refactor parser.py"}, {"role": "tool", "content": "[loop_guard: repeated read]"}]
+    ak_loop: dict = {"model": "muse-glimmer-1.5-30b", "messages": msgs_loop}
+    dec_loop = apply_adaptive_thinking_kwargs(
+        ak_loop, msgs_loop, base_url="http://127.0.0.1:8087/v1", iteration=2, effort_mode="auto", pinned_effort="low", has_tools=True,
+    )
+    assert dec_loop.reasoning_effort == "high"
+
 
