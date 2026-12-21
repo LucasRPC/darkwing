@@ -750,9 +750,7 @@ class Qwen4Control(_BaseLocalControl):
 
 
 SEPPIA_PORT = int(os.environ.get("DARKWING_SEPPIA_PORT", "8085") or 8085)
-_SEPPIA_EXE_V082 = LAB_ROOT / "runtimes" / "seppia-v0.8.2" / "bin" / "seppia.exe"
-_SEPPIA_EXE_V064 = LAB_ROOT / "runtimes" / "seppia-v0.6.4" / "bin" / "seppia.exe"
-SEPPIA_EXE = _SEPPIA_EXE_V082 if _SEPPIA_EXE_V082.is_file() else _SEPPIA_EXE_V064
+SEPPIA_EXE = LAB_ROOT / "runtimes" / "seppia-v0.6.4" / "bin" / "seppia.exe"
 SEPPIA_MODEL_PATH = (
     LAB_ROOT
     / "models"
@@ -1163,7 +1161,7 @@ ENGINE_SPECS: dict[str, dict[str, object]] = {
         "thinking_effort": None,
         "kv": "int8",
         "speed": "~295–350 tok/s",
-        "note": "256K KV · Seppia v0.8.2 cu134 DFlash2 · Dynamic INT8 Vision · Swift Heretic UD-IQ4_XS + Q8_0 PLE",
+        "note": "256K KV · Seppia v0.6.4 DFlash2 · CUDA INT8 Vision · Swift Heretic UD-IQ4_XS + Q8_0 PLE",
     },
     "glimmer": {
         "key": "glimmer",
