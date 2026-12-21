@@ -802,6 +802,7 @@ def build_seppia_command(port: int = SEPPIA_PORT) -> list[str]:
     alias = os.environ.get("DARKWING_SEPPIA_MODEL", SEPPIA_ALIAS).strip() or SEPPIA_ALIAS
     ctx = _env_int("DARKWING_SEPPIA_CTX", 262144, minimum=16384)
     vram_budget = os.environ.get("DARKWING_SEPPIA_VRAM_BUDGET", "22gb").strip() or "22gb"
+    kv_host_budget = os.environ.get("DARKWING_SEPPIA_KV_HOST_BUDGET", "1gb").strip() or "1gb"
     kv_fmt = os.environ.get("DARKWING_SEPPIA_KV", "int8").strip() or "int8"
     vis_fmt = os.environ.get("DARKWING_SEPPIA_VISION_QUANT", "int8").strip() or "int8"
     quant_spec = f"kv={kv_fmt},vision={vis_fmt}" if mmproj is not None else f"kv={kv_fmt}"
@@ -812,6 +813,7 @@ def build_seppia_command(port: int = SEPPIA_PORT) -> list[str]:
         "--quant", quant_spec,
         "--embed-host",
         "--vram-budget", vram_budget,
+        "--kv-host-budget", kv_host_budget,
         "--ctx", ctx,
         "--host", "127.0.0.1",
         "--port", str(port),

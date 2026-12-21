@@ -527,6 +527,7 @@ def test_seppia_managed_engine_command_and_aliases() -> None:
     assert "serve" in cmd
     assert "--port" in cmd and "8095" in cmd
     assert "--vram-budget" in cmd
+    assert "--kv-host-budget" in cmd
     assert "--embed-host" in cmd
     ctrl = SeppiaControl(port=8095)
     assert ctrl.backend_name == "seppia"
