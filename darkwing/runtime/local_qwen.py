@@ -750,7 +750,9 @@ class Qwen4Control(_BaseLocalControl):
 
 
 SEPPIA_PORT = int(os.environ.get("DARKWING_SEPPIA_PORT", "8085") or 8085)
-SEPPIA_EXE = LAB_ROOT / "runtimes" / "seppia-v0.6.4" / "bin" / "seppia.exe"
+_SEPPIA_EXE_V081 = LAB_ROOT / "runtimes" / "seppia-v0.8.1" / "bin" / "seppia.exe"
+_SEPPIA_EXE_V064 = LAB_ROOT / "runtimes" / "seppia-v0.6.4" / "bin" / "seppia.exe"
+SEPPIA_EXE = _SEPPIA_EXE_V081 if _SEPPIA_EXE_V081.is_file() else _SEPPIA_EXE_V064
 SEPPIA_MODEL_PATH = (
     LAB_ROOT
     / "models"
@@ -794,18 +796,32 @@ def _resolve_seppia_mmproj() -> Path | None:
     return p if p.is_file() else None
 
 
+def _is_seppia_legacy_v06(exe: Path) -> bool:
+    return "v0.6." in str(exe).lower()
+
+
 def build_seppia_command(port: int = SEPPIA_PORT) -> list[str]:
     exe = _resolve_seppia_exe()
     mdl = _resolve_seppia_model()
     drafter_dir = _resolve_seppia_drafter()
     mmproj = _resolve_seppia_mmproj()
+    legacy = _is_seppia_legacy_v06(exe)
     alias = os.environ.get("DARKWING_SEPPIA_MODEL", SEPPIA_ALIAS).strip() or SEPPIA_ALIAS
-    ctx = _env_int("DARKWING_SEPPIA_CTX", 262144, minimum=16384)
-    vram_budget = os.environ.get("DARKWING_SEPPIA_VRAM_BUDGET", "22gb").strip() or "22gb"
+    default_ctx = 262144 if legacy else 393216
+    ctx = _env_int("DARKWING_SEPPIA_CTX", default_ctx, minimum=16384)
+    default_vram = "22gb" if legacy else "auto"
+    vram_budget = os.environ.get("DARKWING_SEPPIA_VRAM_BUDGET", default_vram).strip() or default_vram
     kv_host_budget = os.environ.get("DARKWING_SEPPIA_KV_HOST_BUDGET", "1gb").strip() or "1gb"
-    kv_fmt = os.environ.get("DARKWING_SEPPIA_KV", "int8").strip() or "int8"
+    default_kv = "int8" if legacy else "seal3"
+    kv_fmt = os.environ.get("DARKWING_SEPPIA_KV", default_kv).strip() or default_kv
     vis_fmt = os.environ.get("DARKWING_SEPPIA_VISION_QUANT", "int8").strip() or "int8"
-    quant_spec = f"kv={kv_fmt},vision={vis_fmt}" if mmproj is not None else f"kv={kv_fmt}"
+    quant_parts = [f"kv={kv_fmt}"]
+    if not legacy and drafter_dir is not None:
+        draft_fmt = os.environ.get("DARKWING_SEPPIA_DRAFTER_QUANT", "int8").strip() or "int8"
+        quant_parts.append(f"drafter={draft_fmt}")
+    if mmproj is not None:
+        quant_parts.append(f"vision={vis_fmt}")
+    quant_spec = ",".join(quant_parts)
     cmd = [
         str(exe),
         "serve",
@@ -819,13 +835,17 @@ def build_seppia_command(port: int = SEPPIA_PORT) -> list[str]:
         "--port", str(port),
         "--model-id", alias,
     ]
+    if not legacy:
+        moe_host = os.environ.get("DARKWING_SEPPIA_MOE_HOST_BUDGET", "auto").strip() or "auto"
+        ple_io = os.environ.get("DARKWING_SEPPIA_PLE_IO", "mmap").strip() or "mmap"
+        cmd.extend(["--moe-host-budget", moe_host, "--ple-io", ple_io])
     if drafter_dir is not None:
         cmd.extend(["--drafter", "dflash2", "--drafter-path", str(drafter_dir)])
     else:
         cmd.extend(["--drafter", "mtp"])
     if mmproj is not None:
         vis_mode = os.environ.get("DARKWING_SEPPIA_VISION_MODE", "dynamic").strip().lower() or "dynamic"
-        if "v0.6." in str(exe).lower() or vis_mode == "resident":
+        if legacy or vis_mode == "resident":
             cmd.extend(["--vision", str(mmproj)])
         else:
             cmd.extend(["--vision", vis_mode, "--vision-path", str(mmproj)])
@@ -879,9 +899,12 @@ class SeppiaControl(_BaseLocalControl):
         return str(Path(cmd[0]).parent)
 
     def _enrich_ready(self, out: dict, cmd: list[str]) -> dict:
+        legacy = _is_seppia_legacy_v06(_resolve_seppia_exe())
+        default_ctx = 262144 if legacy else 393216
+        default_kv = "int8" if legacy else "seal3"
         out["model"] = os.environ.get("DARKWING_SEPPIA_MODEL", SEPPIA_ALIAS).strip() or SEPPIA_ALIAS
-        out["n_ctx"] = int(_env_int("DARKWING_SEPPIA_CTX", 262144, minimum=16384))
-        out["kv_cache"] = os.environ.get("DARKWING_SEPPIA_KV", "int8").strip() or "int8"
+        out["n_ctx"] = int(_env_int("DARKWING_SEPPIA_CTX", default_ctx, minimum=16384))
+        out["kv_cache"] = os.environ.get("DARKWING_SEPPIA_KV", default_kv).strip() or default_kv
         out["max_output_tokens"] = ENGINE_SPECS["seppia"]["max_output_tokens"]
         out["vision_enabled"] = _resolve_seppia_mmproj() is not None
         return out
@@ -1156,12 +1179,16 @@ ENGINE_SPECS: dict[str, dict[str, object]] = {
         "short": "Seppia Qwen4",
         "model": SEPPIA_ALIAS,
         "port": SEPPIA_PORT,
-        "context_length": 262144,
+        "context_length": 262144 if _is_seppia_legacy_v06(SEPPIA_EXE) else 393216,
         "max_output_tokens": 32768,
         "thinking_effort": None,
-        "kv": "int8",
-        "speed": "~295–350 tok/s",
-        "note": "256K KV · Seppia v0.6.4 DFlash2 · CUDA INT8 Vision · Swift Heretic UD-IQ4_XS + Q8_0 PLE",
+        "kv": "int8" if _is_seppia_legacy_v06(SEPPIA_EXE) else "seal3",
+        "speed": "~270–630 tok/s",
+        "note": (
+            "256K KV · Seppia v0.6.4 DFlash2 · CUDA INT8 Vision · Swift Heretic UD-IQ4_XS + Q8_0 PLE"
+            if _is_seppia_legacy_v06(SEPPIA_EXE)
+            else "384K seal3 KV · Seppia v0.8.1 DFlash2 · Dynamic INT8 Vision · Swift Heretic UD-IQ4_XS + Q8_0 PLE"
+        ),
     },
     "glimmer": {
         "key": "glimmer",

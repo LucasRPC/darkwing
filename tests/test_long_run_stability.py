@@ -508,8 +508,8 @@ def test_m5_local_only_and_workspace_scoped_scars(tmp_path: Path) -> None:
         mmu.close()
 
 
-def test_seppia_managed_engine_command_and_aliases() -> None:
-    """Verify Seppia v0.6.4 managed engine wiring, aliases, and VRAM-capped command builder."""
+def test_seppia_managed_engine_command_and_aliases(monkeypatch) -> None:
+    """Verify Seppia v0.8.1 (384K seal3) + v0.6.4 fallback engine wiring, aliases, and command builder."""
     from darkwing.runtime.local_qwen import (
         ENGINE_ORDER,
         ENGINE_SPECS,
@@ -522,13 +522,31 @@ def test_seppia_managed_engine_command_and_aliases() -> None:
     assert resolve_engine_key("seppia") == "seppia"
     assert resolve_engine_key("swift") == "seppia"
     assert resolve_engine_key("heretic") == "seppia"
-    assert ENGINE_SPECS["seppia"]["context_length"] == 262144
-    cmd = build_seppia_command(port=8095)
-    assert "serve" in cmd
-    assert "--port" in cmd and "8095" in cmd
-    assert "--vram-budget" in cmd
-    assert "--kv-host-budget" in cmd
-    assert "--embed-host" in cmd
+    assert ENGINE_SPECS["seppia"]["context_length"] in (262144, 393216)
+
+    # Verify v0.8.1 command flags (384K seal3 + dynamic vision + mmap PLE + auto budgets)
+    monkeypatch.setenv("DARKWING_SEPPIA_EXE", r"C:\runtimes\seppia-v0.8.1\bin\seppia.exe")
+    cmd_v081 = build_seppia_command(port=8095)
+    assert "serve" in cmd_v081
+    assert "--port" in cmd_v081 and "8095" in cmd_v081
+    assert "--vram-budget" in cmd_v081 and cmd_v081[cmd_v081.index("--vram-budget") + 1] == "auto"
+    assert "--moe-host-budget" in cmd_v081 and cmd_v081[cmd_v081.index("--moe-host-budget") + 1] == "auto"
+    assert "--kv-host-budget" in cmd_v081 and cmd_v081[cmd_v081.index("--kv-host-budget") + 1] == "1gb"
+    assert "--ple-io" in cmd_v081 and cmd_v081[cmd_v081.index("--ple-io") + 1] == "mmap"
+    assert "--ctx" in cmd_v081 and cmd_v081[cmd_v081.index("--ctx") + 1] == "393216"
+    assert "--embed-host" in cmd_v081
+    assert "kv=seal3" in cmd_v081[cmd_v081.index("--quant") + 1]
+
+    # Verify legacy v0.6.4 fallback omits v0.8+ flags and uses 256K int8 + 22gb VRAM cap
+    monkeypatch.setenv("DARKWING_SEPPIA_EXE", r"C:\runtimes\seppia-v0.6.4\bin\seppia.exe")
+    cmd_v064 = build_seppia_command(port=8095)
+    assert "--moe-host-budget" not in cmd_v064
+    assert "--ple-io" not in cmd_v064
+    assert cmd_v064[cmd_v064.index("--vram-budget") + 1] == "22gb"
+    assert cmd_v064[cmd_v064.index("--ctx") + 1] == "262144"
+    assert "kv=int8" in cmd_v064[cmd_v064.index("--quant") + 1]
+    monkeypatch.delenv("DARKWING_SEPPIA_EXE", raising=False)
+
     ctrl = SeppiaControl(port=8095)
     assert ctrl.backend_name == "seppia"
 
