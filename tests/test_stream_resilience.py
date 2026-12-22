@@ -605,8 +605,8 @@ def test_qwen4_high_context_applies_presence_penalty_and_preserves_kv_effort_on_
 
     assert res["final_response"] == "Done."
     assert len(seen_calls) == 2
-    # Cold-start >32K prompt gets proactive presence_penalty=0.25 and selects xhigh in auto mode
-    assert seen_calls[0]["presence_penalty"] == 0.25
+    # Cold-start >32K prompt omits presence_penalty on clean turns (preserves Seppia wide_suffix/tree_verify/mega_graph)
+    assert "presence_penalty" not in seen_calls[0]
     assert seen_calls[0]["extra_body"]["chat_template_kwargs"]["reasoning_effort"] == "xhigh"
     # Even in auto mode on iteration 1, high-context retry pins the aborted call's actual effort ('xhigh')
     # instead of re-classifying the synthetic nudge as 'high' and busting Strata's KV prefix cache!
@@ -801,9 +801,11 @@ def test_qwen4_high_context_escalates_to_strike2_escape_hatch_with_identical_kv_
     finally:
         agent2.close()
     assert r2["final_response"] == "OK."
+    # Above 100K actual prompt tokens, Qwen4 Thinking starts at official temp=1.0/top_p=0.95/min_p=0.0
+    # with NO presence_penalty so Seppia keeps tree_verify, wide_suffix, and mega_graph active!
     assert seen_100k[0]["temperature"] == 1.0
     assert seen_100k[0]["top_p"] == 0.95
-    assert seen_100k[0]["presence_penalty"] == 0.6
+    assert "presence_penalty" not in seen_100k[0]
     assert seen_100k[0]["extra_body"]["min_p"] == 0.0
 
 

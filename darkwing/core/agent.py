@@ -1117,17 +1117,14 @@ class DarkwingAgent:
                     api_kwargs["top_p"] = 0.95
                     api_kwargs["presence_penalty"] = 1.0 if est_prompt_tokens >= 100000 else 0.6
                 elif est_prompt_tokens >= 100000:
-                    # Empirically proven on live 150K-186K Qwen4 sessions: temp=0.3/0.6 loop repeatedly above 100K
-                    # while KindlingAI's temp=1.0, top_p=0.95, min_p=0.0 exits cleanly at 305-355 tok/s.
+                    # Official Qwen4 thinking settings (temp=1.0, top_p=0.95, min_p=0.0, no presence_penalty):
+                    # avoids temp=0.3 rumination loops above 100K without triggering Seppia v0.8.1's
+                    # `tree_verify_disabled(active logit modifiers)` / `wide_suffix=OFF` penalty.
                     api_kwargs["temperature"] = 1.0
                     api_kwargs["top_p"] = 0.95
-                    api_kwargs["presence_penalty"] = 0.6
                 else:
                     api_kwargs["temperature"] = 0.3
                     api_kwargs["top_p"] = 0.90
-                    if est_prompt_tokens >= 32768:
-                        # Suppress long-context self-doubt rumination loops without hurting short-context Pareto speed.
-                        api_kwargs["presence_penalty"] = 0.25
             else:
                 api_kwargs["temperature"] = 0.7
                 api_kwargs["top_p"] = 0.80
