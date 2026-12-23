@@ -22,12 +22,7 @@ from darkwing.config import env_flag
 from darkwing.core.answer import ReplyConstraint
 from darkwing.core.evidence import PageChecks, page_key, page_labels
 from darkwing.core.reliability import format_reliability_checks_block, select_reliability_checks
-from darkwing.runtime.adaptive_thinking import (
-    build_auxiliary_thinking_kwargs,
-    is_glimmer_model,
-    is_llamacpp_model,
-    is_qwen4_model,
-)
+from darkwing.runtime.adaptive_thinking import build_auxiliary_thinking_kwargs, is_llamacpp_model, is_qwen4_model
 from darkwing.tools.file_safety import resolve_safe_path, walk_workspace_files
 from darkwing.tools.impact_tool import find_tests_for_modified_files
 from darkwing.tools.turn_undo import TurnUndoManager
@@ -59,14 +54,9 @@ def _is_scratch_probe_path(path_str: str) -> bool:
 
 
 def live_hud_enabled(model: Optional[str] = None) -> bool:
-    """Model-aware HUD default: OFF on Qwen4/Glimmer/cloud frontier models (-48% wall, -55% thinking tokens in A/B),
+    """Model-aware HUD default: OFF on Qwen4/cloud frontier models (-48% wall, -55% thinking tokens in A/B),
     auto-ON on legacy local models (e.g. Qwen3.8-27B). Always overridable via DARKWING_LIVE_HUD."""
-    default_on = (
-        bool(model)
-        and is_llamacpp_model(model)
-        and not is_qwen4_model(model)
-        and not is_glimmer_model(model)
-    )
+    default_on = bool(model) and is_llamacpp_model(model) and not is_qwen4_model(model)
     return env_flag("DARKWING_LIVE_HUD", default=default_on)
 
 
@@ -2420,11 +2410,7 @@ def run_fresh_verifier(
             {"role": "system", "content": _VERIFIER_SYSTEM},
             {"role": "user", "content": payload},
         ],
-        "max_tokens": (
-            (2048 if (is_qwen4_model(model) or is_glimmer_model(model)) else 1536)
-            if enable_thinking
-            else (1024 if is_glimmer_model(model) else 600)
-        ),
+        "max_tokens": (2048 if is_qwen4_model(model) else 1536) if enable_thinking else 600,
         "temperature": 0.0,
     }
     eb = build_auxiliary_thinking_kwargs(

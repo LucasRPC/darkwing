@@ -247,7 +247,6 @@ def test_universal_engine_catalog_and_web_api_has_no_hardcoded_qwen4_buttons(tmp
 
     hub = LocalEngineHub(
         seppia=_FakeCtrl(8085, False, "off"),  # type: ignore[arg-type]
-        glimmer=_FakeCtrl(8087, False, "off"),  # type: ignore[arg-type]
         qwen4=_FakeCtrl(8084, True, "off"),  # type: ignore[arg-type]
         qwen35=_FakeCtrl(8086, True, "ready"),  # type: ignore[arg-type]
         qwen=_FakeCtrl(8082, False, "off"),  # type: ignore[arg-type]

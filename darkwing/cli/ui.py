@@ -111,7 +111,7 @@ _WORKSPACE_COMMANDS = (
 SLASH_COMMANDS = _MODELS_COMMANDS + _ACTIVITY_COMMANDS + _ROUTING_COMMANDS + _WORKSPACE_COMMANDS
 _EXACT_SLASH_COMMANDS = frozenset(cmd.lower() for cmd, _ in SLASH_COMMANDS) | frozenset(
     cmd.split()[0].lower() for cmd, _ in SLASH_COMMANDS
-) | frozenset({"/quit", "/perm", "/qwen", "/qwen4", "/strata", "/glimmer", "/muse"})
+) | frozenset({"/quit", "/perm", "/qwen", "/qwen4", "/strata"})
 _SLASH_NEEDS_ARG = frozenset({"/skill", "/image", "/connect", "/use", "/profile use", "/profile save", "/profile delete"})
 
 

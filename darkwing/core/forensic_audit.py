@@ -23,7 +23,7 @@ import re
 import time
 from typing import Any, Optional
 
-from darkwing.runtime.adaptive_thinking import build_auxiliary_thinking_kwargs, is_glimmer_model, is_qwen4_model
+from darkwing.runtime.adaptive_thinking import build_auxiliary_thinking_kwargs, is_qwen4_model
 from darkwing.tools.file_safety import walk_workspace_files
 
 _WITNESS_SKIP_IDENT = frozenset({
@@ -172,7 +172,7 @@ def _chat_pass(
     t0 = time.monotonic()
     # Always guarantee >=2K answer headroom above reasoning_budget so thinking never starves output!
     safe_max = max(int(max_tokens), int(reasoning_budget) + 2048)
-    if is_qwen4_model(model) or is_glimmer_model(model):
+    if is_qwen4_model(model):
         safe_max = max(safe_max, 8192)
     req: dict[str, Any] = {
         "model": model,

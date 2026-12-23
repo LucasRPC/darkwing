@@ -75,7 +75,6 @@ from darkwing.providers import (
 from darkwing.runtime.adaptive_thinking import (
     apply_adaptive_thinking_kwargs,
     build_auxiliary_thinking_kwargs,
-    is_glimmer_model,
     is_llamacpp_model,
     is_qwen4_model,
     step_down_effort,
@@ -1049,7 +1048,6 @@ class DarkwingAgent:
             and is_llamacpp_model(self.settings.model)
         )
         is_qwen4 = is_qwen4_model(self.settings.model)
-        is_glimmer = is_glimmer_model(self.settings.model)
         raw_max_out = self.settings.max_output_tokens
         effective_max_tokens: Optional[int] = (
             int(max_tokens_override)
@@ -1064,14 +1062,14 @@ class DarkwingAgent:
             api_kwargs.update(tools=canonicalize_tools(tools), tool_choice="auto")
         if effective_max_tokens is not None:
             api_kwargs["max_tokens"] = effective_max_tokens
-        if is_local_llama and not is_qwen4 and not is_glimmer:
-            # Balanced Qwen 3.8 anti-repetition sampling (llama.cpp); Qwen4 & Glimmer use official settings below.
+        if is_local_llama and not is_qwen4:
+            # Balanced Qwen 3.8 anti-repetition sampling (llama.cpp); Qwen4 uses official model-card settings below.
             api_kwargs["temperature"] = 0.6
             api_kwargs["top_p"] = 0.9
             api_kwargs["presence_penalty"] = 0.1
         if self.settings.extra_body:
             api_kwargs["extra_body"] = dict(self.settings.extra_body)
-        if is_local_llama and not is_qwen4 and not is_glimmer:
+        if is_local_llama and not is_qwen4:
             eb = dict(api_kwargs.get("extra_body") or {})
             eb.setdefault("dry_multiplier", 0.2)
             eb.setdefault("dry_base", 1.75)
@@ -1129,18 +1127,6 @@ class DarkwingAgent:
                 api_kwargs["temperature"] = 0.7
                 api_kwargs["top_p"] = 0.80
                 api_kwargs["presence_penalty"] = 1.5
-        elif is_local_llama and is_glimmer:
-            # Official Meta Muse Glimmer 1.5 30B sampling recommendations (temp=1.0, top_p=0.95, top_k=64).
-            eb = dict(api_kwargs.get("extra_body") or {})
-            eb.setdefault("top_k", 64)
-            api_kwargs["extra_body"] = eb
-            api_kwargs["temperature"] = 1.0
-            api_kwargs["top_p"] = 0.95
-            anti_rut_lvl = int(anti_rut) if not isinstance(anti_rut, bool) else (1 if anti_rut else 0)
-            if anti_rut_lvl >= 2:
-                api_kwargs["presence_penalty"] = 0.8
-            elif anti_rut_lvl == 1:
-                api_kwargs["presence_penalty"] = 0.4
         if self.settings.temperature is not None:
             api_kwargs["temperature"] = float(self.settings.temperature)
         raw_min_p = (os.environ.get("DARKWING_MIN_P") or "").strip()
